@@ -156,8 +156,12 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
       const contentType = inferMediaMimeType(file, resolvedName);
       const baseUrl = normalizeApiBaseUrl(options?.apiBaseUrl) || getConfiguredS3ApiBaseUrl();
 
-      if (!contentType.startsWith('image/') && !contentType.startsWith('video/')) {
-        const msg = 'Selecione um arquivo de imagem ou vídeo válido.';
+      if (
+        !contentType.startsWith('image/') &&
+        !contentType.startsWith('video/') &&
+        !contentType.startsWith('audio/')
+      ) {
+        const msg = 'Selecione um arquivo de imagem, vídeo ou áudio válido.';
         setError(msg);
         return null;
       }

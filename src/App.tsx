@@ -1,4 +1,4 @@
-import { AlertTriangle, Shield } from 'lucide-react';
+import { AlertTriangle, Shield, Type } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { AdminPanelView } from './components/AdminPanelView';
 import { AuthView } from './components/AuthView';
@@ -21,8 +21,14 @@ import { StoryBar } from './components/StoryBar';
 import { StoryViewer } from './components/StoryViewer';
 import { SocialProvider, useSocial } from './context/SocialContext';
 
-function FeedStage({ onAddStory }: { onAddStory: () => void }) {
-  const { posts, currentUser, users } = useSocial();
+function FeedStage({
+  onAddStory,
+  onWriteTextPost,
+}: {
+  onAddStory: () => void;
+  onWriteTextPost: () => void;
+}) {
+  const { posts, currentUser, users, isAuthenticated } = useSocial();
   const [feedFilter, setFeedFilter] = useState<'all' | 'following'>('all');
 
   const visiblePosts = useMemo(() => {
@@ -54,6 +60,24 @@ function FeedStage({ onAddStory }: { onAddStory: () => void }) {
     <div className="mx-auto flex w-full max-w-5xl justify-center gap-12 px-0 py-0 sm:px-6 sm:py-6">
       <div className="w-full max-w-[540px] space-y-5">
         <StoryBar onAddStory={onAddStory} />
+
+        {isAuthenticated && (
+          <div className="px-3 sm:px-0">
+            <button
+              type="button"
+              onClick={onWriteTextPost}
+              className="flex w-full items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:hover:border-zinc-700 dark:hover:bg-zinc-900"
+            >
+              <span className="text-sm text-zinc-500 dark:text-zinc-400">
+                No que você está pensando? Escrever texto no feed...
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white dark:bg-white dark:text-zinc-950">
+                <Type className="h-3.5 w-3.5" />
+                <span>Texto</span>
+              </span>
+            </button>
+          </div>
+        )}
 
         {/* Subtle Feed Scope Switch */}
         <div className="flex items-center justify-between px-3 sm:px-0">
@@ -128,7 +152,7 @@ function LuminaShell() {
     markNotificationsRead,
   } = useSocial();
   const canSeeAdminEntry = isExclusiveAdmin;
-  const [createMode, setCreateMode] = useState<'post' | 'story' | 'reel'>('post');
+  const [createMode, setCreateMode] = useState<'post' | 'text' | 'story' | 'reel'>('post');
 
   useEffect(() => {
     if (activeNav !== 'notifications') return;
@@ -139,7 +163,7 @@ function LuminaShell() {
     }
   }, [activeNav, notifications, currentUser.id, currentUser.uid, markNotificationsRead]);
 
-  const openCreateWithMode = (mode: 'post' | 'story' | 'reel') => {
+  const openCreateWithMode = (mode: 'post' | 'text' | 'story' | 'reel') => {
     setCreateMode(mode);
     setIsCreateOpen(true);
   };
@@ -239,7 +263,10 @@ function LuminaShell() {
 
       <main className={isMessagesView ? 'min-h-0 flex-1 overflow-hidden lg:min-h-screen lg:overflow-visible' : 'min-h-screen'}>
         {activeNav === 'feed' && (
-          <FeedStage onAddStory={() => openCreateWithMode('story')} />
+          <FeedStage
+            onAddStory={() => openCreateWithMode('story')}
+            onWriteTextPost={() => openCreateWithMode('text')}
+          />
         )}
         {activeNav === 'explore' && <ExploreView />}
         {activeNav === 'reels' && <ReelsView />}
@@ -247,7 +274,14 @@ function LuminaShell() {
         {activeNav === 'notifications' && <NotificationsView />}
         {activeNav === 'profile' && <ProfileView />}
         {activeNav === 'admin' && (
-          canSeeAdminEntry ? <AdminPanelView /> : <FeedStage onAddStory={() => openCreateWithMode('story')} />
+          canSeeAdminEntry ? (
+            <AdminPanelView />
+          ) : (
+            <FeedStage
+              onAddStory={() => openCreateWithMode('story')}
+              onWriteTextPost={() => openCreateWithMode('text')}
+            />
+          )
         )}
       </main>
 

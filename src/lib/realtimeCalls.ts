@@ -36,7 +36,22 @@ export function createCallPeerConnection(handlers: {
   onRemoteTrack: (stream: MediaStream) => void;
   onConnectionStateChange: (state: RTCPeerConnectionState) => void;
 }): RTCPeerConnection {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const pc = new RTCPeerConnection({
+    iceServers: ICE_SERVERS,
+    iceCandidatePoolSize: 4,
+  });
+
+  // Maintain a single aggregated remote MediaStream so audio + video tracks
+  // arriving in separate `ontrack` events never overwrite each other, and always
+  // emit a new MediaStream reference so React state updates trigger <audio>/<video> sync.
+  const aggregatedRemoteStream = new MediaStream();
+
+  const emitRemoteStream = () => {
+    const liveTracks = aggregatedRemoteStream
+      .getTracks()
+      .filter((t) => t.readyState !== 'ended');
+    handlers.onRemoteTrack(new MediaStream(liveTracks));
+  };
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
@@ -45,12 +60,39 @@ export function createCallPeerConnection(handlers: {
   };
 
   pc.ontrack = (event) => {
-    const stream = event.streams?.[0];
-    if (stream) {
-      handlers.onRemoteTrack(stream);
-    } else {
-      const fallback = new MediaStream([event.track]);
-      handlers.onRemoteTrack(fallback);
+    const incomingTracks =
+      event.streams && event.streams.length > 0
+        ? event.streams.flatMap((s) => s.getTracks())
+        : [event.track];
+
+    for (const track of incomingTracks) {
+      const existing = aggregatedRemoteStream
+        .getTracks()
+        .find((t) => t.id === track.id);
+      if (!existing) {
+        aggregatedRemoteStream.addTrack(track);
+        track.onunmute = () => emitRemoteStream();
+        track.onmute = () => emitRemoteStream();
+        track.onended = () => {
+          try {
+            aggregatedRemoteStream.removeTrack(track);
+          } catch {
+            // Ignore removeTrack error
+          }
+          emitRemoteStream();
+        };
+      }
+    }
+
+    emitRemoteStream();
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    const iceState = pc.iceConnectionState;
+    if (iceState === 'connected' || iceState === 'completed') {
+      handlers.onConnectionStateChange('connected');
+    } else if (iceState === 'failed') {
+      handlers.onConnectionStateChange('failed');
     }
   };
 

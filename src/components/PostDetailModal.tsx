@@ -12,6 +12,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -101,51 +102,67 @@ export function PostDetailModal() {
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-5xl flex-col overflow-hidden bg-white dark:bg-zinc-950 md:h-[85vh] md:max-h-[760px] md:flex-row md:rounded-2xl md:border md:border-zinc-200 dark:md:border-zinc-800"
       >
-        {/* Left: Media Viewer */}
-        <div className="relative flex h-[34vh] max-h-[260px] w-full shrink-0 items-center justify-center bg-black md:h-full md:max-h-none md:flex-1">
-          {isVideoAsset(post.media[slide]) ? (
-            <video
-              src={resolvePlayableMediaUrl(post.media[slide]?.url)}
-              controls
-              autoPlay
-              playsInline
-              loop
-              className="max-h-full w-full object-contain"
-              style={{ filter: post.media[slide]?.filterCss || 'none' }}
-            />
-          ) : (
-            <MediaImage
-              src={post.media[slide]?.url}
-              alt={post.media[slide]?.alt || post.caption}
-              className="max-h-full w-full object-contain"
-            />
-          )}
+        {/* Left: Media or Text Viewer */}
+        {post.postType === 'text' || post.media.length === 0 ? (() => {
+          const textTheme = getTextPostTheme(post.textStyle);
+          return (
+            <div
+              className={`relative flex h-[34vh] max-h-[280px] w-full shrink-0 flex-col justify-center overflow-y-auto p-6 md:h-full md:max-h-none md:flex-1 md:p-10 ${textTheme.cardClass}`}
+            >
+              <span className={`mb-3 text-[11px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
+                {post.category}
+              </span>
+              <div className={`whitespace-pre-wrap break-words font-serif text-xl leading-relaxed md:text-2xl ${textTheme.textClass}`}>
+                <RichCaption text={post.caption} />
+              </div>
+            </div>
+          );
+        })() : (
+          <div className="relative flex h-[34vh] max-h-[260px] w-full shrink-0 items-center justify-center bg-black md:h-full md:max-h-none md:flex-1">
+            {isVideoAsset(post.media[slide]) ? (
+              <video
+                src={resolvePlayableMediaUrl(post.media[slide]?.url)}
+                controls
+                autoPlay
+                playsInline
+                loop
+                className="max-h-full w-full object-contain"
+                style={{ filter: post.media[slide]?.filterCss || 'none' }}
+              />
+            ) : (
+              <MediaImage
+                src={post.media[slide]?.url}
+                alt={post.media[slide]?.alt || post.caption}
+                className="max-h-full w-full object-contain"
+              />
+            )}
 
-          {post.media.length > 1 && (
-            <>
-              {slide > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setSlide((s) => s - 1)}
-                  aria-label="Imagem anterior"
-                  className="absolute top-1/2 left-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
-                >
-                  <ChevronLeft className="h-5 w-5" />
-                </button>
-              )}
-              {slide < post.media.length - 1 && (
-                <button
-                  type="button"
-                  onClick={() => setSlide((s) => s + 1)}
-                  aria-label="Próxima imagem"
-                  className="absolute top-1/2 right-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
-                >
-                  <ChevronRight className="h-5 w-5" />
-                </button>
-              )}
-            </>
-          )}
-        </div>
+            {post.media.length > 1 && (
+              <>
+                {slide > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSlide((s) => s - 1)}
+                    aria-label="Imagem anterior"
+                    className="absolute top-1/2 left-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                )}
+                {slide < post.media.length - 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setSlide((s) => s + 1)}
+                    aria-label="Próxima imagem"
+                    className="absolute top-1/2 right-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+                  >
+                    <ChevronRight className="h-5 w-5" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {/* Right: Info & Comments Thread */}
         <div className="flex min-h-0 flex-1 flex-col md:w-[400px] md:flex-none md:border-l md:border-zinc-200 dark:md:border-zinc-800">

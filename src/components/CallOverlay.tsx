@@ -8,6 +8,7 @@ import {
   SwitchCamera,
   Video,
   VideoOff,
+  Volume2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
@@ -41,6 +42,7 @@ export function CallOverlay() {
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
 
   // Live call duration timer
   useEffect(() => {
@@ -56,12 +58,12 @@ export function CallOverlay() {
     return () => window.clearInterval(timer);
   }, [activeCall?.startedAt, activeCall?.status]);
 
-  // Bind local MediaStream
+  // Reset audio autoplay block flag when call ends or changes
   useEffect(() => {
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localCallStream || null;
+    if (!activeCall) {
+      setAudioPlaybackBlocked(false);
     }
-  }, [localCallStream, activeCall?.minimized, isCallCameraOff]);
+  }, [activeCall?.callId]);
 
   const remoteHasLiveVideo = Boolean(
     remoteCallStream &&
@@ -74,18 +76,49 @@ export function CallOverlay() {
       !isCallCameraOff
   );
 
-  // Bind remote MediaStream (both video element and fallback audio element)
+  // Bind local MediaStream
   useEffect(() => {
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = remoteCallStream || null;
+    const el = localVideoRef.current;
+    if (!el) return;
+    el.srcObject = localCallStream || null;
+    if (localCallStream) {
+      el.play().catch(() => {});
     }
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = remoteCallStream || null;
+  }, [localCallStream, localHasLiveVideo, activeCall?.minimized, isCallCameraOff]);
+
+  // Bind remote MediaStream (both video element and persistent audio element)
+  useEffect(() => {
+    const videoEl = remoteVideoRef.current;
+    if (videoEl) {
+      videoEl.srcObject = remoteCallStream || null;
       if (remoteCallStream) {
-        remoteAudioRef.current.play().catch(() => {});
+        videoEl.play().catch(() => {});
       }
     }
-  }, [remoteCallStream, remoteHasLiveVideo, activeCall?.minimized, activeCall?.callType]);
+
+    const audioEl = remoteAudioRef.current;
+    if (audioEl) {
+      audioEl.srcObject = remoteCallStream || null;
+      audioEl.muted = false;
+      audioEl.volume = 1;
+      if (remoteCallStream && remoteCallStream.getAudioTracks().length > 0) {
+        const p = audioEl.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            setAudioPlaybackBlocked(false);
+          }).catch(() => {
+            setAudioPlaybackBlocked(true);
+          });
+        }
+      }
+    }
+  }, [
+    remoteCallStream,
+    remoteHasLiveVideo,
+    activeCall?.minimized,
+    activeCall?.callType,
+    activeCall?.status,
+  ]);
 
   if (!activeCall) return null;
 
@@ -94,71 +127,99 @@ export function CallOverlay() {
   const peerUsername = peer?.username || activeCall.peerId;
   const peerAvatar = peer?.avatarUrl || '/og-preview.jpg';
 
+  const handleResumeBlockedAudio = () => {
+    const audioEl = remoteAudioRef.current;
+    if (audioEl) {
+      audioEl.muted = false;
+      audioEl.volume = 1;
+      void audioEl
+        .play()
+        .then(() => setAudioPlaybackBlocked(false))
+        .catch(() => {});
+    }
+    if (remoteVideoRef.current) {
+      void remoteVideoRef.current.play().catch(() => {});
+    }
+  };
+
+  // Single persistent non-display:none audio element kept mounted across minimized/fullscreen transitions
+  const persistentRemoteAudio = (
+    <audio
+      ref={remoteAudioRef}
+      autoPlay
+      playsInline
+      className="pointer-events-none fixed top-0 left-0 h-0 w-0 opacity-0"
+    />
+  );
+
   // 1. Incoming Ringing Call Prompt
   if (activeCall.direction === 'incoming' && activeCall.status === 'ringing') {
     return (
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Chamada de ${activeCall.callType === 'video' ? 'vídeo' : 'áudio'} recebida`}
-        className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-4 backdrop-blur-md sm:items-center"
-      >
-        <div className="w-full max-w-sm rounded-3xl border border-white/10 bg-zinc-950 p-6 text-center text-white shadow-2xl">
-          <div className="mx-auto inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-sky-300">
-            {activeCall.callType === 'video' ? (
-              <Video className="h-3.5 w-3.5" />
-            ) : (
-              <Phone className="h-3.5 w-3.5" />
-            )}
-            <span>
-              {activeCall.callType === 'video'
-                ? 'Chamada de vídeo recebida'
-                : 'Chamada de áudio recebida'}
-            </span>
-          </div>
+      <>
+        {persistentRemoteAudio}
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Chamada de ${activeCall.callType === 'video' ? 'vídeo' : 'áudio'} recebida`}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-4 backdrop-blur-md sm:items-center"
+        >
+          <div className="w-full max-w-sm rounded-3xl border border-white/10 bg-zinc-950 p-6 text-center text-white shadow-2xl">
+            <div className="mx-auto inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-sky-300">
+              {activeCall.callType === 'video' ? (
+                <Video className="h-3.5 w-3.5" />
+              ) : (
+                <Phone className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {activeCall.callType === 'video'
+                  ? 'Chamada de vídeo recebida'
+                  : 'Chamada de áudio recebida'}
+              </span>
+            </div>
 
-          <div className="mt-5 flex justify-center">
-            <div className="relative">
-              <span className="absolute -inset-2 animate-ping rounded-full bg-emerald-500/25" />
-              <AvatarRing src={peerAvatar} alt={peerUsername} size="xl" />
+            <div className="mt-5 flex justify-center">
+              <div className="relative">
+                <span className="absolute -inset-2 animate-ping rounded-full bg-emerald-500/25" />
+                <AvatarRing src={peerAvatar} alt={peerUsername} size="xl" />
+              </div>
+            </div>
+
+            <h2 className="mt-4 text-lg font-bold tracking-tight">{peerName}</h2>
+            <p className="text-xs text-zinc-400">@{peerUsername}</p>
+            <p className="mt-2 text-xs text-zinc-300">Chamando agora...</p>
+
+            <div className="mt-7 flex items-center justify-center gap-8">
+              <button
+                type="button"
+                onClick={rejectIncomingCall}
+                aria-label="Recusar chamada"
+                className="flex flex-col items-center gap-2"
+              >
+                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-600 text-white shadow-lg transition-transform hover:bg-rose-700 active:scale-95">
+                  <PhoneOff className="h-6 w-6" />
+                </span>
+                <span className="text-xs font-medium text-zinc-300">Recusar</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void acceptIncomingCall()}
+                aria-label="Atender chamada"
+                className="flex flex-col items-center gap-2"
+              >
+                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg transition-transform hover:bg-emerald-600 active:scale-95">
+                  {activeCall.callType === 'video' ? (
+                    <Video className="h-6 w-6" />
+                  ) : (
+                    <Phone className="h-6 w-6" />
+                  )}
+                </span>
+                <span className="text-xs font-medium text-zinc-300">Atender</span>
+              </button>
             </div>
           </div>
-
-          <h2 className="mt-4 text-lg font-bold tracking-tight">{peerName}</h2>
-          <p className="text-xs text-zinc-400">@{peerUsername}</p>
-          <p className="mt-2 text-xs text-zinc-300">Chamando agora...</p>
-
-          <div className="mt-7 flex items-center justify-center gap-8">
-            <button
-              type="button"
-              onClick={rejectIncomingCall}
-              aria-label="Recusar chamada"
-              className="flex flex-col items-center gap-2"
-            >
-              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-600 text-white shadow-lg transition-transform hover:bg-rose-700 active:scale-95">
-                <PhoneOff className="h-6 w-6" />
-              </span>
-              <span className="text-xs font-medium text-zinc-300">Recusar</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void acceptIncomingCall()}
-              aria-label="Atender chamada"
-              className="flex flex-col items-center gap-2"
-            >
-              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg transition-transform hover:bg-emerald-600 active:scale-95">
-                {activeCall.callType === 'video' ? (
-                  <Video className="h-6 w-6" />
-                ) : (
-                  <Phone className="h-6 w-6" />
-                )}
-              </span>
-              <span className="text-xs font-medium text-zinc-300">Atender</span>
-            </button>
-          </div>
         </div>
-      </div>
+      </>
     );
   }
 
@@ -166,7 +227,7 @@ export function CallOverlay() {
   if (activeCall.minimized) {
     return (
       <>
-        <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+        {persistentRemoteAudio}
         <div className="fixed top-14 right-3 left-3 z-50 mx-auto flex max-w-md items-center justify-between gap-2.5 rounded-2xl border border-zinc-700/80 bg-zinc-950/95 px-3 py-2 text-white shadow-xl backdrop-blur-md lg:top-4 lg:right-6 lg:left-auto lg:w-80">
           <button
             type="button"
@@ -187,6 +248,16 @@ export function CallOverlay() {
           </button>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {audioPlaybackBlocked && (
+              <button
+                type="button"
+                onClick={handleResumeBlockedAudio}
+                aria-label="Ativar som da chamada"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-amber-500 text-zinc-950 hover:bg-amber-400"
+              >
+                <Volume2 className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleCallMic}
@@ -227,7 +298,7 @@ export function CallOverlay() {
       aria-label={`Em chamada com ${peerName}`}
       className="fixed inset-0 z-50 flex h-[100dvh] flex-col justify-between overflow-hidden bg-zinc-950 text-white"
     >
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+      {persistentRemoteAudio}
 
       {/* Remote Video Stream Background */}
       {activeCall.callType === 'video' && remoteHasLiveVideo && (
@@ -279,6 +350,17 @@ export function CallOverlay() {
 
       {/* Center Stage (Avatar when audio call or remote video not active yet) */}
       <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center">
+        {audioPlaybackBlocked && (
+          <button
+            type="button"
+            onClick={handleResumeBlockedAudio}
+            className="mb-5 inline-flex items-center gap-2 rounded-full bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 shadow-lg transition-transform hover:bg-amber-400 active:scale-95"
+          >
+            <Volume2 className="h-4 w-4" />
+            <span>Toque para ativar o áudio da chamada</span>
+          </button>
+        )}
+
         {(!remoteHasLiveVideo || activeCall.callType === 'audio') && (
           <div className="flex flex-col items-center">
             <div className="relative">

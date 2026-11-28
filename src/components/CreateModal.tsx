@@ -6,9 +6,13 @@ import {
   Layers,
   Loader2,
   MapPin,
+  Music,
+  Palette,
   SlidersHorizontal,
   Sparkles,
   Square,
+  Trash2,
+  Type,
   Upload,
   Video,
   X,
@@ -16,7 +20,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
 import { STUDIO_SAMPLE_IMAGES } from '../data/seed';
-import { PostCategory, StudioAdjustments } from '../types';
+import { PostCategory, StudioAdjustments, TextPostStyle } from '../types';
 import {
   buildFilterString,
   DEFAULT_ADJUSTMENTS,
@@ -31,10 +35,16 @@ import {
   MediaStatusInfo,
   resolvePlayableMediaUrl,
 } from '../utils/media';
+import {
+  getStoryTemplateById,
+  getTextPostTheme,
+  STORY_COLOR_TEMPLATES,
+  TEXT_POST_THEMES,
+} from '../utils/storyTemplates';
 import { MediaImage } from './MediaImage';
 
 interface CreateModalProps {
-  initialMode?: 'post' | 'story' | 'reel';
+  initialMode?: 'post' | 'text' | 'story' | 'reel';
 }
 
 interface DraftMediaItem {
@@ -71,7 +81,8 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
-  const [mode, setMode] = useState<'post' | 'story' | 'reel'>(initialMode);
+  const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const [mode, setMode] = useState<'post' | 'text' | 'story' | 'reel'>(initialMode);
   const [step, setStep] = useState<'pick' | 'edit' | 'details'>('pick');
   const [mediaItems, setMediaItems] = useState<DraftMediaItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -82,6 +93,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const [location, setLocation] = useState('');
   const [category, setCategory] = useState<PostCategory>('Fotografia');
   const [audioTrack, setAudioTrack] = useState('Luz Natural · Instrumental');
+  const [textPostStyle, setTextPostStyle] = useState<TextPostStyle>('clean');
+  const [storyComposerTab, setStoryComposerTab] = useState<'photo' | 'template'>('photo');
+  const [storyTemplateId, setStoryTemplateId] = useState<string>(STORY_COLOR_TEMPLATES[0].id);
+  const [storyMusicUrl, setStoryMusicUrl] = useState('');
+  const [storyMusicTitle, setStoryMusicTitle] = useState('');
   const [isPublishing, setIsPublishing] = useState(false);
   const [mediaDeliveryStatus, setMediaDeliveryStatus] = useState<MediaStatusInfo | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -99,6 +115,17 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     error: s3UploadError,
   } = useS3Upload({
     fallbackToInlineMaxBytes: 3_500_000,
+  });
+
+  const {
+    uploadFile: uploadAudioWithS3,
+    cancelUpload: cancelAudioUpload,
+    reset: resetAudioUpload,
+    isUploading: uploadingAudio,
+    progress: audioUploadProgress,
+    error: audioUploadError,
+  } = useS3Upload({
+    fallbackToInlineMaxBytes: 420_000,
   });
 
   // Short-video camera recorder for Reels
@@ -145,11 +172,24 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   }, [isCreateOpen]);
 
   useEffect(() => {
+    if (isCreateOpen) {
+      setMode(initialMode);
+    }
+  }, [isCreateOpen, initialMode]);
+
+  useEffect(() => {
     if (s3UploadError) {
       setMediaError(s3UploadError);
       showToast(s3UploadError);
     }
   }, [s3UploadError, showToast]);
+
+  useEffect(() => {
+    if (audioUploadError) {
+      setMediaError(audioUploadError);
+      showToast(audioUploadError);
+    }
+  }, [audioUploadError, showToast]);
 
   if (!isCreateOpen) return null;
 
@@ -158,6 +198,8 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const resetAndClose = () => {
     cancelS3Upload();
     resetS3Upload();
+    cancelAudioUpload();
+    resetAudioUpload();
     stopCamera();
     setStep('pick');
     setMediaItems([]);
@@ -165,6 +207,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     setAdjustments(DEFAULT_ADJUSTMENTS);
     setCaption('');
     setLocation('');
+    setTextPostStyle('clean');
+    setStoryComposerTab('photo');
+    setStoryTemplateId(STORY_COLOR_TEMPLATES[0].id);
+    setStoryMusicUrl('');
+    setStoryMusicTitle('');
     setMediaError(null);
     setPreviewVideoError(false);
     setIsCreateOpen(false);
@@ -297,6 +344,36 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     await validateAndLoadVideoFile(file);
   };
 
+  const handleStoryMusicFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setMediaError(null);
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const isMp3OrAudio =
+      file.type.startsWith('audio/') || /\.(mp3|m4a|aac|wav|ogg)$/i.test(file.name);
+    if (!isMp3OrAudio) {
+      const msg = 'Selecione um arquivo de áudio MP3 válido.';
+      setMediaError(msg);
+      showToast(msg);
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      const msg = 'O arquivo MP3 excede o limite de 25 MB para Stories.';
+      setMediaError(msg);
+      showToast(msg);
+      return;
+    }
+
+    const uploaded = await uploadAudioWithS3(file, file.name);
+    if (!uploaded?.url) return;
+
+    setStoryMusicUrl(uploaded.url);
+    const cleanName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+    setStoryMusicTitle((prev) => prev.trim() || cleanName || 'Música MP3');
+    showToast('Música MP3 adicionada ao Story');
+  };
+
   const openReelCamera = async () => {
     setMediaError(null);
     if (!allowVideoReels) {
@@ -409,6 +486,49 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const activeItem = mediaItems[activeIdx];
   const isActiveVideo = activeItem?.mediaType === 'video';
 
+  const handlePublishTextPost = () => {
+    if (isPublishing || !caption.trim()) return;
+    setIsPublishing(true);
+    try {
+      publishPost({
+        mediaUrls: [],
+        mediaAssets: [],
+        postType: 'text',
+        textStyle: textPostStyle,
+        caption,
+        location,
+        category,
+        aspectRatio: '1:1',
+        isReel: false,
+      });
+      resetAndClose();
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handlePublishTemplateStory = () => {
+    if (isPublishing || !caption.trim()) return;
+    const tpl = getStoryTemplateById(storyTemplateId);
+    setIsPublishing(true);
+    try {
+      publishStory({
+        mediaUrl: '',
+        storyType: 'text',
+        templateId: tpl.id,
+        templateBg: tpl.bgStyle,
+        templateTextColor: tpl.textColor,
+        caption,
+        location,
+        musicUrl: storyMusicUrl || undefined,
+        musicTitle: storyMusicUrl ? storyMusicTitle.trim() || 'Música MP3' : undefined,
+      });
+      resetAndClose();
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
   const handlePublish = async () => {
     if (mediaItems.length === 0 || isPublishing) return;
     setIsPublishing(true);
@@ -435,13 +555,17 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
       if (mode === 'story') {
         publishStory({
           mediaUrl: renderedAssets[0].url,
+          storyType: 'media',
           caption,
           location,
+          musicUrl: storyMusicUrl || undefined,
+          musicTitle: storyMusicUrl ? storyMusicTitle.trim() || 'Música MP3' : undefined,
         });
       } else {
         publishPost({
           mediaUrls: renderedAssets.map((a) => a.url),
           mediaAssets: renderedAssets,
+          postType: 'media',
           caption,
           location,
           category,
@@ -495,7 +619,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
           <h2 className="text-base font-semibold text-zinc-950 dark:text-zinc-100">
             {step === 'pick'
-              ? 'Criar novo conteúdo'
+              ? mode === 'text'
+                ? 'Publicar texto no feed'
+                : mode === 'story' && storyComposerTab === 'template'
+                ? 'Criar Story com template'
+                : 'Criar novo conteúdo'
               : step === 'edit'
               ? isActiveVideo
                 ? 'Filtros e prévia do vídeo'
@@ -508,6 +636,26 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
           </h2>
 
           <div className="flex items-center gap-2">
+            {step === 'pick' && mode === 'text' && (
+              <button
+                type="button"
+                disabled={isPublishing || !caption.trim()}
+                onClick={handlePublishTextPost}
+                className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {isPublishing ? 'Publicando...' : 'Publicar texto'}
+              </button>
+            )}
+            {step === 'pick' && mode === 'story' && storyComposerTab === 'template' && (
+              <button
+                type="button"
+                disabled={isPublishing || uploadingAudio || !caption.trim()}
+                onClick={handlePublishTemplateStory}
+                className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {isPublishing ? 'Publicando...' : 'Publicar Story'}
+              </button>
+            )}
             {step === 'edit' && (
               <button
                 type="button"
@@ -521,7 +669,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
             {step === 'details' && (
               <button
                 type="button"
-                disabled={isPublishing}
+                disabled={isPublishing || uploadingAudio}
                 onClick={handlePublish}
                 className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
               >
@@ -539,11 +687,19 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
           </div>
         </div>
 
+        <input
+          ref={musicInputRef}
+          type="file"
+          accept=".mp3,audio/mpeg,audio/mp3,audio/*"
+          onChange={handleStoryMusicFileChange}
+          className="hidden"
+        />
+
         {/* Step 1: Pick Mode & Media */}
         {step === 'pick' && (
           <div className="flex-1 overflow-y-auto p-5 sm:p-6">
             {/* Format Switcher */}
-            <div className="mx-auto mb-6 flex max-w-md items-center gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
+            <div className="mx-auto mb-6 grid max-w-lg grid-cols-4 gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
               <button
                 type="button"
                 onClick={() => {
@@ -551,7 +707,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   setMode('post');
                   setMediaError(null);
                 }}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
                   mode === 'post'
                     ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
@@ -564,10 +720,26 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                 type="button"
                 onClick={() => {
                   stopCamera();
+                  setMode('text');
+                  setMediaError(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                  mode === 'text'
+                    ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
+                }`}
+              >
+                <Type className="h-4 w-4" />
+                <span>Texto</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopCamera();
                   setMode('story');
                   setMediaError(null);
                 }}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
                   mode === 'story'
                     ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
@@ -582,7 +754,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   setMode('reel');
                   setMediaError(null);
                 }}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
                   mode === 'reel'
                     ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
@@ -657,188 +829,492 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
               </div>
             )}
 
-            {/* Live Short Video Camera Stage for Reels */}
-            {camOpen && mode === 'reel' ? (
-              <div className="mb-6 overflow-hidden rounded-2xl border border-zinc-200 bg-black dark:border-zinc-800">
-                <div className="relative mx-auto aspect-[9/16] max-h-[340px] w-full max-w-[260px] bg-black">
-                  <video
-                    ref={camVideoRef}
-                    autoPlay
-                    muted
-                    playsInline
-                    className="h-full w-full object-cover"
-                  />
-                  <div className="absolute top-3 right-3 left-3 flex items-center justify-between text-xs font-semibold text-white">
-                    <span className="rounded-md bg-black/60 px-2 py-1 font-mono tabular-nums">
-                      {camSec}s / {maxReelDurationSec}s
-                    </span>
-                    <button
-                      type="button"
-                      onClick={stopCamera}
-                      className="rounded-md bg-black/60 px-2 py-1 hover:bg-black/80"
-                    >
-                      Cancelar
-                    </button>
+            {mode === 'text' ? (
+              <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+                {/* Live Feed Card Preview */}
+                {(() => {
+                  const themeCfg = getTextPostTheme(textPostStyle);
+                  return (
+                    <div className="flex flex-col justify-center">
+                      <p className="mb-2 text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        Prévia no feed
+                      </p>
+                      <div
+                        className={`flex min-h-[260px] flex-col justify-between rounded-2xl p-6 transition-colors ${themeCfg.cardClass}`}
+                      >
+                        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
+                          <span className={themeCfg.mutedClass}>{category}</span>
+                          {location.trim() && (
+                            <span className={`inline-flex items-center gap-1 ${themeCfg.mutedClass}`}>
+                              <MapPin className="h-3 w-3" />
+                              {location.trim()}
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`my-6 whitespace-pre-wrap break-words font-serif text-lg leading-relaxed sm:text-xl ${themeCfg.textClass}`}
+                        >
+                          {caption.trim() || 'Escreva um pensamento, notícia ou reflexão para compartilhar no feed...'}
+                        </p>
+                        <div className={`text-xs ${themeCfg.mutedClass}`}>
+                          Publicação de texto · Lumina
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Text Post Controls */}
+                <div className="space-y-4">
+                  <div>
+                    <p className="mb-2 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Estilo do cartão
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {TEXT_POST_THEMES.map((themeOption) => {
+                        const active = textPostStyle === themeOption.id;
+                        return (
+                          <button
+                            key={themeOption.id}
+                            type="button"
+                            onClick={() => setTextPostStyle(themeOption.id)}
+                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
+                              active
+                                ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                                : 'border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900'
+                            }`}
+                          >
+                            <span className={`h-3.5 w-3.5 rounded-full ${themeOption.swatchClass}`} />
+                            <span>{themeOption.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-                <div className="flex justify-center bg-zinc-950 p-3">
-                  {camRecording ? (
-                    <button
-                      type="button"
-                      onClick={stopReelRecording}
-                      className="inline-flex h-10 items-center gap-2 rounded-xl bg-rose-600 px-5 text-xs font-semibold text-white hover:bg-rose-700"
-                    >
-                      <Square className="h-3.5 w-3.5 fill-white" />
-                      <span>Parar e usar vídeo ({camSec}s)</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={startReelRecording}
-                      className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700"
-                    >
-                      <Video className="h-4 w-4" />
-                      <span>Iniciar gravação (máx {maxReelDurationSec}s)</span>
-                    </button>
-                  )}
+
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Texto da publicação
+                    </label>
+                    <textarea
+                      rows={6}
+                      maxLength={2200}
+                      value={caption}
+                      onChange={(e) => setCaption(e.target.value)}
+                      placeholder="Compartilhe uma ideia, citação, #hashtag ou @menção..."
+                      className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                    <p className="mt-1 text-right text-[11px] text-zinc-400 tabular-nums">
+                      {caption.length}/2200
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                        <MapPin className="h-3.5 w-3.5" />
+                        <span>Localização (opcional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={location}
+                        onChange={(e) => setLocation(e.target.value)}
+                        placeholder="Ex: São Paulo, Brasil"
+                        className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                        Categoria no Explorar
+                      </label>
+                      <select
+                        value={category}
+                        onChange={(e) => setCategory(e.target.value as PostCategory)}
+                        className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                      >
+                        {CATEGORIES.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
                 </div>
               </div>
             ) : (
-              /* Device Upload Zone */
-              <div className="mb-6 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 bg-zinc-50/70 px-6 py-8 text-center dark:border-zinc-700 dark:bg-zinc-900/40">
-                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-zinc-200/80 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
-                  {mode === 'reel' ? (
-                    <Video className="h-5 w-5" />
-                  ) : (
-                    <Upload className="h-5 w-5" />
-                  )}
-                </div>
-                <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  {mode === 'reel'
-                    ? 'Envie um vídeo curto ou foto para o seu Reel'
-                    : 'Envie fotos do seu dispositivo'}
-                </p>
-                <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                  {mode === 'reel'
-                    ? allowVideoReels
-                      ? `Regras do site: vídeos até ${maxVideoSizeMB} MB e máximo de ${maxReelDurationSec}s (MP4, WebM, MOV)`
-                      : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
-                    : mode === 'post'
-                    ? 'Selecione até 5 imagens para criar um carrossel'
-                    : 'Selecione uma imagem vertical ou horizontal para editar'}
-                </p>
-                {mode === 'reel' && allowVideoReels && mediaDeliveryStatus && (
-                  <p className="mt-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                    {mediaDeliveryStatus.storageProvider === 'aws-s3'
-                      ? `Entrega na nuvem: Amazon S3 (${mediaDeliveryStatus.bucket})${
-                          mediaDeliveryStatus.cloudFrontActive ? ' + CloudFront CDN' : ''
-                        }`
-                      : 'Entrega por streaming HTTP 206 no servidor (pronto para Amazon S3 nas integrações ADM)'}
-                  </p>
-                )}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept={mode === 'reel' && allowVideoReels ? 'video/*,image/*' : 'image/*'}
-                  multiple={mode === 'post'}
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-                <input
-                  ref={videoInputRef}
-                  type="file"
-                  accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogv"
-                  onChange={handleVideoFileOnly}
-                  className="hidden"
-                />
-
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  {mode === 'reel' && allowVideoReels && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={uploadingMedia}
-                        onClick={() => videoInputRef.current?.click()}
-                        className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                      >
-                        <Film className="h-4 w-4" />
-                        <span>{uploadingMedia ? 'Enviando...' : 'Selecionar vídeo curto'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={uploadingMedia}
-                        onClick={openReelCamera}
-                        className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        <Video className="h-4 w-4" />
-                        <span>Gravar agora</span>
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    disabled={uploadingMedia}
-                    onClick={() => fileInputRef.current?.click()}
-                    className={`inline-flex h-10 items-center gap-2 rounded-xl px-5 text-sm font-semibold disabled:opacity-50 ${
-                      mode === 'reel' && allowVideoReels
-                        ? 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
-                        : 'bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950'
-                    }`}
-                  >
-                    <ImagePlus className="h-4 w-4" />
-                    <span>{mode === 'reel' ? 'Selecionar foto' : 'Selecionar do computador'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Curated Studio Picker */}
-            <div>
-              <div className="mb-3 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  Ou escolha do acervo do estúdio
-                </h3>
-                {mediaItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleProceedFromSamples}
-                    className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
-                  >
-                    Editar selecionadas ({mediaItems.length})
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-6">
-                {STUDIO_SAMPLE_IMAGES.map((sample) => {
-                  const selectedIndex = mediaItems.findIndex((i) => i.url === sample.url);
-                  const isSelected = selectedIndex >= 0;
-                  return (
+              <>
+                {mode === 'story' && (
+                  <div className="mx-auto mb-5 flex max-w-xs items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 p-1 dark:border-zinc-800 dark:bg-zinc-900/70">
                     <button
-                      key={sample.url}
                       type="button"
-                      onClick={() => handlePickSample(sample.url)}
-                      className={`group relative aspect-square overflow-hidden rounded-xl border-2 transition-all ${
-                        isSelected
-                          ? 'border-sky-500 ring-2 ring-sky-500/30'
-                          : 'border-transparent hover:border-zinc-300 dark:hover:border-zinc-700'
+                      onClick={() => setStoryComposerTab('photo')}
+                      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                        storyComposerTab === 'photo'
+                          ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                          : 'text-zinc-600 dark:text-zinc-400'
                       }`}
                     >
-                      <MediaImage
-                        src={sample.url}
-                        alt={sample.label}
-                        className="h-full w-full object-cover"
-                      />
-                      {isSelected && (
-                        <span className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-sky-600 text-xs font-bold text-white">
-                          {mode === 'post' ? selectedIndex + 1 : <Check className="h-3.5 w-3.5" />}
-                        </span>
-                      )}
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      <span>Foto + MP3</span>
                     </button>
-                  );
-                })}
-              </div>
-            </div>
+                    <button
+                      type="button"
+                      onClick={() => setStoryComposerTab('template')}
+                      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                        storyComposerTab === 'template'
+                          ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                          : 'text-zinc-600 dark:text-zinc-400'
+                      }`}
+                    >
+                      <Palette className="h-3.5 w-3.5" />
+                      <span>Template colorido</span>
+                    </button>
+                  </div>
+                )}
+
+                {mode === 'story' && storyComposerTab === 'template' ? (
+                  <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+                    {(() => {
+                      const activeTpl = getStoryTemplateById(storyTemplateId);
+                      return (
+                        <div className="flex flex-col items-center justify-center">
+                          <div
+                            className="relative flex aspect-[9/16] max-h-[380px] w-full max-w-[230px] flex-col items-center justify-center overflow-hidden rounded-2xl p-5 text-center shadow-md"
+                            style={{
+                              background: activeTpl.bgStyle,
+                              color: activeTpl.textColor,
+                            }}
+                          >
+                            {storyMusicUrl && (
+                              <div className="absolute top-3 right-3 left-3 flex items-center justify-center gap-1.5 rounded-full bg-black/30 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
+                                <Music className="h-3 w-3 shrink-0" />
+                                <span className="truncate">
+                                  {storyMusicTitle || 'Música MP3'}
+                                </span>
+                              </div>
+                            )}
+                            <p className="whitespace-pre-wrap break-words font-serif text-lg font-semibold leading-snug">
+                              {caption.trim() || 'Digite sua mensagem no Story...'}
+                            </p>
+                            {location.trim() && (
+                              <span className="mt-4 inline-flex items-center gap-1 rounded-full bg-black/25 px-2.5 py-0.5 text-[11px] font-medium text-white">
+                                <MapPin className="h-3 w-3" />
+                                {location.trim()}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="space-y-4">
+                      <div>
+                        <p className="mb-2 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                          Cor do template
+                        </p>
+                        <div className="flex flex-wrap gap-2.5">
+                          {STORY_COLOR_TEMPLATES.map((tpl) => {
+                            const selected = tpl.id === storyTemplateId;
+                            return (
+                              <button
+                                key={tpl.id}
+                                type="button"
+                                onClick={() => setStoryTemplateId(tpl.id)}
+                                title={tpl.label}
+                                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-all ${
+                                  selected
+                                    ? 'border-sky-500 ring-2 ring-sky-500/25 dark:text-white'
+                                    : 'border-zinc-200 text-zinc-700 hover:border-zinc-400 dark:border-zinc-800 dark:text-zinc-300'
+                                }`}
+                              >
+                                <span
+                                  className="h-4 w-4 rounded-full border border-white/30"
+                                  style={{ background: tpl.previewSwatch }}
+                                />
+                                <span>{tpl.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-1.5 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                          Texto no Story
+                        </label>
+                        <textarea
+                          rows={4}
+                          maxLength={300}
+                          value={caption}
+                          onChange={(e) => setCaption(e.target.value)}
+                          placeholder="Digite o texto que aparecerá sobre o template colorido..."
+                          className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                        />
+                        <p className="mt-1 text-right text-[11px] text-zinc-400 tabular-nums">
+                          {caption.length}/300
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                          <MapPin className="h-3.5 w-3.5" />
+                          <span>Localização (opcional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={location}
+                          onChange={(e) => setLocation(e.target.value)}
+                          placeholder="Ex: Rio de Janeiro, Brasil"
+                          className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                        />
+                      </div>
+
+                      {/* MP3 Music Upload for Template Story */}
+                      <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                            <Music className="h-3.5 w-3.5 text-sky-500" />
+                            <span>Música MP3 (opcional)</span>
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={uploadingAudio}
+                              onClick={() => musicInputRef.current?.click()}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-[11px] font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950"
+                            >
+                              <Upload className="h-3 w-3" />
+                              <span>
+                                {uploadingAudio
+                                  ? `Enviando ${audioUploadProgress}%`
+                                  : storyMusicUrl
+                                  ? 'Trocar MP3'
+                                  : 'Selecionar MP3'}
+                              </span>
+                            </button>
+                            {storyMusicUrl && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStoryMusicUrl('');
+                                  setStoryMusicTitle('');
+                                }}
+                                aria-label="Remover música"
+                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200 text-zinc-500 hover:text-rose-600 dark:border-zinc-700"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {storyMusicUrl && (
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              value={storyMusicTitle}
+                              onChange={(e) => setStoryMusicTitle(e.target.value)}
+                              placeholder="Nome da música..."
+                              className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                            />
+                            <audio
+                              src={resolvePlayableMediaUrl(storyMusicUrl)}
+                              controls
+                              className="h-8 w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* Live Short Video Camera Stage for Reels */}
+                    {camOpen && mode === 'reel' ? (
+                      <div className="mb-6 overflow-hidden rounded-2xl border border-zinc-200 bg-black dark:border-zinc-800">
+                        <div className="relative mx-auto aspect-[9/16] max-h-[340px] w-full max-w-[260px] bg-black">
+                          <video
+                            ref={camVideoRef}
+                            autoPlay
+                            muted
+                            playsInline
+                            className="h-full w-full object-cover"
+                          />
+                          <div className="absolute top-3 right-3 left-3 flex items-center justify-between text-xs font-semibold text-white">
+                            <span className="rounded-md bg-black/60 px-2 py-1 font-mono tabular-nums">
+                              {camSec}s / {maxReelDurationSec}s
+                            </span>
+                            <button
+                              type="button"
+                              onClick={stopCamera}
+                              className="rounded-md bg-black/60 px-2 py-1 hover:bg-black/80"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex justify-center bg-zinc-950 p-3">
+                          {camRecording ? (
+                            <button
+                              type="button"
+                              onClick={stopReelRecording}
+                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-rose-600 px-5 text-xs font-semibold text-white hover:bg-rose-700"
+                            >
+                              <Square className="h-3.5 w-3.5 fill-white" />
+                              <span>Parar e usar vídeo ({camSec}s)</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={startReelRecording}
+                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700"
+                            >
+                              <Video className="h-4 w-4" />
+                              <span>Iniciar gravação (máx {maxReelDurationSec}s)</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      /* Device Upload Zone */
+                      <div className="mb-6 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 bg-zinc-50/70 px-6 py-8 text-center dark:border-zinc-700 dark:bg-zinc-900/40">
+                        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-zinc-200/80 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
+                          {mode === 'reel' ? (
+                            <Video className="h-5 w-5" />
+                          ) : (
+                            <Upload className="h-5 w-5" />
+                          )}
+                        </div>
+                        <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          {mode === 'reel'
+                            ? 'Envie um vídeo curto ou foto para o seu Reel'
+                            : 'Envie fotos do seu dispositivo'}
+                        </p>
+                        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                          {mode === 'reel'
+                            ? allowVideoReels
+                              ? `Regras do site: vídeos até ${maxVideoSizeMB} MB e máximo de ${maxReelDurationSec}s (MP4, WebM, MOV)`
+                              : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
+                            : mode === 'post'
+                            ? 'Selecione até 5 imagens para criar um carrossel'
+                            : 'Selecione uma imagem e adicione música MP3 opcional na próxima etapa'}
+                        </p>
+                        {mode === 'reel' && allowVideoReels && mediaDeliveryStatus && (
+                          <p className="mt-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            {mediaDeliveryStatus.storageProvider === 'aws-s3'
+                              ? `Entrega na nuvem: Amazon S3 (${mediaDeliveryStatus.bucket})${
+                                  mediaDeliveryStatus.cloudFrontActive ? ' + CloudFront CDN' : ''
+                                }`
+                              : 'Entrega por streaming HTTP 206 no servidor (pronto para Amazon S3 nas integrações ADM)'}
+                          </p>
+                        )}
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept={mode === 'reel' && allowVideoReels ? 'video/*,image/*' : 'image/*'}
+                          multiple={mode === 'post'}
+                          onChange={handleFileChange}
+                          className="hidden"
+                        />
+                        <input
+                          ref={videoInputRef}
+                          type="file"
+                          accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogv"
+                          onChange={handleVideoFileOnly}
+                          className="hidden"
+                        />
+
+                        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                          {mode === 'reel' && allowVideoReels && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={uploadingMedia}
+                                onClick={() => videoInputRef.current?.click()}
+                                className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                              >
+                                <Film className="h-4 w-4" />
+                                <span>{uploadingMedia ? 'Enviando...' : 'Selecionar vídeo curto'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={uploadingMedia}
+                                onClick={openReelCamera}
+                                className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                              >
+                                <Video className="h-4 w-4" />
+                                <span>Gravar agora</span>
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            disabled={uploadingMedia}
+                            onClick={() => fileInputRef.current?.click()}
+                            className={`inline-flex h-10 items-center gap-2 rounded-xl px-5 text-sm font-semibold disabled:opacity-50 ${
+                              mode === 'reel' && allowVideoReels
+                                ? 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
+                                : 'bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950'
+                            }`}
+                          >
+                            <ImagePlus className="h-4 w-4" />
+                            <span>{mode === 'reel' ? 'Selecionar foto' : 'Selecionar do computador'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Curated Studio Picker */}
+                    <div>
+                      <div className="mb-3 flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          Ou escolha do acervo do estúdio
+                        </h3>
+                        {mediaItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleProceedFromSamples}
+                            className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
+                          >
+                            Editar selecionadas ({mediaItems.length})
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-6">
+                        {STUDIO_SAMPLE_IMAGES.map((sample) => {
+                          const selectedIndex = mediaItems.findIndex((i) => i.url === sample.url);
+                          const isSelected = selectedIndex >= 0;
+                          return (
+                            <button
+                              key={sample.url}
+                              type="button"
+                              onClick={() => handlePickSample(sample.url)}
+                              className={`group relative aspect-square overflow-hidden rounded-xl border-2 transition-all ${
+                                isSelected
+                                  ? 'border-sky-500 ring-2 ring-sky-500/30'
+                                  : 'border-transparent hover:border-zinc-300 dark:hover:border-zinc-700'
+                              }`}
+                            >
+                              <MediaImage
+                                src={sample.url}
+                                alt={sample.label}
+                                className="h-full w-full object-cover"
+                              />
+                              {isSelected && (
+                                <span className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-sky-600 text-xs font-bold text-white">
+                                  {mode === 'post' ? selectedIndex + 1 : <Check className="h-3.5 w-3.5" />}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
           </div>
         )}
 
@@ -1123,6 +1599,63 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                           </option>
                         ))}
                       </select>
+                    </div>
+                  )}
+
+                  {mode === 'story' && (
+                    <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          <Music className="h-3.5 w-3.5 text-sky-500" />
+                          <span>Música MP3 na foto (opcional)</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={uploadingAudio}
+                            onClick={() => musicInputRef.current?.click()}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-[11px] font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950"
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>
+                              {uploadingAudio
+                                ? `Enviando ${audioUploadProgress}%`
+                                : storyMusicUrl
+                                ? 'Trocar MP3'
+                                : 'Selecionar MP3'}
+                            </span>
+                          </button>
+                          {storyMusicUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStoryMusicUrl('');
+                                setStoryMusicTitle('');
+                              }}
+                              aria-label="Remover música"
+                              className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200 text-zinc-500 hover:text-rose-600 dark:border-zinc-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {storyMusicUrl && (
+                        <div className="space-y-2 pt-1">
+                          <input
+                            type="text"
+                            value={storyMusicTitle}
+                            onChange={(e) => setStoryMusicTitle(e.target.value)}
+                            placeholder="Nome da música..."
+                            className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                          />
+                          <audio
+                            src={resolvePlayableMediaUrl(storyMusicUrl)}
+                            controls
+                            className="h-8 w-full"
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
 

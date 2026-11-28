@@ -21,6 +21,7 @@ import {
   isVideoAsset,
   resolvePlayableMediaUrl,
 } from '../utils/media';
+import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -197,6 +198,9 @@ export function PostCard({ post }: PostCardProps) {
     setCommentText('');
   };
 
+  const isTextPost = post.postType === 'text' || post.media.length === 0;
+  const textTheme = isTextPost ? getTextPostTheme(post.textStyle) : null;
+
   const aspectClass =
     post.aspectRatio === '1:1'
       ? 'aspect-square'
@@ -338,24 +342,59 @@ export function PostCard({ post }: PostCardProps) {
         </div>
       </div>
 
-      {/* Media Stage with Double-Tap & Carousel */}
-      <div
-        onDoubleClick={handleDoubleTap}
-        className={`relative w-full select-none overflow-hidden bg-zinc-100 dark:bg-zinc-900 ${aspectClass}`}
-      >
-        {isVideoAsset(post.media[slide]) ? (
-          <AutoPlayFeedVideo
-            src={post.media[slide]?.url}
-            filterCss={post.media[slide]?.filterCss}
-          />
-        ) : (
-          <MediaImage
-            src={post.media[slide]?.url}
-            alt={post.media[slide]?.alt || post.caption}
-            className="h-full w-full object-cover"
-            fallbackLabel={post.location || author.username}
-          />
-        )}
+      {/* Media or Text Stage with Double-Tap & Carousel */}
+      {isTextPost && textTheme ? (
+        <div
+          onDoubleClick={handleDoubleTap}
+          className="relative px-3 pt-1 pb-2 sm:px-4"
+        >
+          <div
+            className={`relative flex min-h-[210px] select-none flex-col justify-between rounded-2xl p-6 transition-colors ${textTheme.cardClass}`}
+          >
+            <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
+              <span className={textTheme.mutedClass}>{post.category}</span>
+            </div>
+            <div
+              className={`my-4 whitespace-pre-wrap break-words font-serif text-lg leading-relaxed sm:text-xl ${textTheme.textClass}`}
+            >
+              <RichCaption text={post.caption} />
+            </div>
+            <div className={`text-[11px] ${textTheme.mutedClass}`}>
+              @{author.username}
+            </div>
+            <AnimatePresence>
+              {showBurst && (
+                <motion.div
+                  initial={{ scale: 0.3, opacity: 0 }}
+                  animate={{ scale: 1.15, opacity: 1 }}
+                  exit={{ scale: 1.4, opacity: 0 }}
+                  transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                >
+                  <Heart className="h-24 w-24 fill-rose-500 text-rose-500 drop-shadow-xl" />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        </div>
+      ) : (
+        <div
+          onDoubleClick={handleDoubleTap}
+          className={`relative w-full select-none overflow-hidden bg-zinc-100 dark:bg-zinc-900 ${aspectClass}`}
+        >
+          {isVideoAsset(post.media[slide]) ? (
+            <AutoPlayFeedVideo
+              src={post.media[slide]?.url}
+              filterCss={post.media[slide]?.filterCss}
+            />
+          ) : (
+            <MediaImage
+              src={post.media[slide]?.url}
+              alt={post.media[slide]?.alt || post.caption}
+              className="h-full w-full object-cover"
+              fallbackLabel={post.location || author.username}
+            />
+          )}
 
         {/* Double-tap Heart Burst */}
         <AnimatePresence>
@@ -422,6 +461,7 @@ export function PostCard({ post }: PostCardProps) {
           </>
         )}
       </div>
+      )}
 
       {/* Action Bar */}
       <div className="flex items-center justify-between px-3 pt-2.5 pb-1 sm:px-4">
@@ -509,7 +549,7 @@ export function PostCard({ post }: PostCardProps) {
           </div>
         )}
 
-        {post.caption && (
+        {!isTextPost && post.caption && (
           <div className="text-sm leading-relaxed text-zinc-900 dark:text-zinc-100">
             <ProfileHoverCard userId={author.id}>
               <button

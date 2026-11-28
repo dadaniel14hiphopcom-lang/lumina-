@@ -22,6 +22,7 @@ import {
   Share2,
   Shield,
   Sun,
+  Type,
   Upload,
   X,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ import {
   isVideoAsset,
   resolvePlayableMediaUrl,
 } from '../utils/media';
+import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -168,7 +170,13 @@ export function ProfileView() {
   );
 
   const userReels = useMemo(
-    () => userPosts.filter((p) => p.isReel || p.aspectRatio === '9:16'),
+    () =>
+      userPosts.filter(
+        (p) =>
+          p.postType !== 'text' &&
+          p.media.length > 0 &&
+          (p.isReel || p.aspectRatio === '9:16')
+      ),
     [userPosts]
   );
 
@@ -735,6 +743,8 @@ export function ProfileView() {
             const totalComments =
               post.comments.length +
               post.comments.reduce((acc, c) => acc + c.replies.length, 0);
+            const isTextPost = post.postType === 'text' || post.media.length === 0;
+            const textTheme = getTextPostTheme(post.textStyle);
             return (
               <button
                 key={post.id}
@@ -742,7 +752,17 @@ export function ProfileView() {
                 onClick={() => setSelectedPostId(post.id)}
                 className="group relative aspect-square overflow-hidden bg-zinc-100 dark:bg-zinc-900 sm:rounded-md"
               >
-                {isVideoAsset(post.media[0]) ? (
+                {isTextPost ? (
+                  <div
+                    className={`flex h-full w-full items-center justify-center p-3 text-center transition-transform duration-300 group-hover:scale-[1.03] ${textTheme.cardClass}`}
+                  >
+                    <p
+                      className={`line-clamp-4 text-[11px] font-semibold leading-snug sm:text-xs ${textTheme.textClass}`}
+                    >
+                      {post.caption}
+                    </p>
+                  </div>
+                ) : isVideoAsset(post.media[0]) ? (
                   <video
                     src={resolvePlayableMediaUrl(post.media[0]?.url)}
                     muted
@@ -757,9 +777,11 @@ export function ProfileView() {
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                   />
                 )}
-                {(post.isReel || post.media.length > 1) && (
+                {(isTextPost || post.isReel || post.media.length > 1) && (
                   <span className="absolute top-2 right-2 rounded-full bg-black/55 p-1 text-white">
-                    {post.isReel ? (
+                    {isTextPost ? (
+                      <Type className="h-3.5 w-3.5" />
+                    ) : post.isReel ? (
                       <Film className="h-3.5 w-3.5" />
                     ) : (
                       <Layers className="h-3.5 w-3.5" />

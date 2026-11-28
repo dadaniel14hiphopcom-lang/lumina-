@@ -319,3 +319,49 @@ export async function lookupCachedProfileInstant(slugOrId: string): Promise<User
     }
   });
 }
+
+export async function removeCachedProfile(
+  userId: string,
+  uid?: string,
+  username?: string
+): Promise<void> {
+  const cleanId = userId.trim();
+  const cleanUid = (uid || '').trim();
+  const cleanHandle = (username || '').trim().toLowerCase().replace(/^@/, '');
+
+  if (cleanId) memoryProfileIndex.delete(`id:${cleanId}`);
+  if (cleanUid) memoryProfileIndex.delete(`uid:${cleanUid}`);
+  if (cleanHandle) memoryProfileIndex.delete(`u:${cleanHandle}`);
+
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = readCachedProfilesSync();
+      const filtered = existing.filter((u) => {
+        if (cleanId && u.id === cleanId) return false;
+        if (cleanUid && (u.uid === cleanUid || u.id === cleanUid)) return false;
+        if (cleanHandle && u.username.trim().toLowerCase() === cleanHandle) return false;
+        return true;
+      });
+      localStorage.setItem(LS_PROFILE_CACHE_KEY, JSON.stringify(filtered));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  const db = await openProfileIDB();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      if (cleanId) store.delete(cleanId);
+      if (cleanUid && cleanUid !== cleanId) store.delete(cleanUid);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}

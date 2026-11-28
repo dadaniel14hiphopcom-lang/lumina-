@@ -476,7 +476,10 @@ export function ReelsView() {
   const reels = useMemo(
     () =>
       posts.filter(
-        (p) => p.isReel || p.aspectRatio === '9:16' || p.aspectRatio === '4:5'
+        (p) =>
+          p.postType !== 'text' &&
+          p.media.length > 0 &&
+          (p.isReel || p.aspectRatio === '9:16' || p.aspectRatio === '4:5')
       ),
     [posts]
   );

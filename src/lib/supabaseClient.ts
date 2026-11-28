@@ -1,4 +1,11 @@
-import type { DirectMessage, DirectThread, MediaAsset, Post, PostCategory, PostComment, StoryItem, UserProfile } from '../types';
+import type { DirectMessage, DirectThread, MediaAsset, Post, PostCategory, PostComment, StoryItem, TextPostStyle, UserProfile } from '../types';
+import {
+  encodeStoryTemplateMarker,
+  encodeTextPostMarker,
+  parseStoryTemplateMarker,
+  parseTextPostMarker,
+  sanitizeTextPostStyle,
+} from '../utils/storyTemplates';
 
 export const DEFAULT_SUPABASE_URL = 'https://jpllpvfunpsqexnvjgdt.supabase.co';
 const ADMIN_LOCAL_STATE_KEY = 'lumina_admin_local_state_v1';
@@ -29,6 +36,8 @@ const SELECT_POSTS_EXTENDED =
 const SELECT_POSTS_CORE =
   'id,author_id,caption,location,category,aspect_ratio,is_reel,media_urls,created_at';
 
+const SELECT_STORIES_EXTENDED =
+  'id,author_id,author_uid,media_url,caption,location,story_type,template_id,template_bg,template_text_color,music_url,music_title,viewed_by,reactions,created_at,expires_at';
 const SELECT_STORIES =
   'id,author_id,author_uid,media_url,caption,location,viewed_by,reactions,created_at,expires_at';
 
@@ -1774,10 +1783,27 @@ function mapBrowserSupabasePostRow(r: Record<string, unknown>): Post | null {
   const rawUrls = Array.isArray(r.media_urls) ? (r.media_urls as unknown[]) : [];
   const caption = String(r.caption || '');
 
+  let markerTextStyle: TextPostStyle | null = null;
+  for (const u of rawUrls) {
+    if (typeof u === 'string') {
+      const parsed = parseTextPostMarker(u);
+      if (parsed) {
+        markerTextStyle = parsed;
+        break;
+      }
+    }
+  }
+
   const media: MediaAsset[] =
     rawAssets.length > 0
       ? rawAssets
-          .filter((m) => m && typeof m.url === 'string' && m.url.trim().length > 0)
+          .filter(
+            (m) =>
+              m &&
+              typeof m.url === 'string' &&
+              m.url.trim().length > 0 &&
+              !parseTextPostMarker(m.url)
+          )
           .map((m, idx) => ({
             id: typeof m.id === 'string' && m.id ? m.id : `m_${id}_${idx}`,
             url: String(m.url).trim(),
@@ -1787,7 +1813,10 @@ function mapBrowserSupabasePostRow(r: Record<string, unknown>): Post | null {
             durationSec: typeof m.durationSec === 'number' ? m.durationSec : undefined,
           }))
       : rawUrls
-          .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+          .filter(
+            (u): u is string =>
+              typeof u === 'string' && u.trim().length > 0 && !parseTextPostMarker(u)
+          )
           .map((u, idx) => {
             const isVid =
               /\.(mp4|webm|mov|m4v|ogv)(\?|$)/i.test(u) || /^data:video\//i.test(u);
@@ -1799,7 +1828,11 @@ function mapBrowserSupabasePostRow(r: Record<string, unknown>): Post | null {
             };
           });
 
-  if (media.length === 0) return null;
+  const isTextPost =
+    r.post_type === 'text' ||
+    markerTextStyle !== null ||
+    (media.length === 0 && caption.trim().length > 0);
+  if (!isTextPost && media.length === 0) return null;
 
   const createdMs =
     typeof r.created_at === 'string'
@@ -1821,12 +1854,14 @@ function mapBrowserSupabasePostRow(r: Record<string, unknown>): Post | null {
     id,
     authorId,
     authorUid: typeof r.author_uid === 'string' && r.author_uid ? r.author_uid : undefined,
+    postType: isTextPost ? 'text' : 'media',
+    textStyle: isTextPost ? sanitizeTextPostStyle(r.text_style ?? markerTextStyle) : undefined,
     media,
     caption,
     location: typeof r.location === 'string' && r.location.trim() ? r.location.trim() : undefined,
     category: (typeof r.category === 'string' && r.category ? r.category : 'Fotografia') as PostCategory,
     aspectRatio: validAspect,
-    isReel: Boolean(r.is_reel),
+    isReel: isTextPost ? false : Boolean(r.is_reel),
     audioTrack: typeof r.audio_track === 'string' && r.audio_track ? r.audio_track : undefined,
     likes: parseStringArray(r.likes),
     savedBy: parseStringArray(r.saved_by),
@@ -1920,19 +1955,22 @@ export async function upsertPostToSupabaseBrowser(
       .filter((item): item is NonNullable<typeof item> => item !== null)
       .slice(0, 10);
 
-    if (safeAssets.length === 0) return false;
+    const isTextPost = post.postType === 'text' || safeAssets.length === 0;
+    if (isTextPost && !(post.caption || '').trim()) return false;
 
     const fullRow = {
       id: post.id,
       author_id: post.authorId,
       author_uid: post.authorUid || null,
-      caption: (post.caption || '').slice(0, 1200),
+      caption: (post.caption || '').slice(0, 2200),
       location: post.location ? post.location.slice(0, 120) : null,
       category: post.category || 'Fotografia',
-      aspect_ratio: post.aspectRatio || '4:5',
-      is_reel: Boolean(post.isReel),
-      media_urls: safeAssets.map((a) => a.url),
-      media_assets: safeAssets,
+      aspect_ratio: post.aspectRatio || (isTextPost ? '1:1' : '4:5'),
+      is_reel: isTextPost ? false : Boolean(post.isReel),
+      media_urls: isTextPost
+        ? [encodeTextPostMarker(post.textStyle)]
+        : safeAssets.map((a) => a.url),
+      media_assets: isTextPost ? [] : safeAssets,
       audio_track: post.audioTrack ? post.audioTrack.slice(0, 120) : null,
       likes: post.likes.slice(0, 2000),
       saved_by: post.savedBy.slice(0, 2000),
@@ -2009,6 +2047,69 @@ export async function deletePostFromSupabaseBrowser(
   }
 }
 
+export async function deleteUserFromSupabaseBrowser(
+  config: BrowserSupabaseConfig,
+  target: { userId: string; uid?: string; username?: string }
+): Promise<boolean> {
+  if (!target.userId || !config.anonKey || isServiceRoleOrSecretKey(config.anonKey)) return false;
+  try {
+    const origin = normalizeSupabaseOrigin(config.projectUrl);
+    const schema = sanitizeSupabaseSchemaName(config.schemaName);
+    const ids = Array.from(
+      new Set([target.userId.trim(), target.uid?.trim() || ''].filter(Boolean))
+    );
+    const headers = {
+      ...buildBrowserSupabaseHeaders(config.anonKey),
+      'Content-Profile': schema,
+    };
+
+    for (const id of ids) {
+      await fetch(`${origin}/rest/v1/lumina_posts?author_id=eq.${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null);
+      await fetch(`${origin}/rest/v1/lumina_stories?author_id=eq.${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => null);
+    }
+
+    const userRes = await fetch(
+      `${origin}/rest/v1/lumina_users?id=eq.${encodeURIComponent(target.userId)}`,
+      {
+        method: 'DELETE',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (target.uid && target.uid !== target.userId) {
+      await fetch(
+        `${origin}/rest/v1/lumina_users?auth_uid=eq.${encodeURIComponent(target.uid)}`,
+        {
+          method: 'DELETE',
+          headers,
+          signal: AbortSignal.timeout(5000),
+        }
+      ).catch(() => null);
+    }
+    if (target.username) {
+      await fetch(
+        `${origin}/rest/v1/lumina_users?username=eq.${encodeURIComponent(target.username.toLowerCase())}`,
+        {
+          method: 'DELETE',
+          headers,
+          signal: AbortSignal.timeout(5000),
+        }
+      ).catch(() => null);
+    }
+    return userRes.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function syncPostsToSupabaseFromBrowser(
   config: BrowserSupabaseConfig,
   posts: Post[]
@@ -2026,8 +2127,11 @@ export async function syncPostsToSupabaseFromBrowser(
 function mapBrowserSupabaseStoryRow(r: Record<string, unknown>): StoryItem | null {
   const id = String(r.id || '').trim();
   const authorId = String(r.author_id || '').trim();
-  const mediaUrl = typeof r.media_url === 'string' ? r.media_url.trim() : '';
-  if (!id || !authorId || !mediaUrl) return null;
+  const rawMediaUrl = typeof r.media_url === 'string' ? r.media_url.trim() : '';
+  const parsedTpl = parseStoryTemplateMarker(rawMediaUrl);
+  const isTextStory = r.story_type === 'text' || parsedTpl !== null;
+  const mediaUrl = parsedTpl ? '' : rawMediaUrl;
+  if (!id || !authorId || (!isTextStory && !mediaUrl)) return null;
 
   const createdMs =
     typeof r.created_at === 'string'
@@ -2042,6 +2146,21 @@ function mapBrowserSupabaseStoryRow(r: Record<string, unknown>): StoryItem | nul
     id,
     authorId,
     authorUid: typeof r.author_uid === 'string' && r.author_uid ? r.author_uid : undefined,
+    storyType: isTextStory ? 'text' : 'media',
+    templateId:
+      typeof r.template_id === 'string' && r.template_id
+        ? r.template_id
+        : parsedTpl?.id,
+    templateBg:
+      typeof r.template_bg === 'string' && r.template_bg
+        ? r.template_bg
+        : parsedTpl?.bgStyle,
+    templateTextColor:
+      typeof r.template_text_color === 'string' && r.template_text_color
+        ? r.template_text_color
+        : parsedTpl?.textColor,
+    musicUrl: typeof r.music_url === 'string' && r.music_url ? r.music_url : undefined,
+    musicTitle: typeof r.music_title === 'string' && r.music_title ? r.music_title : undefined,
     mediaUrl,
     caption: typeof r.caption === 'string' && r.caption.trim() ? r.caption.trim() : undefined,
     location: typeof r.location === 'string' && r.location.trim() ? r.location.trim() : undefined,
@@ -2086,24 +2205,27 @@ export async function fetchPublicStoriesFromSupabaseBrowser(
         ? `&author_id=in.(${encodeURIComponent(quotedList)})`
         : '';
 
-    for (const clause of [extendedAuthorClause, coreAuthorClause]) {
-      const res = await fetch(
-        `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${clause}&order=created_at.desc&limit=100`,
-        {
-          method: 'GET',
-          headers: {
-            ...buildBrowserSupabaseHeaders(config.anonKey, undefined, true),
-            'Accept-Profile': schema,
-          },
-          signal: AbortSignal.timeout(5000),
-        }
-      );
+    const urls = [
+      `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES_EXTENDED}&created_at=gte.${encodeURIComponent(sinceIso)}${extendedAuthorClause}&order=created_at.desc&limit=100`,
+      `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${extendedAuthorClause}&order=created_at.desc&limit=100`,
+      `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${coreAuthorClause}&order=created_at.desc&limit=100`,
+    ];
+
+    for (const url of urls) {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          ...buildBrowserSupabaseHeaders(config.anonKey, undefined, true),
+          'Accept-Profile': schema,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
       if (res.ok) {
         const rows = (await res.json()) as Array<Record<string, unknown>>;
         if (!Array.isArray(rows)) return [];
         return rows.map(mapBrowserSupabaseStoryRow).filter((s): s is StoryItem => s !== null);
       }
-      if (res.status !== 400 || !clause) break;
+      if (res.status !== 400) break;
     }
     return [];
   } catch {
@@ -2118,47 +2240,42 @@ export async function upsertStoryToSupabaseBrowser(
   if (!story.id || !story.authorId || !config.anonKey || isServiceRoleOrSecretKey(config.anonKey)) {
     return false;
   }
-  const safeMedia = compactBrowserMediaUrl(story.mediaUrl, 260_000);
+  const isTextStory = story.storyType === 'text' || !story.mediaUrl;
+  const safeMedia = isTextStory
+    ? encodeStoryTemplateMarker(story.templateId)
+    : compactBrowserMediaUrl(story.mediaUrl, 260_000);
   if (!safeMedia) return false;
+  const safeMusicUrl = story.musicUrl ? compactBrowserMediaUrl(story.musicUrl, 480_000) : null;
   try {
     const origin = normalizeSupabaseOrigin(config.projectUrl);
     const schema = sanitizeSupabaseSchemaName(config.schemaName);
     const createdAt = story.createdAt || Date.now();
-    const fullBody = {
+    const coreBody = {
       id: story.id,
       author_id: story.authorId,
-      author_uid: story.authorUid || null,
       media_url: safeMedia,
       caption: story.caption ? story.caption.slice(0, 300) : null,
-      location: story.location ? story.location.slice(0, 120) : null,
       viewed_by: story.viewedBy.slice(0, 2000),
       reactions: story.reactions.slice(0, 500),
       created_at: new Date(createdAt).toISOString(),
+    };
+    const fullBody = {
+      ...coreBody,
+      author_uid: story.authorUid || null,
+      location: story.location ? story.location.slice(0, 120) : null,
       expires_at: new Date(createdAt + 24 * 60 * 60 * 1000).toISOString(),
     };
-    const res = await fetch(`${origin}/rest/v1/lumina_stories?on_conflict=id`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...buildBrowserSupabaseHeaders(config.anonKey),
-        'Content-Profile': schema,
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-      },
-      body: JSON.stringify(fullBody),
-      signal: AbortSignal.timeout(6000),
-    });
-    if (res.ok) return true;
-    if (res.status === 400) {
-      const coreBody = {
-        id: fullBody.id,
-        author_id: fullBody.author_id,
-        media_url: fullBody.media_url,
-        caption: fullBody.caption,
-        viewed_by: fullBody.viewed_by,
-        reactions: fullBody.reactions,
-        created_at: fullBody.created_at,
-      };
-      const retry = await fetch(`${origin}/rest/v1/lumina_stories?on_conflict=id`, {
+    const extendedBody = {
+      ...fullBody,
+      story_type: story.storyType || 'media',
+      template_id: story.templateId || null,
+      template_bg: story.templateBg || null,
+      template_text_color: story.templateTextColor || null,
+      music_url: safeMusicUrl,
+      music_title: story.musicTitle ? story.musicTitle.slice(0, 120) : null,
+    };
+    for (const payload of [extendedBody, fullBody, coreBody]) {
+      const res = await fetch(`${origin}/rest/v1/lumina_stories?on_conflict=id`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2166,10 +2283,11 @@ export async function upsertStoryToSupabaseBrowser(
           'Content-Profile': schema,
           Prefer: 'resolution=merge-duplicates,return=minimal',
         },
-        body: JSON.stringify(coreBody),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(6000),
       });
-      return retry.ok;
+      if (res.ok) return true;
+      if (res.status !== 400) break;
     }
     return false;
   } catch {

@@ -87,11 +87,21 @@ export interface MediaAsset {
   durationSec?: number;
 }
 
+export type TextPostStyle =
+  | 'clean'
+  | 'warm'
+  | 'slate'
+  | 'rose'
+  | 'emerald'
+  | 'sky';
+
 export interface Post {
   id: string;
   authorId: string;
   authorUid?: string;
   media: MediaAsset[];
+  postType?: 'media' | 'text';
+  textStyle?: TextPostStyle;
   caption: string;
   location?: string;
   category: PostCategory;
@@ -109,6 +119,12 @@ export interface StoryItem {
   authorId: string;
   authorUid?: string;
   mediaUrl: string;
+  storyType?: 'media' | 'text';
+  templateId?: string;
+  templateBg?: string;
+  templateTextColor?: string;
+  musicUrl?: string;
+  musicTitle?: string;
   caption?: string;
   location?: string;
   createdAt: number;

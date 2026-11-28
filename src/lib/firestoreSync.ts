@@ -277,6 +277,83 @@ export async function adminUpdateProfileFlagsInCloud(
   }
 }
 
+export async function adminDeleteUserInCloud(
+  target: Pick<UserProfile, 'id' | 'uid' | 'username'>,
+  fbUser: FirebaseUser | null
+): Promise<boolean> {
+  if (!fbUser || !fbUser.emailVerified || fbUser.email?.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+    return false;
+  }
+  await ensureAdminDocIfMatched(fbUser);
+
+  const candidateProfileIds = Array.from(
+    new Set([toValidFirestoreId(target.id), target.uid ? toValidFirestoreId(target.uid) : ''].filter(Boolean))
+  );
+
+  for (const pid of candidateProfileIds) {
+    try {
+      const ref = doc(db, 'profiles', pid);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await deleteDoc(ref);
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `profiles/${pid}`);
+    }
+  }
+
+  if (target.uid) {
+    const uidId = toValidFirestoreId(target.uid);
+    try {
+      const privRef = doc(db, 'users_private', uidId);
+      const privSnap = await getDoc(privRef);
+      if (privSnap.exists()) {
+        await deleteDoc(privRef);
+      }
+    } catch {
+      // Non-fatal if private PII doc does not exist
+    }
+  }
+
+  const authorKeys = Array.from(
+    new Set([target.id, target.uid || '', ...candidateProfileIds].filter(Boolean))
+  ).slice(0, 10);
+
+  if (authorKeys.length > 0) {
+    try {
+      const [postsById, postsByUid] = await Promise.all([
+        getDocs(query(collection(db, 'posts'), where('authorId', 'in', authorKeys))),
+        getDocs(query(collection(db, 'posts'), where('authorUid', 'in', authorKeys))),
+      ]);
+      const seenPostIds = new Set<string>();
+      for (const d of [...postsById.docs, ...postsByUid.docs]) {
+        if (seenPostIds.has(d.id)) continue;
+        seenPostIds.add(d.id);
+        await deleteDoc(doc(db, 'posts', d.id)).catch(() => {});
+      }
+    } catch {
+      // Non-fatal post cleanup error
+    }
+
+    try {
+      const [storiesById, storiesByUid] = await Promise.all([
+        getDocs(query(collection(db, 'stories'), where('authorId', 'in', authorKeys))),
+        getDocs(query(collection(db, 'stories'), where('authorUid', 'in', authorKeys))),
+      ]);
+      const seenStoryIds = new Set<string>();
+      for (const d of [...storiesById.docs, ...storiesByUid.docs]) {
+        if (seenStoryIds.has(d.id)) continue;
+        seenStoryIds.add(d.id);
+        await deleteDoc(doc(db, 'stories', d.id)).catch(() => {});
+      }
+    } catch {
+      // Non-fatal story cleanup error
+    }
+  }
+
+  return true;
+}
+
 export async function fetchAllProfilesFromCloud(
   fbUser: FirebaseUser | null
 ): Promise<UserProfile[]> {
@@ -387,11 +464,27 @@ function mapDocToProfile(idFallback: string, data: Record<string, unknown>): Use
 }
 
 function mapDocToPost(idFallback: string, data: Record<string, unknown>): Post {
+  const media = Array.isArray(data.media) ? (data.media as Post['media']) : [];
+  const postType: Post['postType'] =
+    data.postType === 'text' || (media.length === 0 && typeof data.caption === 'string' && data.caption.length > 0)
+      ? 'text'
+      : 'media';
+  const textStyle =
+    data.textStyle === 'clean' ||
+    data.textStyle === 'warm' ||
+    data.textStyle === 'slate' ||
+    data.textStyle === 'rose' ||
+    data.textStyle === 'emerald' ||
+    data.textStyle === 'sky'
+      ? data.textStyle
+      : undefined;
   return {
     id: String(data.id || idFallback),
     authorId: String(data.authorId || ''),
     authorUid: typeof data.authorUid === 'string' ? data.authorUid : undefined,
-    media: Array.isArray(data.media) ? (data.media as Post['media']) : [],
+    media,
+    postType,
+    textStyle,
     caption: String(data.caption || ''),
     location: typeof data.location === 'string' ? data.location : undefined,
     category: (data.category as Post['category']) || 'Fotografia',
@@ -414,6 +507,13 @@ function mapDocToStory(idFallback: string, data: Record<string, unknown>): Story
     authorId: String(data.authorId || ''),
     authorUid: typeof data.authorUid === 'string' ? data.authorUid : undefined,
     mediaUrl: String(data.mediaUrl || ''),
+    storyType: data.storyType === 'text' ? 'text' : 'media',
+    templateId: typeof data.templateId === 'string' ? data.templateId : undefined,
+    templateBg: typeof data.templateBg === 'string' ? data.templateBg : undefined,
+    templateTextColor:
+      typeof data.templateTextColor === 'string' ? data.templateTextColor : undefined,
+    musicUrl: typeof data.musicUrl === 'string' ? data.musicUrl : undefined,
+    musicTitle: typeof data.musicTitle === 'string' ? data.musicTitle : undefined,
     caption: typeof data.caption === 'string' ? data.caption : undefined,
     location: typeof data.location === 'string' ? data.location : undefined,
     viewedBy: Array.isArray(data.viewedBy) ? (data.viewedBy as string[]) : [],
@@ -514,7 +614,9 @@ export async function fetchUserProfileAndMediaFromCloud(
       ]);
       for (const d of [...postsByAuthorId.docs, ...postsByAuthorUid.docs]) {
         const post = mapDocToPost(d.id, d.data());
-        if (post.id && post.media.length > 0) postsMap.set(post.id, post);
+        if (post.id && (post.media.length > 0 || post.postType === 'text')) {
+          postsMap.set(post.id, post);
+        }
       }
     }
   } catch (error) {
@@ -541,7 +643,7 @@ export async function fetchUserProfileAndMediaFromCloud(
       ]);
       for (const d of [...storiesByAuthorId.docs, ...storiesByAuthorUid.docs]) {
         const st = mapDocToStory(d.id, d.data());
-        if (st.id && st.mediaUrl) storiesMap.set(st.id, st);
+        if (st.id && (st.mediaUrl || st.storyType === 'text')) storiesMap.set(st.id, st);
       }
     }
   } catch (error) {
@@ -743,7 +845,9 @@ export async function createPostInCloud(
     }))
     .filter((m) => m.url.length > 0);
 
-  if (safeMedia.length === 0) return;
+  const isTextPost = post.postType === 'text';
+  if (safeMedia.length === 0 && !isTextPost) return;
+  if (isTextPost && !post.caption?.trim()) return;
 
   try {
     const payload: Record<string, unknown> = {
@@ -751,7 +855,8 @@ export async function createPostInCloud(
       authorId: toValidFirestoreId(post.authorId),
       authorUid: fbUser.uid,
       visibility: 'public',
-      media: safeMedia,
+      media: isTextPost ? [] : safeMedia,
+      postType: isTextPost ? 'text' : 'media',
       caption: (post.caption || '').slice(0, 2200),
       category: post.category,
       aspectRatio: post.aspectRatio,
@@ -762,6 +867,7 @@ export async function createPostInCloud(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (isTextPost && post.textStyle) payload.textStyle = post.textStyle;
     if (post.location) payload.location = post.location.slice(0, 120);
     if (typeof post.isReel === 'boolean') payload.isReel = post.isReel;
     if (post.audioTrack) payload.audioTrack = post.audioTrack.slice(0, 120);
@@ -809,7 +915,9 @@ export async function createStoryInCloud(
   fbUser: FirebaseUser
 ): Promise<void> {
   if (!fbUser.emailVerified) return;
-  if (!story.mediaUrl || story.mediaUrl.length > 540_000) return;
+  const isTextStory = story.storyType === 'text';
+  if (!isTextStory && (!story.mediaUrl || story.mediaUrl.length > 540_000)) return;
+  if (isTextStory && !story.caption?.trim()) return;
   await upsertOwnProfileInCloud(authorProfile, fbUser);
 
   const storyId = toValidFirestoreId(story.id);
@@ -820,13 +928,21 @@ export async function createStoryInCloud(
       authorId: toValidFirestoreId(story.authorId),
       authorUid: fbUser.uid,
       active: true,
-      mediaUrl: story.mediaUrl,
+      mediaUrl: isTextStory ? '' : story.mediaUrl,
+      storyType: isTextStory ? 'text' : 'media',
       viewedBy: (story.viewedBy || []).slice(0, 500),
       reactions: (story.reactions || []).slice(0, 200),
       createdAtMs: story.createdAt || Date.now(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (story.templateId) payload.templateId = story.templateId.slice(0, 40);
+    if (story.templateBg) payload.templateBg = story.templateBg.slice(0, 220);
+    if (story.templateTextColor) payload.templateTextColor = story.templateTextColor.slice(0, 40);
+    if (story.musicUrl && story.musicUrl.length <= 540_000 && !story.musicUrl.startsWith('blob:')) {
+      payload.musicUrl = story.musicUrl;
+    }
+    if (story.musicTitle) payload.musicTitle = story.musicTitle.slice(0, 140);
     if (story.caption) payload.caption = story.caption.slice(0, 300);
     if (story.location) payload.location = story.location.slice(0, 120);
 
@@ -1097,28 +1213,7 @@ export function subscribeToCloudState(
       postsQuery,
       (snapshot) => {
         const list: Post[] = snapshot.docs
-          .map((d) => {
-            const data = d.data();
-            return {
-              id: String(data.id || d.id),
-              authorId: String(data.authorId || ''),
-              authorUid: typeof data.authorUid === 'string' ? data.authorUid : undefined,
-              media: Array.isArray(data.media) ? data.media : [],
-              caption: String(data.caption || ''),
-              location: typeof data.location === 'string' ? data.location : undefined,
-              category: data.category || 'Fotografia',
-              aspectRatio: data.aspectRatio || '4:5',
-              isReel: Boolean(data.isReel),
-              audioTrack: typeof data.audioTrack === 'string' ? data.audioTrack : undefined,
-              likes: Array.isArray(data.likes) ? data.likes : [],
-              savedBy: Array.isArray(data.savedBy) ? data.savedBy : [],
-              comments: Array.isArray(data.comments) ? data.comments : [],
-              createdAt:
-                typeof data.createdAtMs === 'number'
-                  ? data.createdAtMs
-                  : toMillis(data.createdAt, Date.now()),
-            } as Post;
-          })
+          .map((d) => mapDocToPost(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt - a.createdAt);
         callbacks.onPosts(list);
       },
@@ -1133,23 +1228,7 @@ export function subscribeToCloudState(
       storiesQuery,
       (snapshot) => {
         const list: StoryItem[] = snapshot.docs
-          .map((d) => {
-            const data = d.data();
-            return {
-              id: String(data.id || d.id),
-              authorId: String(data.authorId || ''),
-              authorUid: typeof data.authorUid === 'string' ? data.authorUid : undefined,
-              mediaUrl: String(data.mediaUrl || ''),
-              caption: typeof data.caption === 'string' ? data.caption : undefined,
-              location: typeof data.location === 'string' ? data.location : undefined,
-              viewedBy: Array.isArray(data.viewedBy) ? data.viewedBy : [],
-              reactions: Array.isArray(data.reactions) ? data.reactions : [],
-              createdAt:
-                typeof data.createdAtMs === 'number'
-                  ? data.createdAtMs
-                  : toMillis(data.createdAt, Date.now()),
-            } as StoryItem;
-          })
+          .map((d) => mapDocToStory(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt - a.createdAt);
         callbacks.onStories(list);
       },

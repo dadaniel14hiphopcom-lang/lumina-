@@ -371,6 +371,7 @@ export function AdminPanelView() {
     toggleRestrictUser,
     toggleBoostUser,
     toggleVerifyUser,
+    deleteUserByAdmin,
     openProfile,
     showToast,
     setSiteMeta,
@@ -437,6 +438,8 @@ export function AdminPanelView() {
 
   // Users tab state
   const [userSearch, setUserSearch] = useState('');
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [userFilter, setUserFilter] = useState<
     'all' | 'real' | 'demo' | 'verified' | 'boosted' | 'restricted'
   >('all');
@@ -3590,6 +3593,44 @@ ${itemsXml}
 
           {/* Users Table */}
           <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+            {confirmDeleteUserId && (() => {
+              const targetUser = allUsers.find((u) => u.id === confirmDeleteUserId);
+              if (!targetUser) return null;
+              const isBusy = deletingUserId === targetUser.id;
+              return (
+                <div className="flex flex-col gap-3 border-b border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/35 dark:text-rose-100 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                    <span>
+                      Excluir permanentemente <strong>@{targetUser.username}</strong> e todo o seu conteúdo? Esta ação não pode ser desfeita.
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmDeleteUserId(null)}
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        setDeletingUserId(targetUser.id);
+                        await deleteUserByAdmin(targetUser.id, adminToken);
+                        setDeletingUserId(null);
+                        setConfirmDeleteUserId(null);
+                      }}
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {isBusy ? 'Excluindo...' : 'Confirmar exclusão'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-sm">
                 <thead>
@@ -3622,6 +3663,15 @@ ${itemsXml}
                     statusParts.push(user.restricted ? 'Restrito' : 'Ativo');
                     if (user.verified) statusParts.push('Selo verificado');
                     if (user.boosted) statusParts.push('Impulsionado');
+                    const cleanHandle = user.username.trim().toLowerCase().replace(/^@/, '');
+                    const cleanEmail = (user.email || '').trim().toLowerCase();
+                    const isProtectedAdmin =
+                      user.id === currentUser.id ||
+                      user.id === 'admin_daniel' ||
+                      (user.uid && user.uid === currentUser.uid) ||
+                      cleanHandle === 'dadaniel14hiphop' ||
+                      cleanEmail === ADMIN_EMAIL.toLowerCase() ||
+                      cleanEmail === effectiveAdminEmail.toLowerCase();
 
                     return (
                       <tr
@@ -3722,6 +3772,25 @@ ${itemsXml}
                             >
                               <Ban className="h-3.5 w-3.5" />
                               <span>{user.restricted ? 'Liberar' : 'Restringir'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={Boolean(isProtectedAdmin) || deletingUserId === user.id}
+                              onClick={() =>
+                                setConfirmDeleteUserId((prev) =>
+                                  prev === user.id ? null : user.id
+                                )
+                              }
+                              title={
+                                isProtectedAdmin
+                                  ? 'Conta administrativa protegida'
+                                  : `Deletar @${user.username}`
+                              }
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-200 px-2.5 text-xs font-semibold text-rose-600 transition-colors hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-rose-900/50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Deletar</span>
                             </button>
                           </div>
                         </td>

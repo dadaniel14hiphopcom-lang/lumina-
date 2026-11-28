@@ -43,6 +43,7 @@ import { normalizeVideoFileForWeb } from './server/videoTranscoder.ts';
 import {
   DEFAULT_SUPABASE_URL,
   deletePostFromSupabase,
+  deleteUserFromSupabase,
   fetchDirectThreadsForUserFromSupabase,
   fetchPublicPostsFromSupabase,
   fetchPublicRealUsersFromSupabase,
@@ -235,6 +236,8 @@ let supabaseContentCache: {
   stories: Record<string, unknown>[];
 } | null = null;
 const deletedPostIds = new Set<string>();
+const deletedUserIds = new Set<string>();
+const deletedUserHandles = new Set<string>();
 const typingStateMap = new Map<
   string,
   {
@@ -900,14 +903,28 @@ function mergeSharedUsersList(
   existing: Record<string, unknown>[],
   incoming: Record<string, unknown>[]
 ): Record<string, unknown>[] {
-  const list = existing.map((u) => {
-    const copy = { ...u };
-    delete copy.email;
-    return copy;
-  });
+  const isDeletedUserRecord = (u: Record<string, unknown>): boolean => {
+    const id = typeof u.id === 'string' ? u.id.trim() : '';
+    const uid = typeof u.uid === 'string' ? u.uid.trim() : '';
+    const uname =
+      typeof u.username === 'string' ? u.username.trim().toLowerCase().replace(/^@/, '') : '';
+    if (id && deletedUserIds.has(id)) return true;
+    if (uid && deletedUserIds.has(uid)) return true;
+    if (uname && u.isDemoSeed !== true && deletedUserHandles.has(uname)) return true;
+    return false;
+  };
+
+  const list = existing
+    .filter((u) => !isDeletedUserRecord(u))
+    .map((u) => {
+      const copy = { ...u };
+      delete copy.email;
+      return copy;
+    });
 
   for (const raw of incoming) {
     if (!raw || typeof raw.id !== 'string' || !raw.id || typeof raw.username !== 'string') continue;
+    if (isDeletedUserRecord(raw)) continue;
     const item: Record<string, unknown> = { ...raw };
     delete item.email;
     const cleanUname = raw.username.trim().toLowerCase();
@@ -4070,6 +4087,8 @@ async function startServer() {
     }
 
     const userId = `user_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    deletedUserIds.delete(userId);
+    deletedUserHandles.delete(cleanUsername);
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = hashPasscode(password, salt);
 
@@ -4581,10 +4600,16 @@ async function startServer() {
       adminState.userFlags
     );
     const mergedPosts = mergeByIdRecords(baseState.posts, sbPosts, 200, 'createdAt').filter(
-      (p) => !deletedPostIds.has(String(p.id || ''))
+      (p) =>
+        !deletedPostIds.has(String(p.id || '')) &&
+        !deletedUserIds.has(String(p.authorId || '')) &&
+        !(typeof p.authorUid === 'string' && deletedUserIds.has(p.authorUid))
     );
     const mergedStories = mergeByIdRecords(baseState.stories, sbStories, 100, 'createdAt').filter(
-      (s) => Date.now() - Number(s.createdAt || 0) <= 24 * 60 * 60 * 1000
+      (s) =>
+        Date.now() - Number(s.createdAt || 0) <= 24 * 60 * 60 * 1000 &&
+        !deletedUserIds.has(String(s.authorId || '')) &&
+        !(typeof s.authorUid === 'string' && deletedUserIds.has(s.authorUid))
     );
     const mergedThreads = mergeByIdRecords(baseState.threads, sbThreads, 150, 'updatedAt');
 
@@ -4706,6 +4731,196 @@ async function startServer() {
     broadcastRealtimeEvent({ type: 'social_update', scope: 'users', updatedAt: now });
   });
 
+  app.delete('/api/admin/users/:id', requireAdminAuth, async (req, res) => {
+    const userId = String(req.params.id || '').trim().slice(0, 128);
+    if (!userId) {
+      res.status(400).json({ error: 'ID de usuário inválido.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawUsername = String(
+      typeof body.username === 'string'
+        ? body.username
+        : typeof req.query.username === 'string'
+        ? req.query.username
+        : ''
+    )
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '')
+      .slice(0, 40);
+    const rawUid = String(
+      typeof body.uid === 'string'
+        ? body.uid
+        : typeof req.query.uid === 'string'
+        ? req.query.uid
+        : ''
+    )
+      .trim()
+      .slice(0, 128);
+
+    const authRecord = readAuthRecord();
+    const effectiveAdminEmail = getEffectiveAdminEmail();
+    const effectiveAdminUsername = getEffectiveAdminUsername();
+
+    const social = readSharedSocialState();
+    const matchedSharedUser = social?.users.find((u) => {
+      const uHandle =
+        typeof u.username === 'string' ? u.username.trim().toLowerCase().replace(/^@/, '') : '';
+      return (
+        String(u.id || '') === userId ||
+        (rawUid && (String(u.uid || '') === rawUid || String(u.id || '') === rawUid)) ||
+        (rawUsername && u.isDemoSeed !== true && uHandle === rawUsername)
+      );
+    });
+
+    const userRecords = readUserAuthRecords();
+    const matchedAuthRecord = userRecords.find(
+      (r) =>
+        r.userId === userId ||
+        (rawUid && r.userId === rawUid) ||
+        (rawUsername && r.username.toLowerCase() === rawUsername)
+    );
+
+    const resolvedUsername =
+      rawUsername ||
+      (typeof matchedSharedUser?.username === 'string'
+        ? matchedSharedUser.username.trim().toLowerCase().replace(/^@/, '')
+        : '') ||
+      (matchedAuthRecord?.username ? matchedAuthRecord.username.toLowerCase() : '');
+    const resolvedUid =
+      rawUid || (typeof matchedSharedUser?.uid === 'string' ? matchedSharedUser.uid : '');
+    const resolvedEmail = (matchedAuthRecord?.email || '').trim().toLowerCase();
+
+    const isProtectedAdmin =
+      userId === 'admin_daniel' ||
+      (authRecord?.userId && (userId === authRecord.userId || resolvedUid === authRecord.userId)) ||
+      resolvedEmail === ADMIN_EMAIL.toLowerCase() ||
+      resolvedEmail === effectiveAdminEmail ||
+      resolvedUsername === 'dadaniel14hiphop' ||
+      (effectiveAdminUsername && resolvedUsername === effectiveAdminUsername);
+
+    if (isProtectedAdmin) {
+      res.status(403).json({
+        error: 'A conta de Administrador principal não pode ser excluída.',
+      });
+      return;
+    }
+
+    const idsToDelete = new Set<string>([userId]);
+    if (resolvedUid) idsToDelete.add(resolvedUid);
+    if (typeof matchedSharedUser?.id === 'string' && matchedSharedUser.id) {
+      idsToDelete.add(matchedSharedUser.id);
+    }
+    if (matchedAuthRecord?.userId) {
+      idsToDelete.add(matchedAuthRecord.userId);
+    }
+
+    for (const id of idsToDelete) {
+      deletedUserIds.add(id);
+    }
+    if (resolvedUsername && matchedSharedUser?.isDemoSeed !== true) {
+      deletedUserHandles.add(resolvedUsername);
+    }
+
+    const nextAuthRecords = userRecords.filter(
+      (r) =>
+        !idsToDelete.has(r.userId) &&
+        (!resolvedUsername || r.username.toLowerCase() !== resolvedUsername)
+    );
+    if (nextAuthRecords.length !== userRecords.length) {
+      writeUserAuthRecords(nextAuthRecords);
+    }
+
+    const adminState = readAdminState();
+    const nextUserFlags = { ...(adminState.userFlags || {}) };
+    for (const id of idsToDelete) {
+      delete nextUserFlags[id];
+    }
+    if (resolvedUsername) {
+      delete nextUserFlags[`handle:${resolvedUsername}`];
+    }
+    adminState.userFlags = nextUserFlags;
+    writeAdminState(adminState);
+
+    const now = Date.now();
+    if (social) {
+      const isMatchingUser = (u: Record<string, unknown>): boolean => {
+        const uId = String(u.id || '');
+        const uUid = typeof u.uid === 'string' ? u.uid : '';
+        const uHandle =
+          typeof u.username === 'string' ? u.username.trim().toLowerCase().replace(/^@/, '') : '';
+        return (
+          idsToDelete.has(uId) ||
+          (uUid.length > 0 && idsToDelete.has(uUid)) ||
+          (resolvedUsername.length > 0 && u.isDemoSeed !== true && uHandle === resolvedUsername)
+        );
+      };
+
+      const nextUsers = social.users
+        .filter((u) => !isMatchingUser(u))
+        .map((u) => ({
+          ...u,
+          followers: Array.isArray(u.followers)
+            ? (u.followers as string[]).filter((fid) => !idsToDelete.has(fid))
+            : [],
+          following: Array.isArray(u.following)
+            ? (u.following as string[]).filter((fid) => !idsToDelete.has(fid))
+            : [],
+        }));
+
+      const removedPostIds = social.posts
+        .filter(
+          (p) =>
+            idsToDelete.has(String(p.authorId || '')) ||
+            (typeof p.authorUid === 'string' && idsToDelete.has(p.authorUid))
+        )
+        .map((p) => String(p.id || ''))
+        .filter(Boolean);
+      for (const pid of removedPostIds) deletedPostIds.add(pid);
+
+      const nextPosts = social.posts.filter(
+        (p) =>
+          !idsToDelete.has(String(p.authorId || '')) &&
+          !(typeof p.authorUid === 'string' && idsToDelete.has(p.authorUid))
+      );
+      const nextStories = social.stories.filter(
+        (s) =>
+          !idsToDelete.has(String(s.authorId || '')) &&
+          !(typeof s.authorUid === 'string' && idsToDelete.has(s.authorUid))
+      );
+
+      writeSharedSocialState({
+        ...social,
+        version: (social.version || 0) + 1,
+        updatedAt: now,
+        users: nextUsers,
+        posts: nextPosts,
+        stories: nextStories,
+      });
+    }
+
+    supabaseUsersCache = null;
+    supabaseContentCache = null;
+
+    let supabaseSynced = false;
+    if (adminState.supabase.projectUrl) {
+      supabaseSynced = await deleteUserFromSupabase(adminState.supabase, {
+        userId,
+        uid: resolvedUid || undefined,
+        username: resolvedUsername || undefined,
+      });
+    }
+
+    broadcastRealtimeEvent({ type: 'social_update', scope: 'all', updatedAt: now });
+    res.json({
+      ok: true,
+      deletedUserId: userId,
+      supabaseSynced,
+    });
+  });
+
   // Real-time presence heartbeat & immediate online/offline endpoint (supports JSON & sendBeacon text/plain)
   app.post('/api/social/presence', express.text({ type: 'text/plain', limit: '8kb' }), (req, res) => {
     let body: Record<string, unknown> = {};
@@ -4756,10 +4971,21 @@ async function startServer() {
 
     const incomingUsers = (body.users as Record<string, unknown>[]).slice(0, 200);
     const incomingPosts = (body.posts as Record<string, unknown>[])
-      .filter((p) => !deletedPostIds.has(String(p?.id || '')))
+      .filter(
+        (p) =>
+          !deletedPostIds.has(String(p?.id || '')) &&
+          !deletedUserIds.has(String(p?.authorId || '')) &&
+          !(typeof p?.authorUid === 'string' && deletedUserIds.has(p.authorUid))
+      )
       .slice(0, 200);
     const incomingStories = Array.isArray(body.stories)
-      ? (body.stories as Record<string, unknown>[]).slice(0, 100)
+      ? (body.stories as Record<string, unknown>[])
+          .filter(
+            (s) =>
+              !deletedUserIds.has(String(s?.authorId || '')) &&
+              !(typeof s?.authorUid === 'string' && deletedUserIds.has(s.authorUid))
+          )
+          .slice(0, 100)
       : [];
     const incomingThreads = Array.isArray(body.threads)
       ? (body.threads as Record<string, unknown>[]).slice(0, 100)
@@ -4773,12 +4999,26 @@ async function startServer() {
       updatedAt: Date.now(),
       users: mergeSharedUsersList(current.users, incomingUsers),
       posts: mergeByIdRecords(
-        current.posts.filter((p) => !deletedPostIds.has(String(p?.id || ''))),
+        current.posts.filter(
+          (p) =>
+            !deletedPostIds.has(String(p?.id || '')) &&
+            !deletedUserIds.has(String(p?.authorId || '')) &&
+            !(typeof p?.authorUid === 'string' && deletedUserIds.has(p.authorUid))
+        ),
         incomingPosts,
         220,
         'createdAt'
       ),
-      stories: mergeByIdRecords(current.stories, incomingStories, 120, 'createdAt').filter(
+      stories: mergeByIdRecords(
+        current.stories.filter(
+          (s) =>
+            !deletedUserIds.has(String(s?.authorId || '')) &&
+            !(typeof s?.authorUid === 'string' && deletedUserIds.has(s.authorUid))
+        ),
+        incomingStories,
+        120,
+        'createdAt'
+      ).filter(
         (s) => Date.now() - Number(s.createdAt || 0) <= 24 * 60 * 60 * 1000
       ),
       threads: mergeByIdRecords(current.threads, incomingThreads, 150, 'updatedAt'),
@@ -4877,6 +5117,8 @@ async function startServer() {
         id: String(post.id),
         authorId: String(post.authorId),
         authorUid: typeof post.authorUid === 'string' ? post.authorUid : undefined,
+        postType: (post.postType === 'text' ? 'text' : 'media') as 'media' | 'text',
+        textStyle: typeof post.textStyle === 'string' ? post.textStyle : undefined,
         caption: typeof post.caption === 'string' ? post.caption : '',
         location: typeof post.location === 'string' ? post.location : undefined,
         category: typeof post.category === 'string' ? post.category : 'Fotografia',
@@ -4969,6 +5211,13 @@ async function startServer() {
         id: String(story.id),
         authorId: String(story.authorId),
         authorUid: typeof story.authorUid === 'string' ? story.authorUid : undefined,
+        storyType: (story.storyType === 'text' ? 'text' : 'media') as 'media' | 'text',
+        templateId: typeof story.templateId === 'string' ? story.templateId : undefined,
+        templateBg: typeof story.templateBg === 'string' ? story.templateBg : undefined,
+        templateTextColor:
+          typeof story.templateTextColor === 'string' ? story.templateTextColor : undefined,
+        musicUrl: typeof story.musicUrl === 'string' ? story.musicUrl : undefined,
+        musicTitle: typeof story.musicTitle === 'string' ? story.musicTitle : undefined,
         mediaUrl: typeof story.mediaUrl === 'string' ? story.mediaUrl : '',
         caption: typeof story.caption === 'string' ? story.caption : undefined,
         location: typeof story.location === 'string' ? story.location : undefined,
@@ -5419,7 +5668,7 @@ async function startServer() {
   });
 
   // WebRTC audio/video call signaling REST endpoints (with WS broadcast + HTTP poll fallback)
-  app.post('/api/social/calls/signal', express.json({ limit: '64kb' }), (req, res) => {
+  app.post('/api/social/calls/signal', express.json({ limit: '512kb' }), (req, res) => {
     const signal = req.body?.signal as Record<string, unknown> | undefined;
     if (!signal || typeof signal !== 'object') {
       res.status(400).json({ error: 'Sinal de chamada inválido.' });

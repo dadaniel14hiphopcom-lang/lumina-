@@ -94,16 +94,22 @@ service cloud.firestore {
         'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'authorId', 'authorUid', 'visibility', 'media', 'caption', 'location',
-        'category', 'aspectRatio', 'isReel', 'audioTrack', 'likes', 'savedBy', 'comments',
+        'id', 'authorId', 'authorUid', 'visibility', 'postType', 'textStyle',
+        'media', 'caption', 'location', 'category', 'aspectRatio', 'isReel',
+        'audioTrack', 'likes', 'savedBy', 'comments',
         'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
       isValidId(data.authorId) &&
       isValidId(data.authorUid) &&
       data.visibility == 'public' &&
-      data.media is list && data.media.size() >= 1 && data.media.size() <= 5 &&
-      data.media[0] is map &&
+      (!('postType' in data) || data.postType in ['media', 'text']) &&
+      (!('textStyle' in data) || data.textStyle in ['clean', 'warm', 'slate', 'rose', 'emerald', 'sky']) &&
+      data.media is list && data.media.size() <= 5 &&
+      (
+        (data.get('postType', 'media') == 'text' && data.media.size() == 0 && data.caption.size() >= 1) ||
+        (data.media.size() >= 1 && data.media[0] is map)
+      ) &&
       data.caption is string && data.caption.size() <= 2200 &&
       (!('location' in data) || (data.location is string && data.location.size() <= 120)) &&
       data.category in ['Fotografia', 'Arquitetura', 'Gastronomia', 'Viagem', 'Design', 'Arte'] &&
@@ -127,14 +133,26 @@ service cloud.firestore {
         'viewedBy', 'reactions', 'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'authorId', 'authorUid', 'active', 'mediaUrl', 'caption', 'location',
-        'viewedBy', 'reactions', 'createdAtMs', 'createdAt', 'updatedAt'
+        'id', 'authorId', 'authorUid', 'active', 'storyType', 'mediaUrl',
+        'templateId', 'templateBg', 'templateTextColor', 'musicUrl', 'musicTitle',
+        'caption', 'location', 'viewedBy', 'reactions',
+        'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
       isValidId(data.authorId) &&
       isValidId(data.authorUid) &&
       data.active is bool &&
-      data.mediaUrl is string && data.mediaUrl.size() >= 1 && data.mediaUrl.size() <= 550000 &&
+      (!('storyType' in data) || data.storyType in ['media', 'text']) &&
+      data.mediaUrl is string && data.mediaUrl.size() <= 550000 &&
+      (
+        (data.get('storyType', 'media') == 'text' && 'caption' in data && data.caption is string && data.caption.size() >= 1) ||
+        data.mediaUrl.size() >= 1
+      ) &&
+      (!('templateId' in data) || (data.templateId is string && data.templateId.size() <= 40)) &&
+      (!('templateBg' in data) || (data.templateBg is string && data.templateBg.size() <= 250)) &&
+      (!('templateTextColor' in data) || (data.templateTextColor is string && data.templateTextColor.size() <= 40)) &&
+      (!('musicUrl' in data) || (data.musicUrl is string && data.musicUrl.size() <= 750000)) &&
+      (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 140)) &&
       (!('caption' in data) || (data.caption is string && data.caption.size() <= 300)) &&
       (!('location' in data) || (data.location is string && data.location.size() <= 120)) &&
       data.viewedBy is list && data.viewedBy.size() <= 500 &&
@@ -388,7 +406,7 @@ service cloud.firestore {
           (
             isOwner(existing().authorUid) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'caption', 'location', 'category', 'likes', 'savedBy', 'comments', 'updatedAt'
+              'caption', 'location', 'category', 'textStyle', 'likes', 'savedBy', 'comments', 'updatedAt'
             ])
           ) ||
           (

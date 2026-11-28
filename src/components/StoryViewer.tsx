@@ -1,6 +1,8 @@
-import { ChevronLeft, ChevronRight, Pause, Play, Send, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { ChevronLeft, ChevronRight, Music, Pause, Play, Send, Volume2, VolumeX, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
+import { resolvePlayableMediaUrl } from '../utils/media';
+import { getStoryTemplateById, parseStoryTemplateMarker } from '../utils/storyTemplates';
 import { formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -45,6 +47,9 @@ export function StoryViewer() {
   const [progress, setProgress] = useState(0);
   const [paused, setPaused] = useState(false);
   const [replyText, setReplyText] = useState('');
+  const [storyMuted, setStoryMuted] = useState(false);
+  const [musicBlocked, setMusicBlocked] = useState(false);
+  const storyMusicRef = useRef<HTMLAudioElement | null>(null);
 
   const author = activeStoryAuthorId ? getUserById(activeStoryAuthorId) : undefined;
   const canonicalTargetId = author?.id || activeStoryAuthorId;
@@ -70,6 +75,7 @@ export function StoryViewer() {
     setSlideIndex(0);
     setProgress(0);
     setPaused(false);
+    setMusicBlocked(false);
   }, [activeStoryAuthorId]);
 
   useEffect(() => {
@@ -77,6 +83,45 @@ export function StoryViewer() {
       markStoryViewed(currentStory.id);
     }
   }, [currentStory?.id]);
+
+  // Synchronized Story MP3 audio playback
+  useEffect(() => {
+    const audio = storyMusicRef.current;
+    if (!audio) return;
+
+    const rawMusic = currentStory?.musicUrl?.trim();
+    if (!activeStoryAuthorId || !rawMusic) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      setMusicBlocked(false);
+      return;
+    }
+
+    const playable = resolvePlayableMediaUrl(rawMusic);
+    if (audio.dataset.loadedSrc !== playable) {
+      audio.dataset.loadedSrc = playable;
+      audio.src = playable;
+      audio.currentTime = 0;
+    }
+    audio.muted = storyMuted;
+
+    if (paused) {
+      audio.pause();
+      return;
+    }
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise
+        .then(() => {
+          setMusicBlocked(false);
+        })
+        .catch(() => {
+          setMusicBlocked(true);
+        });
+    }
+  }, [activeStoryAuthorId, currentStory?.id, currentStory?.musicUrl, paused, storyMuted]);
 
   const goNext = () => {
     if (slideIndex < authorStories.length - 1) {
@@ -142,10 +187,32 @@ export function StoryViewer() {
 
   if (!activeStoryAuthorId || !currentStory || !author) return null;
 
+  const markerTpl = parseStoryTemplateMarker(currentStory.mediaUrl);
+  const isTextTemplateStory =
+    currentStory.storyType === 'text' ||
+    markerTpl !== null ||
+    !currentStory.mediaUrl;
+  const fallbackTpl = getStoryTemplateById(currentStory.templateId || markerTpl?.id);
+  const resolvedBg = currentStory.templateBg || fallbackTpl.bgStyle;
+  const resolvedTextColor = currentStory.templateTextColor || fallbackTpl.textColor;
+
+  const handleUnlockAudio = () => {
+    const audio = storyMusicRef.current;
+    if (!audio) return;
+    setStoryMuted(false);
+    audio.muted = false;
+    void audio
+      .play()
+      .then(() => setMusicBlocked(false))
+      .catch(() => {});
+  };
+
   const handleSendReply = (e: React.FormEvent) => {
     e.preventDefault();
     if (!replyText.trim()) return;
-    sendMessage(author.id, replyText, { storyReplyUrl: currentStory.mediaUrl });
+    sendMessage(author.id, replyText, {
+      storyReplyUrl: isTextTemplateStory ? undefined : currentStory.mediaUrl,
+    });
     setReplyText('');
     showToast(`Resposta enviada para @${author.username}`);
   };
@@ -157,6 +224,8 @@ export function StoryViewer() {
       aria-modal="true"
       aria-label={`Story de ${author.username}`}
     >
+      <audio ref={storyMusicRef} loop preload="auto" className="hidden" />
+
       {/* Desktop Prev Arrow */}
       <button
         type="button"
@@ -196,23 +265,41 @@ export function StoryViewer() {
               setActiveStoryAuthorId(null);
               openProfile(author.id);
             }}
-            className="flex items-center gap-2.5 text-left"
+            className="flex min-w-0 items-center gap-2.5 text-left"
           >
             <AvatarRing src={author.avatarUrl} alt={author.username} size="sm" />
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
-                <span>{author.username}</span>
-                <span className="text-xs font-normal text-white/75">
+                <span className="truncate">{author.username}</span>
+                <span className="shrink-0 text-xs font-normal text-white/75">
                   · {formatRelativeTime(currentStory.createdAt)}
                 </span>
               </div>
               {currentStory.location && (
-                <p className="text-xs text-white/80">{currentStory.location}</p>
+                <p className="truncate text-xs text-white/80">{currentStory.location}</p>
+              )}
+              {currentStory.musicUrl && (
+                <p className="mt-0.5 flex items-center gap-1 truncate text-[11px] font-medium text-white/90">
+                  <Music className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {currentStory.musicTitle || 'Música no Story'}
+                  </span>
+                </p>
               )}
             </div>
           </button>
 
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
+            {currentStory.musicUrl && (
+              <button
+                type="button"
+                onClick={() => setStoryMuted((m) => !m)}
+                aria-label={storyMuted ? 'Ativar música do story' : 'Silenciar música do story'}
+                className="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/10"
+              >
+                {storyMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setPaused((p) => !p)}
@@ -232,13 +319,27 @@ export function StoryViewer() {
           </div>
         </div>
 
-        {/* Media Canvas + Tap Zones */}
+        {/* Media / Template Canvas + Tap Zones */}
         <div className="relative flex-1 bg-black">
-          <MediaImage
-            src={currentStory.mediaUrl}
-            alt={currentStory.caption || `Story de ${author.username}`}
-            className="h-full w-full object-cover"
-          />
+          {isTextTemplateStory ? (
+            <div
+              className="flex h-full w-full items-center justify-center px-8 py-24 text-center"
+              style={{
+                background: resolvedBg,
+                color: resolvedTextColor,
+              }}
+            >
+              <p className="whitespace-pre-wrap break-words font-serif text-xl font-semibold leading-relaxed sm:text-2xl">
+                {currentStory.caption || 'Story de texto'}
+              </p>
+            </div>
+          ) : (
+            <MediaImage
+              src={currentStory.mediaUrl}
+              alt={currentStory.caption || `Story de ${author.username}`}
+              className="h-full w-full object-cover"
+            />
+          )}
 
           <button
             type="button"
@@ -253,7 +354,20 @@ export function StoryViewer() {
             className="absolute inset-y-16 right-0 z-10 w-2/3 cursor-pointer focus:outline-none"
           />
 
-          {currentStory.caption && (
+          {currentStory.musicUrl && musicBlocked && !storyMuted && (
+            <div className="absolute top-24 right-4 left-4 z-20 flex justify-center">
+              <button
+                type="button"
+                onClick={handleUnlockAudio}
+                className="inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3.5 py-1.5 text-xs font-semibold text-white backdrop-blur-sm hover:bg-black/85"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+                <span>Tocar música MP3</span>
+              </button>
+            </div>
+          )}
+
+          {!isTextTemplateStory && currentStory.caption && (
             <div className="pointer-events-none absolute right-4 bottom-24 left-4 z-10 text-center">
               <span className="inline-block rounded-lg bg-black/55 px-3 py-1.5 text-sm font-medium text-white backdrop-blur-sm">
                 {currentStory.caption}

@@ -20,6 +20,8 @@ const SELECT_POSTS_EXTENDED =
   'id,author_id,author_uid,caption,location,category,aspect_ratio,is_reel,media_urls,media_assets,audio_track,likes,saved_by,comments,created_at';
 const SELECT_POSTS_CORE =
   'id,author_id,caption,location,category,aspect_ratio,is_reel,media_urls,created_at';
+const SELECT_STORIES_EXTENDED =
+  'id,author_id,author_uid,media_url,story_type,template_id,template_bg,template_text_color,music_url,music_title,caption,location,viewed_by,reactions,created_at,expires_at';
 const SELECT_STORIES =
   'id,author_id,author_uid,media_url,caption,location,viewed_by,reactions,created_at,expires_at';
 const SELECT_MESSAGES_EXTENDED =
@@ -70,6 +72,8 @@ export interface SupabasePostSyncPayload {
   id: string;
   authorId: string;
   authorUid?: string;
+  postType?: 'media' | 'text';
+  textStyle?: string;
   caption?: string;
   location?: string;
   category: string;
@@ -96,6 +100,12 @@ export interface SupabaseStorySyncPayload {
   authorId: string;
   authorUid?: string;
   mediaUrl: string;
+  storyType?: 'media' | 'text';
+  templateId?: string;
+  templateBg?: string;
+  templateTextColor?: string;
+  musicUrl?: string;
+  musicTitle?: string;
   caption?: string;
   location?: string;
   viewedBy?: string[];
@@ -1027,22 +1037,30 @@ export async function upsertPostToSupabase(
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .slice(0, 10);
 
+  const isTextPost = post.postType === 'text';
+  const resolvedUrls =
+    isTextPost && cleanUrls.length === 0
+      ? [`lumina:text:${post.textStyle || 'clean'}`]
+      : cleanUrls.length > 0
+      ? cleanUrls
+      : cleanAssets.map((a) => a.url);
+
   const coreRow = {
     id: post.id,
     author_id: post.authorId,
     caption: (post.caption || '').slice(0, 1200),
     location: post.location ? post.location.slice(0, 120) : null,
     category: post.category || 'Fotografia',
-    aspect_ratio: post.aspectRatio || '4:5',
-    is_reel: Boolean(post.isReel),
-    media_urls: cleanUrls.length > 0 ? cleanUrls : cleanAssets.map((a) => a.url),
+    aspect_ratio: post.aspectRatio || (isTextPost ? '1:1' : '4:5'),
+    is_reel: isTextPost ? false : Boolean(post.isReel),
+    media_urls: resolvedUrls,
     created_at: new Date(post.createdAt || Date.now()).toISOString(),
   };
 
   const fullRow = {
     ...coreRow,
     author_uid: post.authorUid || null,
-    media_assets: cleanAssets,
+    media_assets: isTextPost ? [] : cleanAssets,
     audio_track: post.audioTrack ? post.audioTrack.slice(0, 120) : null,
     likes: Array.isArray(post.likes) ? post.likes.slice(0, 2000) : [],
     saved_by: Array.isArray(post.savedBy) ? post.savedBy.slice(0, 2000) : [],
@@ -1128,6 +1146,51 @@ export async function deletePostFromSupabase(
   }
 }
 
+export async function deleteUserFromSupabase(
+  config: SupabaseRuntimeConfig,
+  target: { userId: string; uid?: string; username?: string }
+): Promise<boolean> {
+  const keys = getSupabaseKeys(config.anonKey);
+  if (!keys.hasKeys || !target.userId) return false;
+  try {
+    const origin = await resolveValidatedSupabaseOrigin(config.projectUrl);
+    const schema = sanitizeSchemaName(config.schemaName);
+    const ids = Array.from(new Set([target.userId, target.uid || ''].filter(Boolean)));
+    const headers = {
+      ...buildSupabaseHeaders(keys.activeKey),
+      'Content-Profile': schema,
+    };
+
+    for (const idVal of ids) {
+      await fetch(
+        new URL(`/rest/v1/lumina_posts?author_id=eq.${encodeURIComponent(idVal)}`, origin).toString(),
+        { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }
+      ).catch(() => {});
+      await fetch(
+        new URL(`/rest/v1/lumina_stories?author_id=eq.${encodeURIComponent(idVal)}`, origin).toString(),
+        { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }
+      ).catch(() => {});
+    }
+
+    const clauses = [
+      `id=eq.${encodeURIComponent(target.userId)}`,
+      ...(target.uid ? [`auth_uid=eq.${encodeURIComponent(target.uid)}`] : []),
+      ...(target.username ? [`username=ilike.${encodeURIComponent(target.username.replace(/^@/, ''))}`] : []),
+    ];
+    let anyDeleted = false;
+    for (const clause of clauses) {
+      const res = await fetch(
+        new URL(`/rest/v1/lumina_users?${clause}`, origin).toString(),
+        { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }
+      ).catch(() => null);
+      if (res?.ok) anyDeleted = true;
+    }
+    return anyDeleted;
+  } catch {
+    return false;
+  }
+}
+
 function mapSupabaseUserRow(r: Record<string, unknown>): Record<string, unknown> {
   const username = String(r.username || '');
   const updatedMs =
@@ -1171,10 +1234,21 @@ function mapSupabasePostRow(r: Record<string, unknown>): Record<string, unknown>
   const rawUrls = Array.isArray(r.media_urls) ? (r.media_urls as unknown[]) : [];
   const caption = String(r.caption || '');
 
-  const media =
-    rawAssets.length > 0
+  const textMarker = rawUrls.find(
+    (u): u is string => typeof u === 'string' && u.startsWith('lumina:text:')
+  );
+  const isTextPost = Boolean(textMarker) || r.post_type === 'text';
+  const textStyle = textMarker
+    ? textMarker.slice('lumina:text:'.length).trim() || 'clean'
+    : typeof r.text_style === 'string'
+    ? r.text_style
+    : undefined;
+
+  const media = isTextPost
+    ? []
+    : rawAssets.length > 0
       ? rawAssets
-          .filter((m) => m && typeof m.url === 'string' && m.url.trim().length > 0)
+          .filter((m) => m && typeof m.url === 'string' && m.url.trim().length > 0 && !String(m.url).startsWith('lumina:text:'))
           .map((m, idx) => ({
             id: typeof m.id === 'string' && m.id ? m.id : `m_${id}_${idx}`,
             url: String(m.url).trim(),
@@ -1184,7 +1258,7 @@ function mapSupabasePostRow(r: Record<string, unknown>): Record<string, unknown>
             durationSec: typeof m.durationSec === 'number' ? m.durationSec : undefined,
           }))
       : rawUrls
-          .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+          .filter((u): u is string => typeof u === 'string' && u.trim().length > 0 && !u.startsWith('lumina:text:'))
           .map((u, idx) => ({
             id: `m_${id}_${idx}`,
             url: u.trim(),
@@ -1195,7 +1269,7 @@ function mapSupabasePostRow(r: Record<string, unknown>): Record<string, unknown>
                 : 'image',
           }));
 
-  if (media.length === 0) return null;
+  if (media.length === 0 && !isTextPost) return null;
 
   const createdAt =
     typeof r.created_at === 'string'
@@ -1209,11 +1283,13 @@ function mapSupabasePostRow(r: Record<string, unknown>): Record<string, unknown>
     authorId,
     authorUid: typeof r.author_uid === 'string' && r.author_uid ? r.author_uid : undefined,
     media,
+    postType: isTextPost ? 'text' : 'media',
+    ...(isTextPost && textStyle ? { textStyle } : {}),
     caption,
     location: typeof r.location === 'string' && r.location.trim() ? r.location.trim() : undefined,
     category: typeof r.category === 'string' && r.category ? r.category : 'Fotografia',
     aspectRatio: typeof r.aspect_ratio === 'string' && r.aspect_ratio ? r.aspect_ratio : '4:5',
-    isReel: Boolean(r.is_reel),
+    isReel: isTextPost ? false : Boolean(r.is_reel),
     audioTrack: typeof r.audio_track === 'string' && r.audio_track ? r.audio_track : undefined,
     likes: parseStringArray(r.likes),
     savedBy: parseStringArray(r.saved_by),
@@ -1383,7 +1459,13 @@ export async function upsertStoryToSupabase(
 ): Promise<boolean> {
   const keys = getSupabaseKeys(config.anonKey);
   if (!keys.hasKeys || !story.id || !story.authorId) return false;
-  const safeMedia = compactAssetForDb(story.mediaUrl, 260_000);
+  const isTextStory = story.storyType === 'text';
+  const rawMediaUrl = isTextStory
+    ? `lumina:story-template:${story.templateId || 'ocean'}`
+    : story.mediaUrl;
+  const safeMedia = rawMediaUrl.startsWith('lumina:story-template:')
+    ? rawMediaUrl
+    : compactAssetForDb(rawMediaUrl, 260_000);
   if (!safeMedia) return false;
   try {
     const origin = await resolveValidatedSupabaseOrigin(config.projectUrl);
@@ -1401,32 +1483,27 @@ export async function upsertStoryToSupabase(
       created_at: new Date(createdAt).toISOString(),
       expires_at: new Date(createdAt + 24 * 60 * 60 * 1000).toISOString(),
     };
-    const res = await fetch(
-      new URL('/rest/v1/lumina_stories?on_conflict=id', origin).toString(),
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...buildSupabaseHeaders(keys.activeKey),
-          'Content-Profile': schema,
-          Prefer: 'resolution=merge-duplicates,return=minimal',
-        },
-        body: JSON.stringify(fullBody),
-        signal: AbortSignal.timeout(6000),
-      }
-    );
-    if (res.ok) return true;
-    if (res.status === 400) {
-      const coreBody = {
-        id: fullBody.id,
-        author_id: fullBody.author_id,
-        media_url: fullBody.media_url,
-        caption: fullBody.caption,
-        viewed_by: fullBody.viewed_by,
-        reactions: fullBody.reactions,
-        created_at: fullBody.created_at,
-      };
-      const retry = await fetch(
+    const extendedBody = {
+      ...fullBody,
+      story_type: isTextStory ? 'text' : 'media',
+      template_id: story.templateId ? story.templateId.slice(0, 40) : null,
+      template_bg: story.templateBg ? story.templateBg.slice(0, 220) : null,
+      template_text_color: story.templateTextColor ? story.templateTextColor.slice(0, 40) : null,
+      music_url: story.musicUrl ? compactAssetForDb(story.musicUrl, 260_000) : null,
+      music_title: story.musicTitle ? story.musicTitle.slice(0, 140) : null,
+    };
+    const coreBody = {
+      id: fullBody.id,
+      author_id: fullBody.author_id,
+      media_url: fullBody.media_url,
+      caption: fullBody.caption,
+      viewed_by: fullBody.viewed_by,
+      reactions: fullBody.reactions,
+      created_at: fullBody.created_at,
+    };
+
+    for (const candidateBody of [extendedBody, fullBody, coreBody]) {
+      const res = await fetch(
         new URL('/rest/v1/lumina_stories?on_conflict=id', origin).toString(),
         {
           method: 'POST',
@@ -1436,11 +1513,12 @@ export async function upsertStoryToSupabase(
             'Content-Profile': schema,
             Prefer: 'resolution=merge-duplicates,return=minimal',
           },
-          body: JSON.stringify(coreBody),
+          body: JSON.stringify(candidateBody),
           signal: AbortSignal.timeout(6000),
         }
       );
-      return retry.ok;
+      if (res.ok) return true;
+      if (res.status !== 400) return false;
     }
     return false;
   } catch {
@@ -1483,10 +1561,15 @@ export async function fetchPublicStoriesFromSupabase(
         : '';
 
     let rows: Array<Record<string, unknown>> = [];
-    for (const clause of [extendedAuthorClause, coreAuthorClause]) {
+    const plans = [
+      `${SELECT_STORIES_EXTENDED}${extendedAuthorClause}`,
+      `${SELECT_STORIES}${extendedAuthorClause}`,
+      `${SELECT_STORIES}${coreAuthorClause}`,
+    ];
+    for (const plan of plans) {
       const res = await fetch(
         new URL(
-          `/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${clause}&order=created_at.desc&limit=100`,
+          `/rest/v1/lumina_stories?select=${plan}&created_at=gte.${encodeURIComponent(sinceIso)}&order=created_at.desc&limit=100`,
           origin
         ).toString(),
         {
@@ -1503,7 +1586,7 @@ export async function fetchPublicStoriesFromSupabase(
         if (Array.isArray(parsed)) rows = parsed;
         break;
       }
-      if (res.status !== 400 || !clause) return [];
+      if (res.status !== 400) return [];
     }
     if (!Array.isArray(rows)) return [];
     return rows
@@ -1519,11 +1602,27 @@ export async function fetchPublicStoriesFromSupabase(
             ? r.created_at
             : Date.now();
         if (Date.now() - createdAt > 24 * 60 * 60 * 1000) return null;
+        const isTemplate =
+          r.story_type === 'text' || mediaUrl.startsWith('lumina:story-template:');
+        const templateId =
+          typeof r.template_id === 'string' && r.template_id
+            ? r.template_id
+            : mediaUrl.startsWith('lumina:story-template:')
+            ? mediaUrl.slice('lumina:story-template:'.length).trim()
+            : undefined;
         return {
           id,
           authorId,
           authorUid: typeof r.author_uid === 'string' && r.author_uid ? r.author_uid : undefined,
-          mediaUrl,
+          mediaUrl: isTemplate ? '' : mediaUrl,
+          storyType: isTemplate ? 'text' : 'media',
+          ...(templateId ? { templateId } : {}),
+          ...(typeof r.template_bg === 'string' && r.template_bg ? { templateBg: r.template_bg } : {}),
+          ...(typeof r.template_text_color === 'string' && r.template_text_color
+            ? { templateTextColor: r.template_text_color }
+            : {}),
+          ...(typeof r.music_url === 'string' && r.music_url ? { musicUrl: r.music_url } : {}),
+          ...(typeof r.music_title === 'string' && r.music_title ? { musicTitle: r.music_title } : {}),
           caption: typeof r.caption === 'string' && r.caption.trim() ? r.caption.trim() : undefined,
           location: typeof r.location === 'string' && r.location.trim() ? r.location.trim() : undefined,
           createdAt,

@@ -6,12 +6,14 @@ import {
   Layers,
   MessageCircle,
   Search,
+  Type,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { PostCategory } from '../types';
 import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -243,6 +245,9 @@ export function ExploreView() {
               post.comments.length +
               post.comments.reduce((acc, c) => acc + c.replies.length, 0);
 
+            const isTextPost = post.postType === 'text' || post.media.length === 0;
+            const textTheme = isTextPost ? getTextPostTheme(post.textStyle) : null;
+
             return (
               <button
                 key={post.id}
@@ -252,7 +257,21 @@ export function ExploreView() {
                   isFeatured ? 'row-span-2' : ''
                 }`}
               >
-                {isVideoAsset(post.media[0]) ? (
+                {isTextPost && textTheme ? (
+                  <div
+                    className={`flex h-full w-full flex-col justify-between p-3 text-left sm:p-4 ${textTheme.cardClass}`}
+                  >
+                    <span className={`text-[10px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
+                      {post.category}
+                    </span>
+                    <p
+                      className={`line-clamp-4 font-serif text-xs leading-relaxed sm:text-sm ${textTheme.textClass}`}
+                    >
+                      {post.caption}
+                    </p>
+                    <span className={`text-[10px] ${textTheme.mutedClass}`}>Texto</span>
+                  </div>
+                ) : isVideoAsset(post.media[0]) ? (
                   <video
                     src={resolvePlayableMediaUrl(post.media[0]?.url)}
                     muted
@@ -269,9 +288,11 @@ export function ExploreView() {
                 )}
 
                 {/* Type indicator */}
-                {(post.isReel || post.media.length > 1) && (
+                {(isTextPost || post.isReel || post.media.length > 1) && (
                   <span className="absolute top-2.5 right-2.5 rounded-full bg-black/55 p-1.5 text-white backdrop-blur-xs">
-                    {post.isReel ? (
+                    {isTextPost ? (
+                      <Type className="h-3.5 w-3.5" />
+                    ) : post.isReel ? (
                       <Film className="h-3.5 w-3.5" />
                     ) : (
                       <Layers className="h-3.5 w-3.5" />

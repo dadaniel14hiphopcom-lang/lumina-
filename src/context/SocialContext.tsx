@@ -29,6 +29,7 @@ import {
   canonicalThreadIdForPair,
   clearBrowserSupabaseSession,
   deletePostFromSupabaseBrowser,
+  deleteUserFromSupabaseBrowser,
   fetchDirectThreadsForUserFromSupabaseBrowser,
   fetchPublicPostsFromSupabaseBrowser,
   fetchPublicStoriesFromSupabaseBrowser,
@@ -48,6 +49,7 @@ import {
   upsertStoryToSupabaseBrowser,
 } from '../lib/supabaseClient';
 import {
+  adminDeleteUserInCloud,
   adminUpdateProfileFlagsInCloud,
   createInviteInCloud,
   createNotificationInCloud,
@@ -75,6 +77,7 @@ import {
   lookupCachedProfileInstant,
   readAllCachedProfilesIDB,
   readCachedProfilesSync,
+  removeCachedProfile,
   upsertCachedProfiles,
 } from '../lib/userProfileCache';
 import {
@@ -96,6 +99,7 @@ import {
   PostCategory,
   SiteMeta,
   StoryItem,
+  TextPostStyle,
   UserProfile,
   VideoRulesConfig,
 } from '../types';
@@ -739,6 +743,8 @@ interface SocialContextValue {
       durationSec?: number;
       filterCss?: string;
     }[];
+    postType?: 'media' | 'text';
+    textStyle?: TextPostStyle;
     caption: string;
     location?: string;
     category: PostCategory;
@@ -747,7 +753,17 @@ interface SocialContextValue {
     audioTrack?: string;
   }) => void;
 
-  publishStory: (payload: { mediaUrl: string; caption?: string; location?: string }) => void;
+  publishStory: (payload: {
+    mediaUrl: string;
+    caption?: string;
+    location?: string;
+    storyType?: 'media' | 'text';
+    templateId?: string;
+    templateBg?: string;
+    templateTextColor?: string;
+    musicUrl?: string;
+    musicTitle?: string;
+  }) => void;
   markStoryViewed: (storyId: string) => void;
   reactToStory: (storyId: string, emoji: string) => void;
 
@@ -815,6 +831,7 @@ interface SocialContextValue {
   toggleRestrictUser: (userId: string, tokenOverride?: string | null) => void;
   toggleBoostUser: (userId: string, tokenOverride?: string | null) => void;
   toggleVerifyUser: (userId: string, tokenOverride?: string | null) => void;
+  deleteUserByAdmin: (userId: string, tokenOverride?: string | null) => Promise<boolean>;
 
   getUserById: (id: string) => UserProfile | undefined;
 }
@@ -5112,6 +5129,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       durationSec?: number;
       filterCss?: string;
     }[];
+    postType?: 'media' | 'text';
+    textStyle?: TextPostStyle;
     caption: string;
     location?: string;
     category: PostCategory;
@@ -5124,21 +5143,29 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       showToast('Conta restrita pela administração — publicação bloqueada');
       return;
     }
+    const isTextPost = payload.postType === 'text';
+    if (isTextPost && !payload.caption.trim()) {
+      showToast('Escreva um texto antes de publicar no feed.');
+      return;
+    }
     const assets: {
       url: string;
       mediaType?: 'image' | 'video';
       durationSec?: number;
       filterCss?: string;
-    }[] =
-      payload.mediaAssets && payload.mediaAssets.length > 0
-        ? payload.mediaAssets
-        : payload.mediaUrls.map((url) => ({ url, mediaType: 'image' as const }));
+    }[] = isTextPost
+      ? []
+      : payload.mediaAssets && payload.mediaAssets.length > 0
+      ? payload.mediaAssets
+      : payload.mediaUrls.map((url) => ({ url, mediaType: 'image' as const }));
 
     const now = Date.now();
     const newPost: Post = {
       id: `post_${now}_${Math.random().toString(36).slice(2, 6)}`,
       authorId: currentUser.id,
       authorUid: currentUser.uid || auth.currentUser?.uid,
+      postType: isTextPost ? 'text' : 'media',
+      textStyle: isTextPost ? payload.textStyle || 'clean' : undefined,
       media: assets.map((asset, idx) => ({
         id: `m_${now}_${idx}`,
         url: asset.url,
@@ -5150,8 +5177,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       caption: payload.caption.trim(),
       location: payload.location?.trim() || undefined,
       category: payload.category,
-      aspectRatio: payload.aspectRatio,
-      isReel: payload.isReel,
+      aspectRatio: isTextPost ? '1:1' : payload.aspectRatio,
+      isReel: isTextPost ? false : payload.isReel,
       audioTrack: payload.audioTrack,
       likes: [],
       savedBy: [],
@@ -5193,17 +5220,40 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (!currentUser.isDemoSeed) {
       persistPostRemote(newPost);
     }
-    setActiveNav(payload.isReel ? 'reels' : 'feed');
-    showToast(payload.isReel ? 'Reel publicado no feed' : 'Publicação compartilhada');
+    setActiveNav(!isTextPost && payload.isReel ? 'reels' : 'feed');
+    showToast(
+      isTextPost
+        ? 'Texto publicado no feed'
+        : payload.isReel
+        ? 'Reel publicado no feed'
+        : 'Publicação compartilhada'
+    );
   };
 
-  const publishStory = (payload: { mediaUrl: string; caption?: string; location?: string }) => {
+  const publishStory = (payload: {
+    mediaUrl: string;
+    caption?: string;
+    location?: string;
+    storyType?: 'media' | 'text';
+    templateId?: string;
+    templateBg?: string;
+    templateTextColor?: string;
+    musicUrl?: string;
+    musicTitle?: string;
+  }) => {
     if (!requireAuthForAction()) return;
+    const isTextStory = payload.storyType === 'text' || !payload.mediaUrl;
     const newStory: StoryItem = {
       id: `story_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       authorId: currentUser.id,
       authorUid: currentUser.uid || auth.currentUser?.uid,
-      mediaUrl: payload.mediaUrl,
+      storyType: isTextStory ? 'text' : 'media',
+      templateId: payload.templateId,
+      templateBg: payload.templateBg,
+      templateTextColor: payload.templateTextColor,
+      musicUrl: payload.musicUrl?.trim() || undefined,
+      musicTitle: payload.musicTitle?.trim() || undefined,
+      mediaUrl: isTextStory ? '' : payload.mediaUrl,
       caption: payload.caption?.trim() || undefined,
       location: payload.location?.trim() || undefined,
       createdAt: Date.now(),
@@ -5890,6 +5940,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
         pcRef.current.onconnectionstatechange = null;
+        pcRef.current.oniceconnectionstatechange = null;
         pcRef.current.close();
       } catch {
         // Ignore close error
@@ -6089,7 +6140,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         fromUid: currentUser.uid,
         fromUsername: currentUser.username,
         fromDisplayName: currentUser.displayName,
-        fromAvatarUrl: currentUser.avatarUrl,
+        fromAvatarUrl:
+          currentUser.avatarUrl && currentUser.avatarUrl.length <= 4096
+            ? currentUser.avatarUrl
+            : undefined,
         toUserId: canonicalPeerId,
         toUid: target?.uid,
         callType,
@@ -6314,7 +6368,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   // Keep incoming WebRTC signal handler always pointing to latest closures
   handleCallSignalRef.current = (sig: CallSignalPayload) => {
     if (!sig?.callId || !sig?.type) return;
-    const dedupeKey = `${sig.callId}:${sig.type}:${sig.createdAt}:${sig.candidate ? sig.candidate.candidate?.slice(0, 18) : ''}`;
+    const iceDedupePart = sig.candidate
+      ? `${sig.candidate.candidate || ''}:${sig.candidate.sdpMid ?? ''}:${sig.candidate.sdpMLineIndex ?? ''}`
+      : '';
+    const dedupeKey = `${sig.callId}:${sig.type}:${sig.candidate ? iceDedupePart : sig.createdAt}`;
     if (seenCallSignalsRef.current.has(dedupeKey)) return;
     seenCallSignalsRef.current.add(dedupeKey);
     if (seenCallSignalsRef.current.size > 200) {
@@ -6810,6 +6867,167 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }));
   };
 
+  const deleteUserByAdmin = async (
+    userId: string,
+    tokenOverride?: string | null
+  ): Promise<boolean> => {
+    const target = state.users.find((u) => u.id === userId || u.uid === userId);
+    const canonicalId = target?.id || userId;
+    const targetEmail = (target?.email || '').trim().toLowerCase();
+    const targetHandle = (target?.username || '').trim().toLowerCase().replace(/^@/, '');
+    const effectiveAdminEmail = (configuredAdminEmail || ADMIN_EMAIL).trim().toLowerCase();
+    const staticRecord = readStaticAdminRecord();
+    const effectiveAdminHandle = (staticRecord?.username || 'dadaniel14hiphop')
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '');
+
+    if (
+      !canonicalId ||
+      canonicalId === currentUser.id ||
+      canonicalId === 'admin_daniel' ||
+      (target?.uid && target.uid === currentUser.uid) ||
+      targetEmail === ADMIN_EMAIL.toLowerCase() ||
+      (effectiveAdminEmail && targetEmail === effectiveAdminEmail) ||
+      targetHandle === 'dadaniel14hiphop' ||
+      (effectiveAdminHandle && targetHandle === effectiveAdminHandle)
+    ) {
+      showToast('A conta de Administrador principal não pode ser excluída.');
+      return false;
+    }
+
+    const idsToRemove = new Set<string>([userId, canonicalId]);
+    if (target?.uid) idsToRemove.add(target.uid);
+
+    setState((prev) => {
+      const nextUsers = prev.users
+        .filter(
+          (u) =>
+            !idsToRemove.has(u.id) &&
+            !(u.uid && idsToRemove.has(u.uid)) &&
+            !(targetHandle && !target?.isDemoSeed && !u.isDemoSeed && u.username.toLowerCase() === targetHandle)
+        )
+        .map((u) => ({
+          ...u,
+          followers: u.followers.filter((fid) => !idsToRemove.has(fid)),
+          following: u.following.filter((fid) => !idsToRemove.has(fid)),
+        }));
+      const nextPosts = prev.posts.filter(
+        (p) => !idsToRemove.has(p.authorId) && !(p.authorUid && idsToRemove.has(p.authorUid))
+      );
+      const nextStories = prev.stories.filter(
+        (s) => !idsToRemove.has(s.authorId) && !(s.authorUid && idsToRemove.has(s.authorUid))
+      );
+      return {
+        ...prev,
+        users: nextUsers,
+        posts: nextPosts,
+        stories: nextStories,
+      };
+    });
+
+    if (viewingProfileId && idsToRemove.has(viewingProfileId)) {
+      setViewingProfileId(null);
+      setActiveNav('feed');
+    }
+
+    const localMap = loadLocalAdminUserFlags();
+    for (const id of idsToRemove) {
+      delete localMap[id];
+      delete pendingAdminFlagsRef.current[id];
+      delete serverAdminFlagsRef.current[id];
+    }
+    if (targetHandle) {
+      delete localMap[`handle:${targetHandle}`];
+      delete pendingAdminFlagsRef.current[`handle:${targetHandle}`];
+      delete serverAdminFlagsRef.current[`handle:${targetHandle}`];
+    }
+    saveLocalAdminUserFlags(localMap);
+
+    void removeCachedProfile(canonicalId, target?.uid, targetHandle || undefined);
+
+    if (isExclusiveAdminUser(auth.currentUser)) {
+      void adminDeleteUserInCloud(
+        { id: canonicalId, uid: target?.uid, username: targetHandle || '' },
+        auth.currentUser!
+      ).catch(() => {});
+    }
+
+    const sbConfig = getBrowserSupabaseConfig();
+    if (sbConfig.anonKey) {
+      void deleteUserFromSupabaseBrowser(sbConfig, {
+        userId: canonicalId,
+        uid: target?.uid,
+        username: targetHandle || undefined,
+      }).catch(() => {});
+    }
+
+    if (serverSyncAvailable) {
+      const exchangeFirebaseAdminToken = async (): Promise<string | null> => {
+        if (!isExclusiveAdminUser(auth.currentUser)) return null;
+        try {
+          const idToken = await auth.currentUser!.getIdToken();
+          const exRes = await fetch('/api/admin/auth/firebase', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+          });
+          if (exRes.ok && exRes.headers.get('content-type')?.includes('application/json')) {
+            const exData = (await exRes.json()) as { token?: string };
+            if (exData.token) {
+              setAdminMemoryToken(exData.token);
+              return exData.token;
+            }
+          }
+        } catch {
+          // Keep fallback
+        }
+        return null;
+      };
+
+      let token = tokenOverride || adminMemoryToken;
+      if (!token || token.startsWith('firebase_admin_') || token === 'static_admin_local') {
+        const exchanged = await exchangeFirebaseAdminToken();
+        if (exchanged) token = exchanged;
+      }
+
+      if (token && !token.startsWith('firebase_admin_') && token !== 'static_admin_local') {
+        const sendDelete = (bearer: string) =>
+          fetch(`/api/admin/users/${encodeURIComponent(canonicalId)}`, {
+            method: 'DELETE',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${bearer}`,
+            },
+            body: JSON.stringify({
+              username: targetHandle || undefined,
+              uid: target?.uid || undefined,
+            }),
+          });
+        try {
+          let res = await sendDelete(token);
+          if (res.status === 401 && isExclusiveAdminUser(auth.currentUser)) {
+            const refreshed = await exchangeFirebaseAdminToken();
+            if (refreshed) res = await sendDelete(refreshed);
+          }
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            showToast(errData.error || 'Não foi possível concluir a exclusão no servidor.');
+            return false;
+          }
+        } catch {
+          showToast('Erro de rede ao excluir usuário no servidor.');
+          return false;
+        }
+      }
+    }
+
+    showToast(`Usuário ${target ? `@${target.username}` : canonicalId} excluído`);
+    return true;
+  };
+
   const handleSetSiteMeta = (nextMeta: SiteMeta) => {
     setSiteMeta(nextMeta);
     if (auth.currentUser && auth.currentUser.emailVerified) {
@@ -6963,6 +7181,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toggleRestrictUser,
         toggleBoostUser,
         toggleVerifyUser,
+        deleteUserByAdmin,
         getUserById,
       }}
     >
