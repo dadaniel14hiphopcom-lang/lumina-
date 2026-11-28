@@ -185,6 +185,8 @@ async function verifyFirebaseIdToken(
 
 interface AdminAuthRecord {
   email?: string;
+  username?: string;
+  userId?: string;
   salt: string;
   hash: string;
   createdAt: number;
@@ -677,6 +679,18 @@ function readAuthRecord(): AdminAuthRecord | null {
     // Ignore invalid file
   }
   return null;
+}
+
+function getEffectiveAdminEmail(): string {
+  const rec = readAuthRecord();
+  return rec?.email ? rec.email.trim().toLowerCase() : ADMIN_EMAIL.toLowerCase();
+}
+
+function getEffectiveAdminUsername(): string {
+  const rec = readAuthRecord();
+  return rec?.username
+    ? rec.username.trim().toLowerCase().replace(/^@/, '')
+    : 'dadaniel14hiphop';
 }
 
 function getSessionSigningKey(): Buffer {
@@ -2468,19 +2482,206 @@ async function startServer() {
     }
   );
 
-  // Auth status (public check for admin gate)
+  // Auth status (public check for initial setup gate and admin gate)
   app.get('/api/admin/auth/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
-    const claimed = envConfigured || Boolean(readAuthRecord());
+    const authRecord = readAuthRecord();
+    const claimed = envConfigured || Boolean(authRecord);
     res.json({
+      setupRequired: !claimed,
+      setupCompleted: claimed,
       claimed,
       envConfigured,
       firebaseAdminConfigured: Boolean(FIREBASE_PROJECT_ID),
-      adminEmail: ADMIN_EMAIL,
+      adminEmail: getEffectiveAdminEmail(),
+      adminUsername: getEffectiveAdminUsername(),
     });
   });
 
-  // Exclusive Firebase Admin sign-in (only verified ADMIN_EMAIL)
+  // First-run initial site bootstrap (creates first ADMINISTRATOR profile + password atomically)
+  app.post('/api/setup/bootstrap', express.json({ limit: '1mb' }), async (req, res) => {
+    if (process.env.ADMIN_PASSCODE?.trim()) {
+      res.status(409).json({
+        error: 'A configuração inicial já está travada pela variável de ambiente ADMIN_PASSCODE.',
+      });
+      return;
+    }
+    if (readAuthRecord()) {
+      res.status(409).json({
+        error: 'A configuração inicial já foi concluída nesta hospedagem. Entre pela tela de login.',
+      });
+      return;
+    }
+
+    const displayName =
+      typeof req.body?.displayName === 'string'
+        ? req.body.displayName.trim().slice(0, 60)
+        : '';
+    const rawUsername =
+      typeof req.body?.username === 'string'
+        ? req.body.username.trim().toLowerCase().replace(/^@/, '')
+        : '';
+    const cleanUsername = rawUsername.replace(/[^a-z0-9._]/g, '').slice(0, 32);
+    const email =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase().slice(0, 140)
+        : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    const bio = typeof req.body?.bio === 'string' ? req.body.bio.trim().slice(0, 160) : '';
+    const realUsersOnly =
+      typeof req.body?.realUsersOnly === 'boolean' ? req.body.realUsersOnly : true;
+    const avatarUrl =
+      typeof req.body?.avatarUrl === 'string' && isSafePreviewMediaUrl(req.body.avatarUrl)
+        ? req.body.avatarUrl.trim()
+        : undefined;
+    const coverUrl =
+      typeof req.body?.coverUrl === 'string' && isSafePreviewMediaUrl(req.body.coverUrl)
+        ? req.body.coverUrl.trim()
+        : undefined;
+
+    if (displayName.length < 2) {
+      res.status(400).json({
+        error: 'Informe o nome de exibição do Administrador (mínimo 2 caracteres).',
+      });
+      return;
+    }
+    if (cleanUsername.length < 3 || cleanUsername !== rawUsername) {
+      res.status(400).json({
+        error: 'Escolha um @usuário válido de 3 a 32 caracteres (letras, números, ponto e _).',
+      });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Informe um e-mail válido para o Administrador.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        error: 'A senha de Administrador deve ter entre 6 e 128 caracteres.',
+      });
+      return;
+    }
+
+    const userId =
+      email === ADMIN_EMAIL.toLowerCase()
+        ? 'admin_daniel'
+        : `admin_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasscode(password, salt);
+    const createdAt = Date.now();
+
+    const adminRecord: AdminAuthRecord = {
+      email,
+      username: cleanUsername,
+      userId,
+      salt,
+      hash,
+      createdAt,
+    };
+
+    try {
+      fs.writeFileSync(
+        ADMIN_AUTH_FILE,
+        JSON.stringify(adminRecord, null, 2),
+        { encoding: 'utf8', flag: 'wx' }
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        res.status(409).json({
+          error: 'O administrador inicial já foi configurado em outra requisição.',
+        });
+        return;
+      }
+      // Read-only filesystem fallback: memoryAuthRecord locks in memory
+    }
+    memoryAuthRecord = adminRecord;
+
+    const existingUserRecords = readUserAuthRecords().filter(
+      (r) =>
+        r.userId !== userId &&
+        r.username.toLowerCase() !== cleanUsername &&
+        (!r.email || r.email.toLowerCase() !== email)
+    );
+    existingUserRecords.unshift({
+      userId,
+      username: cleanUsername,
+      email,
+      salt,
+      hash,
+      createdAt,
+    });
+    writeUserAuthRecords(existingUserRecords);
+
+    const adminState = readAdminState();
+    adminState.site.realUsersOnly = realUsersOnly;
+    writeAdminState(adminState);
+
+    const resolvedBio = bio || 'Administrador principal da rede Lumina.';
+    const publicAdminProfile = {
+      id: userId,
+      username: cleanUsername,
+      displayName,
+      avatarUrl: avatarUrl || '/og-preview.jpg',
+      coverUrl: coverUrl || '/og-preview.jpg',
+      bio: resolvedBio,
+      verified: true,
+      isOnline: true,
+      lastActiveAtMs: createdAt,
+      isDemoSeed: false,
+      followers: [] as string[],
+      following: [] as string[],
+    };
+
+    const currentShared = readSharedSocialState() || {
+      version: 0,
+      updatedAt: createdAt,
+      users: [],
+      posts: [],
+      stories: [],
+      threads: [],
+      notifications: [],
+    };
+    writeSharedSocialState({
+      ...currentShared,
+      version: (currentShared.version || 0) + 1,
+      updatedAt: createdAt,
+      users: mergeSharedUsersList(currentShared.users, [publicAdminProfile]),
+    });
+
+    if (adminState.supabase.autoSyncUsers && adminState.supabase.projectUrl) {
+      try {
+        await registerOrSyncUserToSupabase(adminState.supabase, {
+          id: userId,
+          username: cleanUsername,
+          displayName,
+          email,
+          password,
+          bio: resolvedBio,
+          avatarUrl,
+          coverUrl,
+          verified: true,
+          source: 'admin-sync',
+        });
+        supabaseUsersCache = null;
+      } catch {
+        // Optional remote sync failure does not block initial setup
+      }
+    }
+
+    const token = signSessionToken();
+    res.json({
+      ok: true,
+      token,
+      adminEmail: email,
+      adminUsername: cleanUsername,
+      user: { ...publicAdminProfile, email },
+      site: adminState.site,
+    });
+  });
+
+  // Exclusive Firebase Admin sign-in (only verified ADMIN_EMAIL or configured admin email)
   app.post('/api/admin/auth/firebase', async (req, res) => {
     const authHeader = req.headers.authorization;
     const rawToken =
@@ -2495,11 +2696,15 @@ async function startServer() {
       return;
     }
 
+    const effectiveAdminEmail = getEffectiveAdminEmail();
     try {
       const verified = await verifyFirebaseIdToken(rawToken);
-      if (!verified.emailVerified || verified.email !== ADMIN_EMAIL.toLowerCase()) {
+      const isAllowed =
+        verified.emailVerified &&
+        (verified.email === ADMIN_EMAIL.toLowerCase() || verified.email === effectiveAdminEmail);
+      if (!isAllowed) {
         res.status(403).json({
-          error: `Acesso exclusivo: somente a conta ${ADMIN_EMAIL} pode entrar como administrador.`,
+          error: `Acesso exclusivo: somente a conta ${effectiveAdminEmail} pode entrar como administrador.`,
         });
         return;
       }
@@ -2510,7 +2715,7 @@ async function startServer() {
     }
   });
 
-  // First-run atomic admin password claim bound exclusively to ADMIN_EMAIL
+  // First-run atomic admin password claim
   app.post('/api/admin/auth/claim', (req, res) => {
     if (process.env.ADMIN_PASSCODE?.trim()) {
       res.status(409).json({ error: 'Senha administrativa gerenciada via variável de ambiente.' });
@@ -2523,10 +2728,8 @@ async function startServer() {
 
     const emailInput =
       typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ADMIN_EMAIL.toLowerCase();
-    if (emailInput !== ADMIN_EMAIL.toLowerCase()) {
-      res.status(403).json({
-        error: `Somente a conta administradora (${ADMIN_EMAIL}) pode configurar esta senha.`,
-      });
+    if (!emailInput || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailInput)) {
+      res.status(400).json({ error: 'Informe um e-mail administrativo válido.' });
       return;
     }
 
@@ -2538,7 +2741,7 @@ async function startServer() {
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = hashPasscode(passcode, salt);
     const record: AdminAuthRecord = {
-      email: ADMIN_EMAIL,
+      email: emailInput,
       salt,
       hash,
       createdAt: Date.now(),
@@ -2559,16 +2762,21 @@ async function startServer() {
       // Read-only filesystem fallback: memoryAuthRecord remains active
     }
     const token = signSessionToken();
-    res.json({ token, email: ADMIN_EMAIL });
+    res.json({ token, email: emailInput });
   });
 
   // Admin Login (exclusive email + passcode)
   app.post('/api/admin/auth/login', (req, res) => {
+    const effectiveAdminEmail = getEffectiveAdminEmail();
     const emailInput =
       typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (emailInput && emailInput !== ADMIN_EMAIL.toLowerCase()) {
+    if (
+      emailInput &&
+      emailInput !== effectiveAdminEmail &&
+      emailInput !== ADMIN_EMAIL.toLowerCase()
+    ) {
       res.status(403).json({
-        error: `Acesso exclusivo: somente a conta ${ADMIN_EMAIL} é administradora.`,
+        error: `Acesso exclusivo: somente a conta ${effectiveAdminEmail} é administradora.`,
       });
       return;
     }
@@ -2578,7 +2786,7 @@ async function startServer() {
       return;
     }
     const token = signSessionToken();
-    res.json({ token, email: ADMIN_EMAIL });
+    res.json({ token, email: effectiveAdminEmail });
   });
 
   // Authenticated Admin Passcode Rotation (when not overridden by ADMIN_PASSCODE env)
@@ -2595,10 +2803,14 @@ async function startServer() {
       res.status(400).json({ error: 'A nova senha administrativa deve ter pelo menos 6 caracteres.' });
       return;
     }
+    const existingRecord = readAuthRecord();
+    const effectiveAdminEmail = getEffectiveAdminEmail();
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = hashPasscode(newPasscode, salt);
     const record: AdminAuthRecord = {
-      email: ADMIN_EMAIL,
+      email: effectiveAdminEmail,
+      username: existingRecord?.username,
+      userId: existingRecord?.userId,
       salt,
       hash,
       createdAt: Date.now(),
@@ -2609,7 +2821,7 @@ async function startServer() {
     } catch {
       // Read-only filesystem fallback: memoryAuthRecord remains active
     }
-    res.json({ ok: true, token: signSessionToken(), email: ADMIN_EMAIL });
+    res.json({ ok: true, token: signSessionToken(), email: effectiveAdminEmail });
   });
 
   // Public lightweight site metadata (version, banner, realUsersOnly, videoRules, non-secret Supabase public config)
@@ -3798,7 +4010,14 @@ async function startServer() {
       res.status(400).json({ error: 'Informe um e-mail real válido.' });
       return;
     }
-    if (email === ADMIN_EMAIL.toLowerCase() || cleanUsername === 'dadaniel14hiphop') {
+    const effectiveAdminEmail = getEffectiveAdminEmail();
+    const effectiveAdminUsername = getEffectiveAdminUsername();
+    if (
+      email === ADMIN_EMAIL.toLowerCase() ||
+      email === effectiveAdminEmail ||
+      cleanUsername === 'dadaniel14hiphop' ||
+      cleanUsername === effectiveAdminUsername
+    ) {
       res.status(403).json({ error: 'Este identificador pertence à conta administrativa.' });
       return;
     }
@@ -4015,18 +4234,33 @@ async function startServer() {
       return;
     }
 
+    const effectiveAdminEmail = getEffectiveAdminEmail();
+    const effectiveAdminUsername = getEffectiveAdminUsername();
+    const authRec = readAuthRecord();
+
     // Allow exclusive admin account login using configured admin passcode
     if (
-      (identifierRaw === ADMIN_EMAIL.toLowerCase() || identifier === 'dadaniel14hiphop') &&
+      (identifierRaw === effectiveAdminEmail ||
+        identifierRaw === ADMIN_EMAIL.toLowerCase() ||
+        identifier === effectiveAdminUsername ||
+        identifier === 'dadaniel14hiphop') &&
       verifyPasscode(password)
     ) {
+      const shared = readSharedSocialState();
+      const adminProfile = shared?.users.find(
+        (u) =>
+          (authRec?.userId && String(u.id || '') === authRec.userId) ||
+          (typeof u.username === 'string' && u.username.toLowerCase() === effectiveAdminUsername)
+      );
       res.json({
         ok: true,
-        userId: 'admin_daniel',
-        username: 'dadaniel14hiphop',
-        email: ADMIN_EMAIL,
+        userId: (adminProfile?.id as string) || authRec?.userId || 'admin_daniel',
+        username: (adminProfile?.username as string) || effectiveAdminUsername,
+        displayName: adminProfile?.displayName as string | undefined,
+        email: effectiveAdminEmail,
         isAdmin: true,
         adminToken: signSessionToken(),
+        ...(adminProfile ? { user: adminProfile } : {}),
       });
       return;
     }
@@ -4046,7 +4280,10 @@ async function startServer() {
           (typeof u.username === 'string' && u.username.toLowerCase() === match.username.toLowerCase())
       );
       const isMatchAdmin =
-        (match.email && match.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()) ||
+        (match.email &&
+          (match.email.toLowerCase() === effectiveAdminEmail ||
+            match.email.toLowerCase() === ADMIN_EMAIL.toLowerCase())) ||
+        match.username.toLowerCase() === effectiveAdminUsername ||
         match.username.toLowerCase() === 'dadaniel14hiphop';
       if (matchedProfile) {
         const { email: _stripEmail, ...publicProfile } = matchedProfile;
@@ -4111,7 +4348,9 @@ async function startServer() {
               users: mergeSharedUsersList(shared.users, [sbLogin.user]),
             });
           }
-          const isSbAdmin = resolvedEmail.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+          const isSbAdmin =
+            resolvedEmail.toLowerCase() === effectiveAdminEmail ||
+            resolvedEmail.toLowerCase() === ADMIN_EMAIL.toLowerCase();
           res.json({
             ok: true,
             userId: resolvedId,

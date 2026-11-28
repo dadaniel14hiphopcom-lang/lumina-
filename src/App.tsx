@@ -15,6 +15,7 @@ import { PostDetailModal } from './components/PostDetailModal';
 import { ProfileView } from './components/ProfileView';
 import { ReelsView } from './components/ReelsView';
 import { RightSidebar } from './components/RightSidebar';
+import { SetupWizardView } from './components/SetupWizardView';
 import { ShareSheetModal } from './components/ShareSheetModal';
 import { StoryBar } from './components/StoryBar';
 import { StoryViewer } from './components/StoryViewer';
@@ -121,6 +122,7 @@ function LuminaShell() {
     isAuthenticated,
     guestBrowsing,
     isExclusiveAdmin,
+    setupState,
     currentUser,
     notifications,
     markNotificationsRead,
@@ -141,6 +143,37 @@ function LuminaShell() {
     setCreateMode(mode);
     setIsCreateOpen(true);
   };
+
+  if (setupState.checking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-50 px-4 text-zinc-950 dark:bg-[#050505] dark:text-zinc-100">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+            <Shield className="h-5 w-5 text-zinc-700 dark:text-zinc-300" />
+          </div>
+          <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            Verificando configuração da Lumina...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (setupState.setupRequired) {
+    return (
+      <>
+        <SetupWizardView />
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-zinc-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-950"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </>
+    );
+  }
 
   if (!isAuthenticated && !guestBrowsing && !canSeeAdminEntry) {
     return (

@@ -386,6 +386,8 @@ export function AdminPanelView() {
     migrateDemoToFirestore,
     firebaseUser,
     isAuthenticated,
+    isExclusiveAdmin,
+    configuredAdminEmail,
     setActiveNav,
     adminMemoryToken,
     setAdminMemoryToken,
@@ -393,6 +395,7 @@ export function AdminPanelView() {
     loginWithGoogle,
     loginWithGoogleRedirect,
   } = useSocial();
+  const effectiveAdminEmail = configuredAdminEmail || ADMIN_EMAIL;
 
   // Auth held strictly in React memory (never localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(() => adminMemoryToken);
@@ -864,9 +867,9 @@ export function AdminPanelView() {
       return;
     }
 
-    if (isFirstRunClaim && !isExclusiveAdminUser(firebaseUser)) {
+    if (isFirstRunClaim && !isExclusiveAdminUser(firebaseUser) && effectiveAdminEmail === ADMIN_EMAIL.toLowerCase()) {
       setAuthError(
-        `Primeiro entre com a conta Google ${ADMIN_EMAIL} antes de definir a senha administrativa no servidor.`
+        `Primeiro entre com a conta Google ${effectiveAdminEmail} antes de definir a senha administrativa no servidor.`
       );
       return;
     }
@@ -879,7 +882,7 @@ export function AdminPanelView() {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          email: ADMIN_EMAIL,
+          email: effectiveAdminEmail,
           passcode: passcodeInput.trim(),
         }),
       });
@@ -954,7 +957,7 @@ export function AdminPanelView() {
           return;
         }
         setNewAdminPasscode('');
-        showToast(`Nova senha de ADM salva nesta hospedagem para ${ADMIN_EMAIL}`);
+        showToast(`Nova senha de ADM salva nesta hospedagem para ${effectiveAdminEmail}`);
         return;
       }
       const res = await authFetch('/api/admin/auth/change-passcode', {
@@ -971,7 +974,7 @@ export function AdminPanelView() {
         setAdminMemoryToken(data.token);
       }
       setNewAdminPasscode('');
-      showToast(`Nova senha de ADM atualizada para ${ADMIN_EMAIL}`);
+      showToast(`Nova senha de ADM atualizada para ${effectiveAdminEmail}`);
     } finally {
       setUpdatingAdminPasscode(false);
     }
@@ -3128,7 +3131,9 @@ ${itemsXml}
       Boolean(firebaseUser) && !isExclusiveAdminUser(firebaseUser);
     const signedWrongAppAccount =
       isAuthenticated &&
+      !isExclusiveAdmin &&
       !isExclusiveAdminUser(firebaseUser) &&
+      currentUser.email?.toLowerCase() !== effectiveAdminEmail.toLowerCase() &&
       currentUser.email?.toLowerCase() !== ADMIN_EMAIL.toLowerCase();
     const isAdminGoogleReady = isExclusiveAdminUser(firebaseUser);
 
@@ -3143,7 +3148,7 @@ ${itemsXml}
               Acesso restrito ao administrador
             </h1>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              O Painel ADM é exclusivo para a conta <strong>{ADMIN_EMAIL}</strong>.
+              O Painel ADM é exclusivo para a conta <strong>{effectiveAdminEmail}</strong>.
             </p>
             <button
               type="button"
@@ -3185,10 +3190,10 @@ ${itemsXml}
                   Conta Administradora Vinculada
                 </p>
                 <p className="mt-1 font-mono text-zinc-600 dark:text-zinc-300">
-                  {ADMIN_EMAIL}
+                  {effectiveAdminEmail}
                 </p>
                 <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Somente esta conta Google verificada tem permissão administrativa no banco de dados e no painel.
+                  Somente a conta administradora configurada tem acesso ao painel e às configurações da hospedagem.
                 </p>
               </div>
 
@@ -3389,7 +3394,7 @@ ${itemsXml}
       <header className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-zinc-800">
         <div>
           <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-            Lumina Admin · v{state?.site.version || '2.4.0'} · Exclusivo ({ADMIN_EMAIL})
+            Lumina Admin · v{state?.site.version || '2.4.0'} · Exclusivo ({effectiveAdminEmail})
           </p>
           <h1 className="text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">
             Painel Administrativo e Infraestrutura

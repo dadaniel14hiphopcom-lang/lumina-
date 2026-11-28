@@ -15,7 +15,15 @@ import {
   googleProvider,
   isExclusiveAdminUser,
 } from '../lib/firebase';
-import { verifyStaticAdminPasscode } from '../utils/staticAdminAuth';
+import {
+  claimOrUpdateStaticAdminPasscode,
+  getConfiguredStaticAdminEmail,
+  hasCompletedStaticSetup,
+  hasStaticAdminPasscode,
+  markStaticSetupCompleted,
+  readStaticAdminRecord,
+  verifyStaticAdminPasscode,
+} from '../utils/staticAdminAuth';
 import {
   type BrowserSupabaseConfig,
   canonicalThreadIdForPair,
@@ -624,9 +632,26 @@ interface SocialContextValue {
   firebaseUser: FirebaseUser | null;
   cloudConnected: boolean;
   isExclusiveAdmin: boolean;
+  configuredAdminEmail: string;
+  setupState: {
+    checking: boolean;
+    setupRequired: boolean;
+    serverAvailable: boolean;
+  };
+  refreshSetupStatus: () => Promise<void>;
+  completeInitialSetup: (payload: {
+    displayName: string;
+    username: string;
+    email: string;
+    password: string;
+    bio?: string;
+    avatarUrl?: string;
+    realUsersOnly?: boolean;
+    openAdminAfter?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
   adminMemoryToken: string | null;
   setAdminMemoryToken: React.Dispatch<React.SetStateAction<string | null>>;
-  activateAdminProfileSession: (token: string) => void;
+  activateAdminProfileSession: (token: string, profileOverride?: Partial<UserProfile>) => void;
   loginWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
   loginWithGoogleRedirect: (target?: 'feed' | 'admin') => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
@@ -1119,6 +1144,18 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const [serverSyncAvailable, setServerSyncAvailable] = useState(false);
   const [siteMetaReady, setSiteMetaReady] = useState(false);
   const [runtimeConfigVersion, setRuntimeConfigVersion] = useState(0);
+  const [configuredAdminEmail, setConfiguredAdminEmail] = useState<string>(() =>
+    getConfiguredStaticAdminEmail()
+  );
+  const [setupState, setSetupState] = useState<{
+    checking: boolean;
+    setupRequired: boolean;
+    serverAvailable: boolean;
+  }>({
+    checking: true,
+    setupRequired: false,
+    serverAvailable: false,
+  });
 
   const openAuthModal = (mode: 'register' | 'login') => {
     setInviteModalMode(mode);
@@ -1255,7 +1292,55 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const refreshSetupStatus = async () => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+      const res = await fetch('/api/admin/auth/status', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as {
+          setupRequired?: boolean;
+          claimed?: boolean;
+          adminEmail?: string;
+        };
+        const nextAdminEmail = (data.adminEmail || ADMIN_EMAIL).trim().toLowerCase();
+        const required =
+          typeof data.setupRequired === 'boolean' ? data.setupRequired : !data.claimed;
+        setServerSyncAvailable(true);
+        setConfiguredAdminEmail(nextAdminEmail);
+        if (!required) {
+          markStaticSetupCompleted(nextAdminEmail);
+        }
+        setSetupState({
+          checking: false,
+          setupRequired: required,
+          serverAvailable: true,
+        });
+        return;
+      }
+    } catch {
+      // Static hosting or unreachable API fallback
+    }
+
+    const staticReady =
+      hasStaticAdminPasscode() ||
+      hasCompletedStaticSetup() ||
+      isExclusiveAdminUser(auth.currentUser);
+    setConfiguredAdminEmail(getConfiguredStaticAdminEmail());
+    setSetupState({
+      checking: false,
+      setupRequired: !staticReady,
+      serverAvailable: false,
+    });
+  };
+
   useEffect(() => {
+    void refreshSetupStatus();
     void refreshSiteMeta();
     const timer = window.setInterval(() => {
       void refreshSiteMeta();
@@ -3025,12 +3110,18 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     [state.users, state.currentUserId]
   );
 
+  const normalizedConfiguredAdmin =
+    configuredAdminEmail.trim().toLowerCase() || ADMIN_EMAIL.toLowerCase();
+
   const isExclusiveAdmin = Boolean(
     isExclusiveAdminUser(firebaseUser) ||
       (state.isAuthenticated &&
-        currentUser?.email?.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase() &&
+        currentUser?.email &&
+        (currentUser.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase() ||
+          currentUser.email.trim().toLowerCase() === normalizedConfiguredAdmin) &&
         (!firebaseUser?.email ||
-          firebaseUser.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase()))
+          firebaseUser.email.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase() ||
+          firebaseUser.email.trim().toLowerCase() === normalizedConfiguredAdmin))
   );
 
   useEffect(() => {
@@ -3225,33 +3316,61 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const activateAdminProfileSession = (token: string) => {
+  const activateAdminProfileSession = (
+    token: string,
+    profileOverride?: Partial<UserProfile>
+  ) => {
     setAdminMemoryToken(token);
+    const targetEmail = (
+      profileOverride?.email ||
+      configuredAdminEmail ||
+      ADMIN_EMAIL
+    )
+      .trim()
+      .toLowerCase();
+    const targetHandle = (profileOverride?.username || 'dadaniel14hiphop')
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '');
     setState((prev) => {
       const existing = prev.users.find(
         (u) =>
           !u.isDemoSeed &&
-          (u.id === 'admin_daniel' ||
+          ((profileOverride?.id && u.id === profileOverride.id) ||
+            u.id === 'admin_daniel' ||
+            (u.email && u.email.toLowerCase() === targetEmail) ||
             u.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() ||
+            u.username.toLowerCase() === targetHandle ||
             u.username.toLowerCase() === 'dadaniel14hiphop')
       );
       const adminProfile: UserProfile = existing
         ? {
             ...existing,
-            email: existing.email || ADMIN_EMAIL,
+            ...profileOverride,
+            id: profileOverride?.id || existing.id,
+            username: profileOverride?.username || existing.username,
+            displayName: profileOverride?.displayName || existing.displayName,
+            bio: profileOverride?.bio || existing.bio,
+            avatarUrl: profileOverride?.avatarUrl || existing.avatarUrl,
+            coverUrl: profileOverride?.coverUrl || existing.coverUrl,
+            email: profileOverride?.email || existing.email || targetEmail,
             verified: true,
             isOnline: true,
             lastActiveAtMs: Date.now(),
             isDemoSeed: false,
           }
         : {
-            id: 'admin_daniel',
-            username: 'dadaniel14hiphop',
-            displayName: 'Daniel (Admin)',
-            avatarUrl: SEED_USERS[0].avatarUrl,
-            coverUrl: SEED_USERS[0].coverUrl,
-            bio: 'Administrador exclusivo da rede Lumina.',
-            email: ADMIN_EMAIL,
+            id:
+              profileOverride?.id ||
+              (targetEmail === ADMIN_EMAIL.toLowerCase()
+                ? 'admin_daniel'
+                : `admin_${Date.now()}`),
+            username: targetHandle,
+            displayName: profileOverride?.displayName || 'Administrador Lumina',
+            avatarUrl: profileOverride?.avatarUrl || SEED_USERS[0].avatarUrl,
+            coverUrl: profileOverride?.coverUrl || SEED_USERS[0].coverUrl,
+            bio: profileOverride?.bio || 'Administrador exclusivo da rede Lumina.',
+            email: targetEmail,
             verified: true,
             isOnline: true,
             lastActiveAtMs: Date.now(),
@@ -3270,6 +3389,190 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     setGuestBrowsing(false);
     setViewingProfileId(null);
     setIsInviteModalOpen(false);
+  };
+
+  const completeInitialSetup = async (payload: {
+    displayName: string;
+    username: string;
+    email: string;
+    password: string;
+    bio?: string;
+    avatarUrl?: string;
+    realUsersOnly?: boolean;
+    openAdminAfter?: boolean;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanDisplayName = payload.displayName.trim().slice(0, 60);
+    const rawUsername = payload.username.trim().toLowerCase().replace(/^@/, '');
+    const cleanHandle = rawUsername.replace(/[^a-z0-9._]/g, '').slice(0, 32);
+    const cleanEmail = payload.email.trim().toLowerCase().slice(0, 140);
+    const cleanPassword = payload.password.trim();
+    const cleanBio = (payload.bio || '').trim().slice(0, 160) || 'Administrador principal da rede Lumina.';
+    const realUsersOnly = payload.realUsersOnly ?? true;
+
+    if (cleanDisplayName.length < 2) {
+      return { ok: false, error: 'Informe o nome de exibição do Administrador (mínimo 2 caracteres).' };
+    }
+    if (cleanHandle.length < 3 || cleanHandle !== rawUsername) {
+      return {
+        ok: false,
+        error: 'Informe um @usuário válido de 3 a 32 caracteres (letras, números, ponto e _).',
+      };
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, error: 'Informe um e-mail válido para o Administrador.' };
+    }
+    if (cleanPassword.length < 6 || cleanPassword.length > 128) {
+      return { ok: false, error: 'A senha de Administrador deve ter entre 6 e 128 caracteres.' };
+    }
+
+    let usedBackendApi = false;
+    let resolvedToken = `static_admin_${Date.now()}`;
+    let resolvedUser: UserProfile = {
+      id:
+        cleanEmail === ADMIN_EMAIL.toLowerCase()
+          ? 'admin_daniel'
+          : `admin_${Date.now()}`,
+      username: cleanHandle,
+      displayName: cleanDisplayName,
+      avatarUrl: payload.avatarUrl || SEED_USERS[0].avatarUrl,
+      coverUrl: SEED_USERS[0].coverUrl,
+      bio: cleanBio,
+      email: cleanEmail,
+      verified: true,
+      isOnline: true,
+      lastActiveAtMs: Date.now(),
+      isDemoSeed: false,
+      followers: [],
+      following: [],
+    };
+    let resolvedEmail = cleanEmail;
+
+    try {
+      const res = await fetch('/api/setup/bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: cleanDisplayName,
+          username: cleanHandle,
+          email: cleanEmail,
+          password: cleanPassword,
+          bio: cleanBio,
+          avatarUrl: payload.avatarUrl,
+          realUsersOnly,
+        }),
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        usedBackendApi = true;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          token?: string;
+          adminEmail?: string;
+          user?: UserProfile;
+          site?: Partial<SiteMeta>;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.token) {
+          if (res.status === 409) {
+            void refreshSetupStatus();
+          }
+          return {
+            ok: false,
+            error: data.error || 'Não foi possível concluir a configuração no servidor.',
+          };
+        }
+        resolvedToken = data.token;
+        resolvedEmail = (data.adminEmail || cleanEmail).trim().toLowerCase();
+        if (data.user) {
+          resolvedUser = {
+            ...resolvedUser,
+            ...data.user,
+            email: resolvedEmail,
+            verified: true,
+            isOnline: true,
+            isDemoSeed: false,
+          };
+        }
+        if (data.site) {
+          setSiteMeta((prev) => ({
+            ...prev,
+            realUsersOnly:
+              typeof data.site?.realUsersOnly === 'boolean'
+                ? data.site.realUsersOnly
+                : realUsersOnly,
+          }));
+        }
+      }
+    } catch {
+      // Static hosting without Node backend
+    }
+
+    const staticSave = await claimOrUpdateStaticAdminPasscode(
+      cleanPassword,
+      resolvedEmail,
+      cleanHandle
+    );
+    if (!usedBackendApi && !staticSave.ok) {
+      return {
+        ok: false,
+        error: staticSave.error || 'Não foi possível salvar as credenciais do Administrador.',
+      };
+    }
+
+    await upsertLocalCredentialCache({
+      userId: resolvedUser.id,
+      username: resolvedUser.username,
+      email: resolvedEmail,
+      password: cleanPassword,
+    });
+
+    if (!usedBackendApi) {
+      try {
+        const rawLocalAdmin = localStorage.getItem('lumina_admin_local_state_v1');
+        const parsedLocalAdmin = rawLocalAdmin
+          ? (JSON.parse(rawLocalAdmin) as Record<string, unknown>)
+          : {};
+        const prevSite =
+          parsedLocalAdmin.site && typeof parsedLocalAdmin.site === 'object'
+            ? (parsedLocalAdmin.site as Record<string, unknown>)
+            : {};
+        localStorage.setItem(
+          'lumina_admin_local_state_v1',
+          JSON.stringify({
+            ...parsedLocalAdmin,
+            site: {
+              ...prevSite,
+              version: typeof prevSite.version === 'string' ? prevSite.version : '2.4.0',
+              announcementBanner:
+                typeof prevSite.announcementBanner === 'string' ? prevSite.announcementBanner : '',
+              maintenanceMode: Boolean(prevSite.maintenanceMode),
+              realUsersOnly,
+            },
+          })
+        );
+      } catch {
+        // Ignore local admin state persistence error
+      }
+      setSiteMeta((prev) => ({ ...prev, realUsersOnly }));
+    }
+
+    void upsertCachedProfiles([resolvedUser]);
+    setConfiguredAdminEmail(resolvedEmail);
+    markStaticSetupCompleted(resolvedEmail);
+    setSetupState({
+      checking: false,
+      setupRequired: false,
+      serverAvailable: usedBackendApi,
+    });
+    activateAdminProfileSession(resolvedToken, resolvedUser);
+    setActiveNav(payload.openAdminAfter ? 'admin' : 'feed');
+
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void upsertOwnProfileInCloud(resolvedUser, auth.currentUser).catch(() => {});
+    }
+
+    showToast(`Configuração inicial concluída! Bem-vindo, @${resolvedUser.username}.`);
+    return { ok: true };
   };
 
   const logout = () => {
@@ -3888,8 +4191,14 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         };
         if (res.ok && data.ok) {
           if (data.isAdmin && data.adminToken) {
-            activateAdminProfileSession(data.adminToken);
-            showToast('Administrador conectado: @dadaniel14hiphop');
+            activateAdminProfileSession(data.adminToken, {
+              ...(data.user || {}),
+              ...(data.userId ? { id: data.userId } : {}),
+              ...(data.username ? { username: data.username } : {}),
+              ...(data.displayName ? { displayName: data.displayName } : {}),
+              email: data.email || data.user?.email || configuredAdminEmail,
+            });
+            showToast(`Administrador conectado: @${data.username || data.user?.username || 'admin'}`);
             return { ok: true };
           }
           const incomingProfile: UserProfile | null =
@@ -4117,11 +4426,21 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     // Static hosting fallback for exclusive admin passcode (PBKDF2 in browser storage)
-    if (rawId === ADMIN_EMAIL.toLowerCase() || cleanHandle === 'dadaniel14hiphop') {
+    const staticRec = readStaticAdminRecord();
+    if (
+      rawId === ADMIN_EMAIL.toLowerCase() ||
+      rawId === normalizedConfiguredAdmin ||
+      (staticRec?.email && rawId === staticRec.email.toLowerCase()) ||
+      (staticRec?.username && cleanHandle === staticRec.username.toLowerCase()) ||
+      cleanHandle === 'dadaniel14hiphop'
+    ) {
       const okStatic = await verifyStaticAdminPasscode(password);
       if (okStatic) {
-        activateAdminProfileSession('static_admin_local');
-        showToast('Administrador conectado: @dadaniel14hiphop');
+        activateAdminProfileSession('static_admin_local', {
+          email: staticRec?.email || normalizedConfiguredAdmin,
+          ...(staticRec?.username ? { username: staticRec.username } : {}),
+        });
+        showToast(`Administrador conectado: @${staticRec?.username || 'admin'}`);
         return { ok: true };
       }
     }
@@ -6555,6 +6874,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         firebaseUser,
         cloudConnected,
         isExclusiveAdmin,
+        configuredAdminEmail,
+        setupState,
+        refreshSetupStatus,
+        completeInitialSetup,
         adminMemoryToken,
         setAdminMemoryToken,
         activateAdminProfileSession,
