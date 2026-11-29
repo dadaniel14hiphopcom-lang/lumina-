@@ -245,7 +245,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'scope', 'version', 'announcementBanner', 'maintenanceMode',
         'realUsersOnly', 'maxVideoSizeMB', 'maxReelDurationSec',
-        'allowVideoReels', 'updatedByUid', 'createdAt', 'updatedAt'
+        'allowVideoReels', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.scope == 'public' &&
       data.version is string && data.version.size() <= 32 &&
@@ -255,6 +255,7 @@ service cloud.firestore {
       data.maxVideoSizeMB is number && data.maxVideoSizeMB >= 1 && data.maxVideoSizeMB <= 250 &&
       data.maxReelDurationSec is number && data.maxReelDurationSec >= 5 && data.maxReelDurationSec <= 300 &&
       data.allowVideoReels is bool &&
+      (!('fcmVapidKey' in data) || (data.fcmVapidKey is string && data.fcmVapidKey.size() <= 200)) &&
       isValidId(data.updatedByUid) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -301,6 +302,33 @@ service cloud.firestore {
       (!('micMuted' in data) || data.micMuted is bool) &&
       (!('camOff' in data) || data.camOff is bool) &&
       data.consumed is bool &&
+      data.createdAtMs is number &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPushToken(data) {
+      return data.keys().hasAll([
+        'id', 'uid', 'userId', 'token', 'platform', 'enabled',
+        'prefFollows', 'prefLikes', 'prefComments', 'prefMentions', 'prefMessages',
+        'createdAtMs', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'uid', 'userId', 'token', 'platform', 'enabled',
+        'prefFollows', 'prefLikes', 'prefComments', 'prefMentions', 'prefMessages',
+        'createdAtMs', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.uid) &&
+      isValidId(data.userId) &&
+      data.token is string && data.token.size() >= 20 && data.token.size() <= 512 &&
+      data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 64 &&
+      data.enabled is bool &&
+      data.prefFollows is bool &&
+      data.prefLikes is bool &&
+      data.prefComments is bool &&
+      data.prefMentions is bool &&
+      data.prefMessages is bool &&
       data.createdAtMs is number &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -624,6 +652,32 @@ service cloud.firestore {
         existing().toUid == request.auth.uid ||
         isAdmin()
       );
+    }
+
+    // FCM Web Push Registration Tokens (isolated strictly per owner UID)
+    match /push_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isVerifiedUser() && (
+        existing().uid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        existing().uid == request.auth.uid || isBootstrappedAdmin()
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(tokenId) &&
+        isValidPushToken(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(tokenId) &&
+        isValidPushToken(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdAtMs == existing().createdAtMs &&
+        incoming().updatedAt == request.time &&
+        (isOwner(existing().uid) || isAdmin());
+      allow delete: if isValidId(tokenId) && (isOwner(existing().uid) || isAdmin());
     }
   }
 }

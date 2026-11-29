@@ -1135,6 +1135,7 @@ export async function syncSiteMetaToCloud(
       maxVideoSizeMB: meta.videoRules.maxVideoSizeMB,
       maxReelDurationSec: meta.videoRules.maxReelDurationSec,
       allowVideoReels: Boolean(meta.videoRules.allowVideoReels),
+      ...(meta.fcmVapidKey ? { fcmVapidKey: meta.fcmVapidKey.trim().slice(0, 200) } : {}),
       updatedByUid: fbUser.uid,
       updatedAt: serverTimestamp(),
     };
@@ -1317,6 +1318,10 @@ export function subscribeToCloudState(
             allowVideoReels:
               typeof data.allowVideoReels === 'boolean' ? data.allowVideoReels : true,
           },
+          fcmVapidKey:
+            typeof data.fcmVapidKey === 'string' && data.fcmVapidKey.trim()
+              ? data.fcmVapidKey.trim()
+              : undefined,
         });
       },
       (error) => handleFirestoreError(error, OperationType.GET, 'site_meta/config')
@@ -1468,4 +1473,79 @@ export function subscribeToCallSignalsInCloud(
     },
     (error) => handleFirestoreError(error, OperationType.LIST, 'call_signals')
   );
+}
+
+export async function savePushTokenToCloud(
+  params: {
+    tokenId: string;
+    userId: string;
+    token: string;
+    platform: string;
+    enabled: boolean;
+    preferences: {
+      follows: boolean;
+      likes: boolean;
+      comments: boolean;
+      mentions: boolean;
+      messages: boolean;
+    };
+  },
+  fbUser: FirebaseUser | null
+): Promise<void> {
+  if (!fbUser || !fbUser.emailVerified) return;
+  const safeDocId = toValidFirestoreId(params.tokenId);
+  const path = `push_tokens/${safeDocId}`;
+  const ref = doc(db, 'push_tokens', safeDocId);
+  try {
+    const snap = await getDoc(ref);
+    const basePayload = {
+      id: safeDocId,
+      uid: fbUser.uid,
+      userId: toValidFirestoreId(params.userId),
+      token: params.token.slice(0, 512),
+      platform: (params.platform || 'web').slice(0, 64),
+      enabled: Boolean(params.enabled),
+      prefFollows: Boolean(params.preferences.follows),
+      prefLikes: Boolean(params.preferences.likes),
+      prefComments: Boolean(params.preferences.comments),
+      prefMentions: Boolean(params.preferences.mentions),
+      prefMessages: Boolean(params.preferences.messages),
+      updatedAt: serverTimestamp(),
+    };
+    if (snap.exists()) {
+      const existingData = snap.data();
+      await updateDoc(ref, {
+        ...basePayload,
+        createdAtMs:
+          typeof existingData.createdAtMs === 'number'
+            ? existingData.createdAtMs
+            : Date.now(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...basePayload,
+        createdAtMs: Date.now(),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePushTokenFromCloud(
+  tokenId: string,
+  fbUser: FirebaseUser | null
+): Promise<void> {
+  if (!fbUser || !fbUser.emailVerified) return;
+  const safeDocId = toValidFirestoreId(tokenId);
+  try {
+    const ref = doc(db, 'push_tokens', safeDocId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await deleteDoc(ref);
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
 }

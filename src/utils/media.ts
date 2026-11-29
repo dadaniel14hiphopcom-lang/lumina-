@@ -394,27 +394,34 @@ async function uploadMediaChunked(
 export async function uploadMediaToCloud(
   blob: Blob,
   fileName?: string,
-  onProgress?: MediaUploadProgressCallback
+  onProgress?: MediaUploadProgressCallback,
+  options?: { fastChat?: boolean }
 ): Promise<MediaUploadResult | MediaUploadFallback> {
   const contentType = inferMediaMimeType(blob, fileName);
 
-  // Videos/files larger than 2.5 MB use chunked upload to avoid reverse-proxy payload caps
-  if (blob.size > 2_500_000) {
+  // Videos/files larger than 8 MB use chunked upload to avoid reverse-proxy payload caps
+  // while keeping normal chat files/clips fast in a single HTTP request.
+  if (blob.size > 8_000_000) {
     return uploadMediaChunked(blob, contentType, onProgress);
   }
 
-  onProgress?.(5, 'Enviando vídeo para a nuvem...', 0, blob.size);
+  onProgress?.(5, 'Enviando arquivo para a nuvem...', 0, blob.size);
+
+  const headers: Record<string, string> = { 'Content-Type': contentType };
+  if (options?.fastChat) {
+    headers['x-upload-fast'] = '1';
+  }
 
   let xhrRes: XhrUploadResponse;
   try {
     xhrRes = await sendXhrBinary(
       '/api/media/upload',
       blob,
-      { 'Content-Type': contentType },
+      headers,
       (loaded, total) => {
         const effectiveTotal = total > 0 ? total : blob.size;
         const pct = Math.min(92, Math.max(8, Math.round((loaded / effectiveTotal) * 92)));
-        onProgress?.(pct, 'Enviando vídeo para o servidor...', loaded, effectiveTotal);
+        onProgress?.(pct, 'Enviando arquivo para o servidor...', loaded, effectiveTotal);
       }
     );
   } catch {

@@ -37,6 +37,7 @@ import {
   sanitizeGcpProjectId,
   sanitizeGcpRegion,
   sanitizeGcsBucket,
+  sendFcmWebPushMessage,
   uploadMediaToGcs,
 } from './server/gcpService.ts';
 import { normalizeVideoFileForWeb } from './server/videoTranscoder.ts';
@@ -72,6 +73,7 @@ const USER_AUTH_FILE = path.join(ROOT_DIR, '.lumina-user-auth.json');
 const SOCIAL_STATE_FILE = path.join(ROOT_DIR, '.lumina-social-state.json');
 const POST_PREVIEWS_FILE = path.join(ROOT_DIR, '.lumina-post-previews.json');
 const USER_BLOCKS_FILE = path.join(ROOT_DIR, '.lumina-user-blocks.json');
+const PUSH_TOKENS_FILE = path.join(ROOT_DIR, '.lumina-push-tokens.json');
 const UPLOADS_DIR = path.join(ROOT_DIR, '.lumina-uploads');
 
 const FALLBACK_RANDOM_KEY = crypto.randomBytes(32);
@@ -292,7 +294,23 @@ interface QueuedCallSignal {
 }
 
 const callSignalQueueMap = new Map<string, QueuedCallSignal[]>();
+const seenCallSignalKeyMap = new Map<string, number>();
+const sbThreadsCacheMap = new Map<string, { fetchedAt: number; threads: Record<string, unknown>[] }>();
 const wsClientsByUserId = new Map<string, Set<WebSocket>>();
+
+function invalidateSbThreadsCacheForIds(ids: string[]): void {
+  if (ids.length === 0) {
+    sbThreadsCacheMap.clear();
+    return;
+  }
+  const set = new Set(ids.filter(Boolean));
+  for (const key of sbThreadsCacheMap.keys()) {
+    const parts = key.split(',');
+    if (parts.some((p) => set.has(p))) {
+      sbThreadsCacheMap.delete(key);
+    }
+  }
+}
 
 function sendRealtimeToUserIds(userIds: string[], payload: Record<string, unknown>): void {
   const serialized = JSON.stringify(payload);
@@ -406,8 +424,30 @@ function setUserPresenceInSharedState(
 function enqueueCallSignalForUserIds(recipientIds: string[], signal: Record<string, unknown>): void {
   const now = Date.now();
   const cutoff = now - 45_000;
+  const cand = signal.candidate as Record<string, unknown> | undefined;
+  const candKey = cand ? `${String(cand.candidate || '')}:${String(cand.sdpMid ?? '')}` : '';
+  const dedupeKey = `${String(signal.callId || '')}:${String(signal.type || '')}:${String(
+    signal.createdAt || ''
+  )}:${candKey}`;
+
+  if (seenCallSignalKeyMap.size > 600) {
+    for (const [k, ts] of seenCallSignalKeyMap.entries()) {
+      if (now - ts > 60_000) seenCallSignalKeyMap.delete(k);
+    }
+  }
+  if (signal.callId && signal.type && seenCallSignalKeyMap.has(dedupeKey)) {
+    return;
+  }
+  if (signal.callId && signal.type) {
+    seenCallSignalKeyMap.set(dedupeKey, now);
+  }
+
+  const enrichedSignal: Record<string, unknown> = {
+    ...signal,
+    resolvedToIds: recipientIds,
+  };
   const id = `sig_${now}_${Math.random().toString(36).slice(2, 8)}`;
-  const item: QueuedCallSignal = { id, signal, createdAt: now };
+  const item: QueuedCallSignal = { id, signal: enrichedSignal, createdAt: now };
 
   for (const uid of recipientIds) {
     if (!uid) continue;
@@ -415,7 +455,7 @@ function enqueueCallSignalForUserIds(recipientIds: string[], signal: Record<stri
     prev.push(item);
     callSignalQueueMap.set(uid, prev.slice(-80));
   }
-  sendRealtimeToUserIds(recipientIds, { type: 'call_signal', signal });
+  sendRealtimeToUserIds(recipientIds, { type: 'call_signal', signal: enrichedSignal });
 }
 
 interface IntegrationState {
@@ -467,6 +507,10 @@ interface IntegrationState {
     cloudSqlNote?: string;
     lastVerifiedAt: number | null;
     lastStatus: string | null;
+  };
+  fcm?: {
+    vapidKey: string;
+    enabled: boolean;
   };
   site: {
     version: string;
@@ -567,6 +611,14 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
       lastStatus: null,
     };
   })(),
+  fcm: {
+    vapidKey: (
+      process.env.FIREBASE_VAPID_KEY ||
+      process.env.VITE_FIREBASE_VAPID_KEY ||
+      ''
+    ).trim(),
+    enabled: true,
+  },
   site: {
     version: '2.4.0',
     channel: 'stable',
@@ -636,6 +688,13 @@ function readAdminState(): IntegrationState {
           ...DEFAULT_ADMIN_STATE.gcp,
           ...(parsed.gcp || {}),
           firestoreDatabaseId: DEFAULT_ADMIN_STATE.gcp.firestoreDatabaseId,
+        },
+        fcm: {
+          vapidKey:
+            (typeof parsed.fcm?.vapidKey === 'string' && parsed.fcm.vapidKey.trim()) ||
+            DEFAULT_ADMIN_STATE.fcm?.vapidKey ||
+            '',
+          enabled: parsed.fcm?.enabled !== false,
         },
         site: {
           ...DEFAULT_ADMIN_STATE.site,
@@ -1066,6 +1125,344 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+function signUserSessionToken(userId: string, username: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'user',
+      userId,
+      username,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      jti: crypto.randomBytes(10).toString('hex'),
+    }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyUserSessionToken(
+  token: string
+): { userId: string; username: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      userId?: string;
+      username?: string;
+      exp?: number;
+    };
+    if (
+      decoded.role !== 'user' ||
+      typeof decoded.userId !== 'string' ||
+      !decoded.userId ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      userId: decoded.userId,
+      username: typeof decoded.username === 'string' ? decoded.username : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface PushPreferencesRecord {
+  follows: boolean;
+  likes: boolean;
+  comments: boolean;
+  mentions: boolean;
+  messages: boolean;
+}
+
+interface StoredPushUserRecord {
+  userId: string;
+  uid?: string;
+  username?: string;
+  tokens: Array<{ token: string; platform: string; updatedAt: number }>;
+  preferences: PushPreferencesRecord;
+}
+
+let memoryPushTokensStore: Record<string, StoredPushUserRecord> | null = null;
+const recentPushCooldownMap = new Map<string, number>();
+
+function sanitizeVapidKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  return /^[A-Za-z0-9_-]{40,200}$/.test(cleaned) ? cleaned : '';
+}
+
+function sanitizeFcmToken(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  if (cleaned.length < 20 || cleaned.length > 512) return '';
+  return /^[a-zA-Z0-9_:\-.]+$/.test(cleaned) ? cleaned : '';
+}
+
+function readPushTokensStore(): Record<string, StoredPushUserRecord> {
+  if (memoryPushTokensStore) return memoryPushTokensStore;
+  try {
+    if (fs.existsSync(PUSH_TOKENS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PUSH_TOKENS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        memoryPushTokensStore = parsed as Record<string, StoredPushUserRecord>;
+        return memoryPushTokensStore;
+      }
+    }
+  } catch {
+    // Ignore malformed push token store
+  }
+  memoryPushTokensStore = {};
+  return memoryPushTokensStore;
+}
+
+function writePushTokensStore(store: Record<string, StoredPushUserRecord>): void {
+  memoryPushTokensStore = store;
+  try {
+    fs.writeFileSync(PUSH_TOKENS_FILE, JSON.stringify(store, null, 2), 'utf8');
+  } catch {
+    // Keep in memory if hosting filesystem is read-only
+  }
+}
+
+async function authenticatePushRequest(
+  req: Request
+): Promise<{
+  authenticated: boolean;
+  isAdmin?: boolean;
+  uid?: string;
+  userId?: string;
+  username?: string;
+}> {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const rawBearer = authHeader.slice('Bearer '.length).trim();
+    if (verifySessionToken(rawBearer)) {
+      return { authenticated: true, isAdmin: true };
+    }
+    try {
+      const verified = await verifyFirebaseIdToken(rawBearer);
+      if (verified.emailVerified) {
+        return { authenticated: true, uid: verified.uid, userId: verified.uid };
+      }
+    } catch {
+      // Invalid Firebase bearer token
+    }
+  }
+  const customToken =
+    typeof req.headers['x-lumina-user-token'] === 'string'
+      ? req.headers['x-lumina-user-token'].trim()
+      : '';
+  if (customToken) {
+    const verifiedUser = verifyUserSessionToken(customToken);
+    if (verifiedUser) {
+      return {
+        authenticated: true,
+        userId: verifiedUser.userId,
+        username: verifiedUser.username,
+      };
+    }
+  }
+  return { authenticated: false };
+}
+
+function findPushRecordsForRecipient(params: {
+  recipientId: string;
+  recipientUid?: string;
+  recipientUsername?: string;
+}): Array<[string, StoredPushUserRecord]> {
+  const store = readPushTokensStore();
+  const candidates = new Set(
+    [params.recipientId, params.recipientUid || ''].map((v) => v.trim()).filter(Boolean)
+  );
+  const social = readSharedSocialState();
+  if (social?.users) {
+    const matchedUser = social.users.find(
+      (u) =>
+        (params.recipientId && String(u.id || '') === params.recipientId) ||
+        (params.recipientUid &&
+          (String(u.uid || '') === params.recipientUid || String(u.id || '') === params.recipientUid))
+    );
+    if (matchedUser) {
+      if (typeof matchedUser.id === 'string' && matchedUser.id) candidates.add(matchedUser.id);
+      if (typeof matchedUser.uid === 'string' && matchedUser.uid) candidates.add(matchedUser.uid);
+    }
+  }
+  const cleanHandle = (params.recipientUsername || '').trim().toLowerCase().replace(/^@/, '');
+  return Object.entries(store).filter(([, rec]) => {
+    if (candidates.has(rec.userId)) return true;
+    if (rec.uid && candidates.has(rec.uid)) return true;
+    if (cleanHandle && rec.username && rec.username.toLowerCase() === cleanHandle) return true;
+    return false;
+  });
+}
+
+async function dispatchFcmNotification(params: {
+  recipientId: string;
+  recipientUid?: string;
+  recipientUsername?: string;
+  actorId: string;
+  actorUsername: string;
+  actorDisplayName: string;
+  type: 'follow' | 'like' | 'comment' | 'mention' | 'message';
+  postId?: string;
+  text?: string;
+  eventId?: string;
+}): Promise<{ sent: number; failed: number; skippedReason?: string }> {
+  const gcpCreds = getGcpServiceAccountFromEnv();
+  const adminState = readAdminState();
+  const projectId = adminState.gcp.projectId || FIREBASE_PROJECT_ID;
+  if (!gcpCreds || !projectId || adminState.fcm?.enabled === false) {
+    return { sent: 0, failed: 0, skippedReason: 'fcm-not-configured' };
+  }
+
+  const dedupeKey = params.eventId
+    ? `ev:${params.eventId}`
+    : `${params.type}:${params.actorId}:${params.recipientId}:${params.postId || ''}`;
+  const now = Date.now();
+  const prevSentAt = recentPushCooldownMap.get(dedupeKey) || 0;
+  const cooldownMs = params.eventId ? 60_000 : params.type === 'message' ? 2000 : 12_000;
+  if (now - prevSentAt < cooldownMs) {
+    return { sent: 0, failed: 0, skippedReason: 'cooldown' };
+  }
+  recentPushCooldownMap.set(dedupeKey, now);
+  if (recentPushCooldownMap.size > 500) {
+    for (const [k, ts] of recentPushCooldownMap.entries()) {
+      if (now - ts > 120_000) recentPushCooldownMap.delete(k);
+    }
+  }
+
+  const matchingRecords = findPushRecordsForRecipient({
+    recipientId: params.recipientId,
+    recipientUid: params.recipientUid,
+    recipientUsername: params.recipientUsername,
+  });
+
+  if (matchingRecords.length === 0) {
+    return { sent: 0, failed: 0, skippedReason: 'no-registered-devices' };
+  }
+
+  const handleLabel = params.actorUsername
+    ? `@${params.actorUsername.replace(/^@/, '')}`
+    : params.actorDisplayName || 'Alguém';
+  const snippet = (params.text || '').trim().slice(0, 120);
+
+  let title = 'Lumina';
+  let body = `${handleLabel} interagiu com você.`;
+  let targetUrl = '/?nav=notifications';
+
+  if (params.type === 'follow') {
+    title = 'Novo seguidor na Lumina';
+    body = `${handleLabel} começou a seguir você.`;
+    targetUrl = params.actorUsername
+      ? `/?perfil=${encodeURIComponent(params.actorUsername.replace(/^@/, ''))}`
+      : '/?nav=notifications';
+  } else if (params.type === 'like') {
+    title = 'Nova curtida';
+    body = `${handleLabel} curtiu sua publicação.`;
+    targetUrl = params.postId ? `/?post=${encodeURIComponent(params.postId)}` : '/?nav=notifications';
+  } else if (params.type === 'comment') {
+    title = 'Novo comentário';
+    body = snippet
+      ? `${handleLabel} comentou: "${snippet}"`
+      : `${handleLabel} comentou na sua publicação.`;
+    targetUrl = params.postId ? `/?post=${encodeURIComponent(params.postId)}` : '/?nav=notifications';
+  } else if (params.type === 'mention') {
+    title = 'Nova menção';
+    body = snippet
+      ? `${handleLabel} mencionou você: "${snippet}"`
+      : `${handleLabel} mencionou você em uma publicação.`;
+    targetUrl = params.postId ? `/?post=${encodeURIComponent(params.postId)}` : '/?nav=notifications';
+  } else if (params.type === 'message') {
+    title = `Nova mensagem de ${handleLabel}`;
+    body = snippet || 'Enviou uma nova mensagem para você.';
+    targetUrl = '/?nav=messages';
+  }
+
+  const store = readPushTokensStore();
+  let storeChanged = false;
+  let sent = 0;
+  let failed = 0;
+  const seenTokens = new Set<string>();
+
+  for (const [storeKey, rec] of matchingRecords) {
+    const prefs = rec.preferences || {
+      follows: true,
+      likes: true,
+      comments: true,
+      mentions: true,
+      messages: true,
+    };
+    const allowed =
+      (params.type === 'follow' && prefs.follows !== false) ||
+      (params.type === 'like' && prefs.likes !== false) ||
+      (params.type === 'comment' && prefs.comments !== false) ||
+      (params.type === 'mention' && prefs.mentions !== false) ||
+      (params.type === 'message' && prefs.messages !== false);
+    if (!allowed) continue;
+
+    const deadTokens = new Set<string>();
+    for (const tokenEntry of rec.tokens) {
+      if (seenTokens.has(tokenEntry.token)) continue;
+      seenTokens.add(tokenEntry.token);
+      const sendRes = await sendFcmWebPushMessage({
+        projectId,
+        creds: gcpCreds,
+        token: tokenEntry.token,
+        title,
+        body,
+        url: targetUrl,
+        tag: `lumina-${params.type}-${params.postId || params.actorId}`,
+        data: {
+          type: params.type,
+          actorId: params.actorId,
+          actorUsername: params.actorUsername,
+          recipientId: params.recipientId,
+          ...(params.postId ? { postId: params.postId } : {}),
+        },
+      });
+      if (sendRes.ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+        if (sendRes.unregistered) {
+          deadTokens.add(tokenEntry.token);
+        }
+      }
+    }
+
+    if (deadTokens.size > 0 && store[storeKey]) {
+      store[storeKey] = {
+        ...store[storeKey],
+        tokens: store[storeKey].tokens.filter((t) => !deadTokens.has(t.token)),
+      };
+      storeChanged = true;
+    }
+  }
+
+  if (storeChanged) {
+    writePushTokensStore(store);
+  }
+  return { sent, failed };
+}
+
 function isPrivateOrBlockedIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const octets = ip.split('.').map(Number);
@@ -1156,6 +1553,7 @@ function collectAllowlistedProjectFiles(): ZipEntryInput[] {
     '.nvmrc',
     '.node-version',
     'server.ts',
+    'lumina-update-2.6.0.json',
   ];
 
   for (const rel of topFiles) {
@@ -1702,6 +2100,7 @@ async function startServer() {
       try {
         const parsed = JSON.parse(String(rawData || '')) as {
           type?: string;
+          ts?: number;
           signal?: Record<string, unknown>;
           fromUserId?: string;
           fromUid?: string;
@@ -1710,6 +2109,16 @@ async function startServer() {
           threadId?: string;
           isTyping?: boolean;
         };
+        if (parsed?.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'pong', ts: parsed.ts || Date.now() }));
+            } catch {
+              // Ignore
+            }
+          }
+          return;
+        }
         if (parsed?.type === 'call_signal' && parsed.signal && typeof parsed.signal === 'object') {
           const sig = parsed.signal;
           const fromId = typeof sig.fromUserId === 'string' ? sig.fromUserId.trim() : '';
@@ -2269,8 +2678,11 @@ async function startServer() {
       let finalBuffer = bodyBuffer;
       let finalContentType = rawType;
       let finalExt = spec.ext;
+      const isFastChatUpload = String(req.headers['x-upload-fast'] || '') === '1';
+      const isAlreadyWebPlayableVideo =
+        rawType === 'video/mp4' || rawType === 'video/webm';
 
-      if (spec.kind === 'video') {
+      if (spec.kind === 'video' && !(isFastChatUpload && isAlreadyWebPlayableVideo)) {
         const tempRawPath = path.resolve(
           uploadsDir,
           `raw_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${spec.ext}`
@@ -2688,9 +3100,11 @@ async function startServer() {
     }
 
     const token = signSessionToken();
+    const userToken = signUserSessionToken(userId, cleanUsername);
     res.json({
       ok: true,
       token,
+      userToken,
       adminEmail: email,
       adminUsername: cleanUsername,
       user: { ...publicAdminProfile, email },
@@ -2850,12 +3264,17 @@ async function startServer() {
       (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
     const safePublicAnon =
       candidateAnon && !isSecretSupabaseKey(candidateAnon) ? candidateAnon : '';
+    const effectiveVapidKey =
+      sanitizeVapidKey(state.fcm?.vapidKey) ||
+      sanitizeVapidKey(process.env.FIREBASE_VAPID_KEY) ||
+      sanitizeVapidKey(process.env.VITE_FIREBASE_VAPID_KEY);
     res.json({
       version: state.site.version,
       announcementBanner: state.site.announcementBanner,
       maintenanceMode: state.site.maintenanceMode,
       realUsersOnly: Boolean(state.site.realUsersOnly),
       videoRules: state.site.videoRules,
+      fcmVapidKey: effectiveVapidKey,
       supabase: {
         projectUrl: state.supabase.projectUrl || DEFAULT_SUPABASE_URL,
         schemaName: state.supabase.schemaName || 'public',
@@ -2888,6 +3307,12 @@ async function startServer() {
         gcpCloudRunDetected: gcpRuntime.cloudRunDetected,
         gcpServiceName: gcpRuntime.serviceName,
         gcpFirestoreConfigured: Boolean(FIREBASE_PROJECT_ID),
+        fcmVapidConfigured: Boolean(
+          sanitizeVapidKey(state.fcm?.vapidKey) ||
+            sanitizeVapidKey(process.env.FIREBASE_VAPID_KEY) ||
+            sanitizeVapidKey(process.env.VITE_FIREBASE_VAPID_KEY)
+        ),
+        fcmSenderConfigured: Boolean(gcpCreds && (state.gcp.projectId || FIREBASE_PROJECT_ID)),
       },
     });
   });
@@ -3033,6 +3458,21 @@ async function startServer() {
         hostingEnabled: Boolean(body.gcp.hostingEnabled),
         gcsMediaEnabled: Boolean(body.gcp.gcsMediaEnabled),
         cloudSqlNote: String(body.gcp.cloudSqlNote || '').slice(0, 180),
+      };
+    }
+
+    if (body.fcm && typeof body.fcm === 'object') {
+      const rawVapid = typeof body.fcm.vapidKey === 'string' ? body.fcm.vapidKey.trim() : '';
+      if (rawVapid && !sanitizeVapidKey(rawVapid)) {
+        res.status(400).json({
+          error:
+            'Chave pública VAPID do Firebase Cloud Messaging inválida (use a chave pública Web Push gerada no Console do Firebase).',
+        });
+        return;
+      }
+      current.fcm = {
+        vapidKey: rawVapid ? sanitizeVapidKey(rawVapid) : '',
+        enabled: body.fcm.enabled !== false,
       };
     }
 
@@ -3701,18 +4141,19 @@ async function startServer() {
   // Check for available site updates
   app.get('/api/admin/updates/check', requireAdminAuth, (_req, res) => {
     const state = readAdminState();
-    const latestAvailable = '2.5.0';
+    const latestAvailable = '2.6.0';
     const hasUpdate = state.site.version !== latestAvailable;
     res.json({
       currentVersion: state.site.version,
       latestVersion: latestAvailable,
       hasUpdate,
-      releaseDate: '2026-11-21',
+      releaseDate: '2026-11-28',
       changelog: [
-        'Motor de feed com prioridade para criadores impulsionados',
-        'Suporte a banner de comunicado global e modo manutenção',
-        'Otimização do exportador WXR e bridge WordPress REST API',
-        'Melhorias de contraste e compressão de mídia local',
+        'Notificações Web Push via Firebase Cloud Messaging mesmo com o site fechado',
+        'Suporte offline com Service Worker e cache automático do feed principal',
+        'Stories com música MP3, modelos coloridos e posts de texto no feed',
+        'Áudio e vídeo bidirecionais nas chamadas e indicador de digitando em DMs',
+        'Painel ADM exclusivo com exclusão de usuários e pacote lumina-update-2.6.0.json',
       ],
     });
   });
@@ -3744,29 +4185,52 @@ async function startServer() {
     res.send(zipBuffer);
   });
 
-  // Download sample update package (.json) for easy testing of upload & apply
+  // Download update package (.json) for easy upload & apply via Admin Panel
   app.get('/api/admin/updates/sample-package', requireAdminAuth, (_req, res) => {
-    const pkg = {
-      packageType: 'lumina-site-update',
-      version: '2.5.0',
-      channel: 'stable',
-      releasedAt: '2026-11-21T14:00:00Z',
-      notes: [
-        'Novo suporte a destaques impulsionados no feed principal',
-        'Otimizações no conector Supabase e ponte WordPress auto-hospedado',
-        'Correções de acessibilidade e contraste no tema escuro',
-      ],
-      configPatch: {
-        announcementBanner: 'Lumina v2.5.0 instalada com sucesso — nova geração de mídia e painel cloud.',
-        maintenanceMode: false,
-      },
-    };
+    const manifestPath = path.join(ROOT_DIR, 'lumina-update-2.6.0.json');
+    let pkgJson = '';
+    try {
+      if (fs.existsSync(manifestPath)) {
+        pkgJson = fs.readFileSync(manifestPath, 'utf8');
+      }
+    } catch {
+      // Fallback below
+    }
+    if (!pkgJson) {
+      const pkg = {
+        packageType: 'lumina-site-update',
+        version: '2.6.0',
+        channel: 'stable',
+        releasedAt: '2026-11-29T12:00:00Z',
+        notes: [
+          'Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e modo escuta fallback',
+          'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio de banco externo',
+          'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
+          'Web Push via Firebase Cloud Messaging e suporte offline com Service Worker',
+          'Stories com música MP3, modelos coloridos e publicações em texto no feed',
+          'Aplicação real de configurações, regras de vídeo e limpeza automática de cache ao atualizar pelo Painel ADM',
+        ],
+        configPatch: {
+          announcementBanner:
+            'Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.',
+          maintenanceMode: false,
+          realUsersOnly: false,
+          videoRules: {
+            maxVideoSizeMB: 50,
+            maxReelDurationSec: 90,
+            allowVideoReels: true,
+          },
+          clearCaches: true,
+        },
+      };
+      pkgJson = JSON.stringify(pkg, null, 2);
+    }
     res.setHeader('Content-Type', 'application/json');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="lumina-update-2.5.0.json"'
+      'attachment; filename="lumina-update-2.6.0.json"'
     );
-    res.send(JSON.stringify(pkg, null, 2));
+    res.send(pkgJson);
   });
 
   // Insert & apply an uploaded update file (.json manifest)
@@ -3779,7 +4243,7 @@ async function startServer() {
 
     const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
     if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
-      res.status(400).json({ error: 'Versão semântica inválida no pacote (ex: 2.5.0).' });
+      res.status(400).json({ error: 'Versão semântica inválida no pacote (ex: 2.6.0).' });
       return;
     }
 
@@ -3792,12 +4256,41 @@ async function startServer() {
     if (pkg.channel === 'beta' || pkg.channel === 'stable') {
       state.site.channel = pkg.channel;
     }
-    if (pkg.configPatch && typeof pkg.configPatch === 'object') {
-      if (typeof pkg.configPatch.announcementBanner === 'string') {
-        state.site.announcementBanner = pkg.configPatch.announcementBanner.slice(0, 220);
+    const patch =
+      pkg.configPatch && typeof pkg.configPatch === 'object'
+        ? (pkg.configPatch as Record<string, unknown>)
+        : null;
+    if (patch) {
+      if (typeof patch.announcementBanner === 'string') {
+        state.site.announcementBanner = patch.announcementBanner.slice(0, 220);
       }
-      if (typeof pkg.configPatch.maintenanceMode === 'boolean') {
-        state.site.maintenanceMode = pkg.configPatch.maintenanceMode;
+      if (typeof patch.maintenanceMode === 'boolean') {
+        state.site.maintenanceMode = patch.maintenanceMode;
+      }
+      if (typeof patch.realUsersOnly === 'boolean') {
+        state.site.realUsersOnly = patch.realUsersOnly;
+      }
+      if (patch.videoRules && typeof patch.videoRules === 'object') {
+        const vr = patch.videoRules as Record<string, unknown>;
+        if (typeof vr.maxVideoSizeMB === 'number' && Number.isFinite(vr.maxVideoSizeMB)) {
+          state.site.videoRules.maxVideoSizeMB = Math.min(250, Math.max(1, Math.round(vr.maxVideoSizeMB)));
+        }
+        if (typeof vr.maxReelDurationSec === 'number' && Number.isFinite(vr.maxReelDurationSec)) {
+          state.site.videoRules.maxReelDurationSec = Math.min(300, Math.max(5, Math.round(vr.maxReelDurationSec)));
+        }
+        if (typeof vr.allowVideoReels === 'boolean') {
+          state.site.videoRules.allowVideoReels = vr.allowVideoReels;
+        }
+      }
+      if (patch.fcm && typeof patch.fcm === 'object') {
+        const fcmPatch = patch.fcm as Record<string, unknown>;
+        state.fcm = state.fcm || { vapidKey: '', enabled: true };
+        if (typeof fcmPatch.enabled === 'boolean') {
+          state.fcm.enabled = fcmPatch.enabled;
+        }
+        if (typeof fcmPatch.vapidKey === 'string' && fcmPatch.vapidKey.trim()) {
+          state.fcm.vapidKey = fcmPatch.vapidKey.trim();
+        }
       }
     }
 
@@ -3811,8 +4304,17 @@ async function startServer() {
     state.site.updateHistory = state.site.updateHistory.slice(0, 20);
 
     writeAdminState(state);
-    broadcastRealtimeEvent({ type: 'site_meta_update', updatedAt: Date.now() });
-    res.json({ ok: true, site: state.site });
+    supabaseUsersCache = null;
+    supabaseContentCache = null;
+    sbThreadsCacheMap.clear();
+    const clearCaches = Boolean(patch?.clearCaches ?? true);
+    broadcastRealtimeEvent({
+      type: 'site_meta_update',
+      updatedAt: Date.now(),
+      version: state.site.version,
+      clearCaches,
+    });
+    res.json({ ok: true, site: state.site, fcm: state.fcm, clearCaches });
   });
 
   // Update site banner / maintenance mode / realUsersOnly / video rules directly
@@ -4172,6 +4674,7 @@ async function startServer() {
       user: publicUser,
       email,
       grantVerified,
+      userToken: signUserSessionToken(userId, cleanUsername),
       supabaseSynced,
       supabaseMessage,
     });
@@ -4271,14 +4774,17 @@ async function startServer() {
           (authRec?.userId && String(u.id || '') === authRec.userId) ||
           (typeof u.username === 'string' && u.username.toLowerCase() === effectiveAdminUsername)
       );
+      const loginUserId = (adminProfile?.id as string) || authRec?.userId || 'admin_daniel';
+      const loginUsername = (adminProfile?.username as string) || effectiveAdminUsername;
       res.json({
         ok: true,
-        userId: (adminProfile?.id as string) || authRec?.userId || 'admin_daniel',
-        username: (adminProfile?.username as string) || effectiveAdminUsername,
+        userId: loginUserId,
+        username: loginUsername,
         displayName: adminProfile?.displayName as string | undefined,
         email: effectiveAdminEmail,
         isAdmin: true,
         adminToken: signSessionToken(),
+        userToken: signUserSessionToken(loginUserId, loginUsername),
         ...(adminProfile ? { user: adminProfile } : {}),
       });
       return;
@@ -4304,6 +4810,7 @@ async function startServer() {
             match.email.toLowerCase() === ADMIN_EMAIL.toLowerCase())) ||
         match.username.toLowerCase() === effectiveAdminUsername ||
         match.username.toLowerCase() === 'dadaniel14hiphop';
+      const issuedUserToken = signUserSessionToken(match.userId, match.username);
       if (matchedProfile) {
         const { email: _stripEmail, ...publicProfile } = matchedProfile;
         res.json({
@@ -4311,6 +4818,7 @@ async function startServer() {
           userId: match.userId,
           username: match.username,
           email: match.email,
+          userToken: issuedUserToken,
           ...(isMatchAdmin ? { isAdmin: true, adminToken: signSessionToken() } : {}),
           user: publicProfile,
         });
@@ -4320,6 +4828,7 @@ async function startServer() {
           userId: match.userId,
           username: match.username,
           email: match.email,
+          userToken: issuedUserToken,
           ...(isMatchAdmin ? { isAdmin: true, adminToken: signSessionToken() } : {}),
         });
       }
@@ -4376,6 +4885,7 @@ async function startServer() {
             username: resolvedUsername,
             displayName: sbLogin.displayName,
             email: resolvedEmail,
+            userToken: signUserSessionToken(resolvedId, resolvedUsername),
             ...(isSbAdmin ? { isAdmin: true, adminToken: signSessionToken() } : {}),
             user: sbLogin.user,
           });
@@ -4844,6 +5354,24 @@ async function startServer() {
     adminState.userFlags = nextUserFlags;
     writeAdminState(adminState);
 
+    const pushStore = readPushTokensStore();
+    let pushStoreDirty = false;
+    for (const [key, rec] of Object.entries(pushStore)) {
+      const recHandle = (rec.username || '').trim().toLowerCase().replace(/^@/, '');
+      if (
+        idsToDelete.has(key) ||
+        idsToDelete.has(rec.userId) ||
+        (rec.uid && idsToDelete.has(rec.uid)) ||
+        (resolvedUsername && recHandle === resolvedUsername)
+      ) {
+        delete pushStore[key];
+        pushStoreDirty = true;
+      }
+    }
+    if (pushStoreDirty) {
+      writePushTokensStore(pushStore);
+    }
+
     const now = Date.now();
     if (social) {
       const isMatchingUser = (u: Record<string, unknown>): boolean => {
@@ -5083,8 +5611,8 @@ async function startServer() {
     }
   };
 
-  // Immediate real-time endpoints for posts, stories, DMs, and profile updates (synced to Supabase)
-  app.post('/api/social/posts', express.json({ limit: '6mb' }), async (req, res) => {
+  // Immediate real-time endpoints for posts, stories, DMs, notifications, and profile updates (non-blocking Supabase background sync)
+  app.post('/api/social/posts', express.json({ limit: '6mb' }), (req, res) => {
     const post = req.body?.post as Record<string, unknown> | undefined;
     if (!post || typeof post.id !== 'string' || typeof post.authorId !== 'string') {
       res.status(400).json({ error: 'Publicação inválida.' });
@@ -5101,17 +5629,21 @@ async function startServer() {
       notifications: [],
     };
     const nextPosts = mergeByIdRecords(current.posts, [post], 220, 'createdAt');
+    const now = Date.now();
     writeSharedSocialState({
       ...current,
       version: (current.version || 0) + 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
       posts: nextPosts,
     });
     supabaseContentCache = null;
 
+    broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: now });
     const adminState = readAdminState();
-    let synced = false;
-    if (adminState.supabase.autoSyncPosts && adminState.supabase.projectUrl) {
+    const shouldSyncSupabase = Boolean(adminState.supabase.autoSyncPosts && adminState.supabase.projectUrl);
+    res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
+
+    if (shouldSyncSupabase) {
       const mediaArr = Array.isArray(post.media) ? (post.media as Array<Record<string, unknown>>) : [];
       const postPayload = {
         id: String(post.id),
@@ -5139,23 +5671,26 @@ async function startServer() {
         likes: Array.isArray(post.likes) ? (post.likes as string[]) : [],
         savedBy: Array.isArray(post.savedBy) ? (post.savedBy as string[]) : [],
         comments: Array.isArray(post.comments) ? post.comments : [],
-        createdAt: typeof post.createdAt === 'number' ? post.createdAt : Date.now(),
+        createdAt: typeof post.createdAt === 'number' ? post.createdAt : now,
       };
-      let sbRes = await upsertPostToSupabase(adminState.supabase, postPayload);
-      if (!sbRes.synced) {
-        await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
-          postPayload.authorId,
-          postPayload.authorUid,
-        ]);
-        sbRes = await upsertPostToSupabase(adminState.supabase, postPayload);
-      }
-      synced = sbRes.synced;
+      void (async () => {
+        try {
+          const sbRes = await upsertPostToSupabase(adminState.supabase, postPayload);
+          if (!sbRes.synced) {
+            await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
+              postPayload.authorId,
+              postPayload.authorUid,
+            ]);
+            await upsertPostToSupabase(adminState.supabase, postPayload);
+          }
+        } catch {
+          // Non-blocking background sync
+        }
+      })();
     }
-    broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: Date.now() });
-    res.json({ ok: true, supabaseSynced: synced });
   });
 
-  app.delete('/api/social/posts/:id', async (req, res) => {
+  app.delete('/api/social/posts/:id', (req, res) => {
     const postId = String(req.params.id || '').trim();
     if (!postId || !/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
       res.status(400).json({ error: 'ID inválido.' });
@@ -5163,24 +5698,26 @@ async function startServer() {
     }
     deletedPostIds.add(postId);
     const current = readSharedSocialState();
+    const now = Date.now();
     if (current) {
       writeSharedSocialState({
         ...current,
         version: (current.version || 0) + 1,
-        updatedAt: Date.now(),
+        updatedAt: now,
         posts: current.posts.filter((p) => String(p.id || '') !== postId),
       });
     }
     supabaseContentCache = null;
+    broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: now });
+    res.json({ ok: true });
+
     const adminState = readAdminState();
     if (adminState.supabase.projectUrl) {
-      await deletePostFromSupabase(adminState.supabase, postId);
+      void deletePostFromSupabase(adminState.supabase, postId).catch(() => {});
     }
-    broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: Date.now() });
-    res.json({ ok: true });
   });
 
-  app.post('/api/social/stories', express.json({ limit: '5mb' }), async (req, res) => {
+  app.post('/api/social/stories', express.json({ limit: '5mb' }), (req, res) => {
     const story = req.body?.story as Record<string, unknown> | undefined;
     if (!story || typeof story.id !== 'string' || typeof story.authorId !== 'string') {
       res.status(400).json({ error: 'Story inválido.' });
@@ -5196,17 +5733,21 @@ async function startServer() {
       notifications: [],
     };
     const nextStories = mergeByIdRecords(current.stories, [story], 120, 'createdAt');
+    const now = Date.now();
     writeSharedSocialState({
       ...current,
       version: (current.version || 0) + 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
       stories: nextStories,
     });
     supabaseContentCache = null;
 
+    broadcastRealtimeEvent({ type: 'social_update', scope: 'stories', updatedAt: now });
     const adminState = readAdminState();
-    let synced = false;
-    if (adminState.supabase.projectUrl) {
+    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
+
+    if (shouldSyncSupabase) {
       const storyPayload = {
         id: String(story.id),
         authorId: String(story.authorId),
@@ -5225,19 +5766,115 @@ async function startServer() {
         reactions: Array.isArray(story.reactions)
           ? (story.reactions as Array<{ userId: string; emoji: string }>)
           : [],
-        createdAt: typeof story.createdAt === 'number' ? story.createdAt : Date.now(),
+        createdAt: typeof story.createdAt === 'number' ? story.createdAt : now,
       };
-      synced = await upsertStoryToSupabase(adminState.supabase, storyPayload);
-      if (!synced) {
-        await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
-          storyPayload.authorId,
-          storyPayload.authorUid,
-        ]);
-        synced = await upsertStoryToSupabase(adminState.supabase, storyPayload);
+      void (async () => {
+        try {
+          const ok = await upsertStoryToSupabase(adminState.supabase, storyPayload);
+          if (!ok) {
+            await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
+              storyPayload.authorId,
+              storyPayload.authorUid,
+            ]);
+            await upsertStoryToSupabase(adminState.supabase, storyPayload);
+          }
+        } catch {
+          // Non-blocking background sync
+        }
+      })();
+    }
+  });
+
+  // Immediate real-time notification delivery (mentions, comments, replies, likes, follows)
+  app.post('/api/social/notifications', express.json({ limit: '512kb' }), (req, res) => {
+    const rawItems = Array.isArray(req.body?.notifications)
+      ? (req.body.notifications as Record<string, unknown>[])
+      : req.body?.notification && typeof req.body.notification === 'object'
+      ? [req.body.notification as Record<string, unknown>]
+      : [];
+    const validItems = rawItems
+      .filter(
+        (n) =>
+          n &&
+          typeof n.id === 'string' &&
+          typeof n.recipientId === 'string' &&
+          typeof n.actorId === 'string' &&
+          typeof n.type === 'string'
+      )
+      .slice(0, 30);
+    if (validItems.length === 0) {
+      res.status(400).json({ error: 'Notificações inválidas.' });
+      return;
+    }
+
+    const current = readSharedSocialState() || {
+      version: 0,
+      updatedAt: Date.now(),
+      users: [],
+      posts: [],
+      stories: [],
+      threads: [],
+      notifications: [],
+    };
+    const now = Date.now();
+    const nextNotifications = mergeByIdRecords(
+      current.notifications,
+      validItems,
+      250,
+      'createdAt'
+    );
+    writeSharedSocialState({
+      ...current,
+      version: (current.version || 0) + 1,
+      updatedAt: now,
+      notifications: nextNotifications,
+    });
+
+    const byTarget = new Map<string, { targetIds: string[]; items: Record<string, unknown>[] }>();
+    for (const notif of validItems) {
+      const rId = String(notif.recipientId || '');
+      const rUid = typeof notif.recipientUid === 'string' ? notif.recipientUid : undefined;
+      const targetIds = resolveCallRecipientIds(rId, rUid);
+      const key = targetIds.join('|');
+      const existing = byTarget.get(key);
+      if (existing) {
+        existing.items.push(notif);
+      } else {
+        byTarget.set(key, { targetIds, items: [notif] });
       }
     }
-    broadcastRealtimeEvent({ type: 'social_update', scope: 'stories', updatedAt: Date.now() });
-    res.json({ ok: true, supabaseSynced: synced });
+    for (const entry of byTarget.values()) {
+      sendRealtimeToUserIds(entry.targetIds, {
+        type: 'notification_new',
+        notifications: entry.items,
+      });
+    }
+
+    res.json({ ok: true, count: validItems.length });
+  });
+
+  app.patch('/api/social/notifications/read', express.json({ limit: '64kb' }), (req, res) => {
+    const rawIds = Array.isArray(req.body?.ids) ? (req.body.ids as unknown[]) : [];
+    const idSet = new Set(
+      rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 200)
+    );
+    if (idSet.size === 0) {
+      res.json({ ok: true });
+      return;
+    }
+    const current = readSharedSocialState();
+    if (current) {
+      const nextNotifs = current.notifications.map((n) =>
+        idSet.has(String(n.id || '')) ? { ...n, read: true } : n
+      );
+      writeSharedSocialState({
+        ...current,
+        version: (current.version || 0) + 1,
+        updatedAt: Date.now(),
+        notifications: nextNotifs,
+      });
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/social/messages', async (req, res) => {
@@ -5260,14 +5897,21 @@ async function startServer() {
     const adminState = readAdminState();
     let sbThreads: Record<string, unknown>[] = [];
     if (adminState.supabase.projectUrl) {
-      sbThreads = await fetchDirectThreadsForUserFromSupabase(adminState.supabase, userIds);
+      const cacheKey = [...userIds].sort().join(',');
+      const cached = sbThreadsCacheMap.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < 10_000) {
+        sbThreads = cached.threads;
+      } else {
+        sbThreads = await fetchDirectThreadsForUserFromSupabase(adminState.supabase, userIds);
+        sbThreadsCacheMap.set(cacheKey, { fetchedAt: Date.now(), threads: sbThreads });
+      }
     }
 
     const merged = mergeByIdRecords(localThreads, sbThreads, 150, 'updatedAt');
     res.json({ ok: true, threads: merged });
   });
 
-  app.post('/api/social/messages', express.json({ limit: '5mb' }), async (req, res) => {
+  app.post('/api/social/messages', express.json({ limit: '5mb' }), (req, res) => {
     const { threadId, senderId, recipientId, message, thread } = req.body || {};
     if (
       typeof threadId !== 'string' ||
@@ -5294,6 +5938,7 @@ async function startServer() {
       threads: [],
       notifications: [],
     };
+    const now = Date.now();
     const threadRecord =
       thread && typeof thread === 'object'
         ? (thread as Record<string, unknown>)
@@ -5302,18 +5947,20 @@ async function startServer() {
             participantIds: [senderId, recipientId].filter((v, i, arr) => arr.indexOf(v) === i),
             messages: [message],
             unreadBy: [recipientId],
-            updatedAt: Number(message.createdAt || Date.now()),
+            updatedAt: Number(message.createdAt || now),
           };
     const nextThreads = mergeByIdRecords(current.threads, [threadRecord], 150, 'updatedAt');
     writeSharedSocialState({
       ...current,
       version: (current.version || 0) + 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
       threads: nextThreads,
     });
-    const senderResolvedSet = new Set(resolveCallRecipientIds(senderId));
+    const senderResolvedIds = resolveCallRecipientIds(senderId);
+    const senderResolvedSet = new Set(senderResolvedIds);
     const recipientResolvedIds = resolveCallRecipientIds(recipientId);
     const recipientResolvedSet = new Set(recipientResolvedIds);
+    invalidateSbThreadsCacheForIds([...senderResolvedIds, ...recipientResolvedIds]);
     for (const [k, entry] of typingStateMap.entries()) {
       if (
         (senderResolvedSet.has(entry.fromUserId) || (entry.fromUid && senderResolvedSet.has(entry.fromUid))) &&
@@ -5323,9 +5970,22 @@ async function startServer() {
       }
     }
 
+    // Immediate real-time WS push WITH message payload so recipient renders instantly without HTTP round-trip
+    const targetPushIds = Array.from(new Set([...recipientResolvedIds, ...senderResolvedIds]));
+    sendRealtimeToUserIds(targetPushIds, {
+      type: 'chat_message',
+      threadId,
+      senderId,
+      recipientId,
+      message,
+      threadUpdatedAt: Number(message.createdAt || now),
+    });
+
     const adminState = readAdminState();
-    let synced = false;
-    if (adminState.supabase.projectUrl) {
+    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
+
+    if (shouldSyncSupabase) {
       const msgPayload = {
         id: String(message.id),
         threadId,
@@ -5354,27 +6014,49 @@ async function startServer() {
             : undefined,
         readBy: Array.isArray(message.readBy) ? (message.readBy as string[]) : [senderId],
         seenAt: typeof message.seenAt === 'number' ? message.seenAt : undefined,
-        createdAt: typeof message.createdAt === 'number' ? message.createdAt : Date.now(),
+        createdAt: typeof message.createdAt === 'number' ? message.createdAt : now,
       };
-      synced = await upsertMessageToSupabase(adminState.supabase, msgPayload);
-      if (!synced) {
-        await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
-          senderId,
-          recipientId,
-        ]);
-        synced = await upsertMessageToSupabase(adminState.supabase, msgPayload);
-      }
+      void (async () => {
+        try {
+          const synced = await upsertMessageToSupabase(adminState.supabase, msgPayload);
+          if (!synced) {
+            await ensureSupabaseUsersExistForIds(adminState.supabase, current.users, [
+              senderId,
+              recipientId,
+            ]);
+            await upsertMessageToSupabase(adminState.supabase, msgPayload);
+          }
+        } catch {
+          // Non-blocking background sync
+        }
+      })();
     }
-    sendRealtimeToUserIds(recipientResolvedIds, {
-      type: 'chat_message',
-      threadId,
-      senderId,
-      recipientId,
-    });
-    res.json({ ok: true, supabaseSynced: synced });
+
+    if (message.isCallLog !== true) {
+      const senderProfile = current.users.find(
+        (u) => String(u.id || '') === senderId || String(u.uid || '') === senderId
+      );
+      const actorUsername =
+        typeof senderProfile?.username === 'string' ? senderProfile.username : '';
+      const actorDisplayName =
+        typeof senderProfile?.displayName === 'string' ? senderProfile.displayName : actorUsername;
+      const previewText =
+        typeof message.text === 'string' && message.text.trim()
+          ? message.text.trim().slice(0, 120)
+          : 'Nova mensagem';
+      void dispatchFcmNotification({
+        recipientId,
+        actorId: senderId,
+        actorUsername,
+        actorDisplayName,
+        type: 'message',
+        text: previewText,
+        eventId: typeof message.id === 'string' ? `dm_${message.id}` : undefined,
+      }).catch(() => {});
+    }
   });
 
-  app.patch('/api/social/threads/:id/read', express.json({ limit: '64kb' }), async (req, res) => {
+  app.patch('/api/social/threads/:id/read', express.json({ limit: '64kb' }), (req, res) => {
     const threadId = String(req.params.id || '').trim();
     const rawReaders = Array.isArray(req.body?.readerIds) ? (req.body.readerIds as unknown[]) : [];
     const readerIds = Array.from(
@@ -5434,16 +6116,7 @@ async function startServer() {
       });
     }
 
-    const adminState = readAdminState();
-    let supabaseSynced = false;
-    if (adminState.supabase.projectUrl) {
-      supabaseSynced = await markThreadMessagesReadInSupabase(
-        adminState.supabase,
-        threadId,
-        readerIds
-      );
-    }
-
+    invalidateSbThreadsCacheForIds(readerIds);
     const matchedThread = current?.threads.find((t) => String(t.id || '') === threadId);
     const otherParticipantIds = Array.isArray(matchedThread?.participantIds)
       ? matchedThread.participantIds.filter(
@@ -5455,13 +6128,24 @@ async function startServer() {
       threadId,
       readerIds,
     });
-    res.json({ ok: true, supabaseSynced });
+
+    const adminState = readAdminState();
+    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
+
+    if (shouldSyncSupabase) {
+      void markThreadMessagesReadInSupabase(
+        adminState.supabase,
+        threadId,
+        readerIds
+      ).catch(() => {});
+    }
   });
 
   app.patch(
     '/api/social/threads/:id/messages/:msgId/react',
     express.json({ limit: '32kb' }),
-    async (req, res) => {
+    (req, res) => {
       const threadId = String(req.params.id || '').trim();
       const msgId = String(req.params.msgId || '').trim();
       const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
@@ -5513,18 +6197,25 @@ async function startServer() {
         });
       }
 
+      invalidateSbThreadsCacheForIds([userId]);
       const adminState = readAdminState();
-      let supabaseSynced = false;
-      if (adminState.supabase.projectUrl) {
-        supabaseSynced = await reactToMessageInSupabase(
+      const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+      res.json({
+        ok: true,
+        reaction: nextReaction,
+        reactions: nextReactionsMap,
+        supabaseHandled: shouldSyncSupabase,
+        supabaseSynced: shouldSyncSupabase,
+      });
+
+      if (shouldSyncSupabase) {
+        void reactToMessageInSupabase(
           adminState.supabase,
           msgId,
           nextReaction,
           nextReactionsMap
-        );
+        ).catch(() => {});
       }
-
-      res.json({ ok: true, reaction: nextReaction, reactions: nextReactionsMap, supabaseSynced });
     }
   );
 
@@ -5779,6 +6470,239 @@ async function startServer() {
     }
     broadcastRealtimeEvent({ type: 'social_update', scope: 'users', updatedAt: Date.now() });
     res.json({ ok: true, supabaseSynced: synced });
+  });
+
+  // Firebase Cloud Messaging (Web Push) Config, Token Registration & Background Dispatch
+  app.get('/api/push/config', (_req, res) => {
+    const state = readAdminState();
+    const gcpCreds = getGcpServiceAccountFromEnv();
+    const vapidKey =
+      sanitizeVapidKey(state.fcm?.vapidKey) ||
+      sanitizeVapidKey(process.env.FIREBASE_VAPID_KEY) ||
+      sanitizeVapidKey(process.env.VITE_FIREBASE_VAPID_KEY);
+    const projectId = state.gcp.projectId || FIREBASE_PROJECT_ID || '';
+    res.json({
+      ok: true,
+      enabled: state.fcm?.enabled !== false,
+      vapidKey,
+      serverSenderReady: Boolean(gcpCreds && projectId),
+      projectId,
+    });
+  });
+
+  app.post('/api/push/register', express.json({ limit: '64kb' }), async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária para ativar notificações push.' });
+      return;
+    }
+
+    const userId = String(req.body?.userId || caller.userId || '').trim().slice(0, 128);
+    const uid =
+      typeof req.body?.uid === 'string'
+        ? req.body.uid.trim().slice(0, 128)
+        : caller.uid;
+    const username =
+      typeof req.body?.username === 'string'
+        ? req.body.username.trim().toLowerCase().replace(/^@/, '').slice(0, 40)
+        : caller.username || '';
+    const token = sanitizeFcmToken(req.body?.token);
+    const platform = String(req.body?.platform || 'web').trim().slice(0, 64) || 'web';
+
+    if (!userId || !token) {
+      res.status(400).json({ error: 'Usuário ou token FCM inválido.' });
+      return;
+    }
+    if (!caller.isAdmin && caller.userId && caller.userId !== userId && caller.uid !== uid) {
+      const social = readSharedSocialState();
+      const matched = social?.users.find(
+        (u) => String(u.id || '') === userId || (uid && String(u.uid || '') === uid)
+      );
+      const ownsProfile =
+        matched &&
+        ((caller.uid && String(matched.uid || '') === caller.uid) ||
+          (caller.userId && String(matched.id || '') === caller.userId));
+      if (!ownsProfile) {
+        res.status(403).json({ error: 'Sem permissão para registrar notificações para outro usuário.' });
+        return;
+      }
+    }
+
+    const rawPrefs =
+      req.body?.preferences && typeof req.body.preferences === 'object'
+        ? (req.body.preferences as Record<string, unknown>)
+        : {};
+    const preferences: PushPreferencesRecord = {
+      follows: rawPrefs.follows !== false,
+      likes: rawPrefs.likes !== false,
+      comments: rawPrefs.comments !== false,
+      mentions: rawPrefs.mentions !== false,
+      messages: rawPrefs.messages !== false,
+    };
+
+    const store = readPushTokensStore();
+    const existing = store[userId];
+    const now = Date.now();
+    const nextTokens = [
+      { token, platform, updatedAt: now },
+      ...(existing?.tokens || []).filter((t) => t.token !== token),
+    ].slice(0, 8);
+
+    store[userId] = {
+      userId,
+      ...(uid ? { uid } : existing?.uid ? { uid: existing.uid } : {}),
+      ...(username ? { username } : existing?.username ? { username: existing.username } : {}),
+      tokens: nextTokens,
+      preferences,
+    };
+    writePushTokensStore(store);
+    res.json({ ok: true, devices: nextTokens.length });
+  });
+
+  app.post('/api/push/unregister', express.json({ limit: '32kb' }), async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária.' });
+      return;
+    }
+    const userId = String(req.body?.userId || caller.userId || '').trim().slice(0, 128);
+    const token = sanitizeFcmToken(req.body?.token);
+    if (!userId || !token) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    if (!caller.isAdmin && caller.userId && caller.userId !== userId && caller.uid !== userId) {
+      res.status(403).json({ error: 'Acesso negado.' });
+      return;
+    }
+    const store = readPushTokensStore();
+    if (store[userId]) {
+      store[userId] = {
+        ...store[userId],
+        tokens: store[userId].tokens.filter((t) => t.token !== token),
+      };
+      if (store[userId].tokens.length === 0) {
+        delete store[userId];
+      }
+      writePushTokensStore(store);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/notify', express.json({ limit: '32kb' }), async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária para disparar notificação.' });
+      return;
+    }
+
+    const typeRaw = String(req.body?.type || '').trim();
+    const validTypes = new Set(['follow', 'like', 'comment', 'mention', 'message']);
+    if (!validTypes.has(typeRaw)) {
+      res.status(400).json({ error: 'Tipo de notificação inválido.' });
+      return;
+    }
+
+    const recipientId = String(req.body?.recipientId || '').trim().slice(0, 128);
+    const recipientUid =
+      typeof req.body?.recipientUid === 'string' ? req.body.recipientUid.trim().slice(0, 128) : undefined;
+    const recipientUsername =
+      typeof req.body?.recipientUsername === 'string'
+        ? req.body.recipientUsername.trim().slice(0, 40)
+        : undefined;
+    const actorId = String(req.body?.actorId || caller.userId || '').trim().slice(0, 128);
+    const actorUid =
+      typeof req.body?.actorUid === 'string' ? req.body.actorUid.trim().slice(0, 128) : caller.uid;
+    const actorUsername = String(req.body?.actorUsername || caller.username || '')
+      .trim()
+      .replace(/^@/, '')
+      .slice(0, 40);
+    const actorDisplayName = String(req.body?.actorDisplayName || actorUsername || 'Usuário')
+      .trim()
+      .slice(0, 80);
+    const postId =
+      typeof req.body?.postId === 'string' ? req.body.postId.trim().slice(0, 128) : undefined;
+    const text =
+      typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 200) : undefined;
+    const eventId =
+      typeof req.body?.eventId === 'string' ? req.body.eventId.trim().slice(0, 128) : undefined;
+
+    if (!recipientId || !actorId || recipientId === actorId) {
+      res.json({ ok: true, sent: 0, skippedReason: 'self-or-empty' });
+      return;
+    }
+    if (!caller.isAdmin && caller.userId && caller.userId !== actorId && caller.uid !== actorUid) {
+      res.status(403).json({ error: 'Identidade de remetente incompatível.' });
+      return;
+    }
+
+    const result = await dispatchFcmNotification({
+      recipientId,
+      recipientUid,
+      recipientUsername,
+      actorId,
+      actorUsername,
+      actorDisplayName,
+      type: typeRaw as 'follow' | 'like' | 'comment' | 'mention' | 'message',
+      postId,
+      text,
+      eventId,
+    });
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/push/test', express.json({ limit: '32kb' }), async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária para testar notificações.' });
+      return;
+    }
+    const gcpCreds = getGcpServiceAccountFromEnv();
+    const state = readAdminState();
+    const projectId = state.gcp.projectId || FIREBASE_PROJECT_ID;
+    if (!gcpCreds || !projectId) {
+      res.status(503).json({
+        error:
+          'Configure GCP_SERVICE_ACCOUNT_JSON (ou GCP_CLIENT_EMAIL + GCP_PRIVATE_KEY) nas variáveis do servidor para envio FCM em segundo plano.',
+      });
+      return;
+    }
+    const userId = String(req.body?.userId || caller.userId || '').trim().slice(0, 128);
+    const uid =
+      typeof req.body?.uid === 'string' ? req.body.uid.trim().slice(0, 128) : caller.uid;
+    const records = findPushRecordsForRecipient({
+      recipientId: userId,
+      recipientUid: uid,
+      recipientUsername: caller.username,
+    });
+    const tokens = Array.from(
+      new Set(records.flatMap(([, rec]) => rec.tokens.map((t) => t.token)))
+    );
+    if (tokens.length === 0) {
+      res.status(404).json({
+        error: 'Nenhum dispositivo registrado para notificações push neste usuário.',
+      });
+      return;
+    }
+
+    let sent = 0;
+    let lastError = '';
+    for (const token of tokens) {
+      const r = await sendFcmWebPushMessage({
+        projectId,
+        creds: gcpCreds,
+        token,
+        title: 'Lumina · Teste de Web Push',
+        body: 'As notificações em segundo plano via Firebase Cloud Messaging estão funcionando!',
+        url: '/?nav=notifications',
+        tag: 'lumina-push-test',
+        data: { type: 'test' },
+      });
+      if (r.ok) sent += 1;
+      else if (r.error) lastError = r.error;
+    }
+
+    res.json({ ok: sent > 0, sent, totalDevices: tokens.length, error: lastError || undefined });
   });
 
   // Public post OpenGraph preview index (synced from Firestore & local posts for external link cards)
@@ -6102,7 +7026,8 @@ Este pacote dá controle total da infraestrutura ao administrador:
         setHeaders: (res, filePath) => {
           if (
             filePath.endsWith(`${path.sep}sw.js`) ||
-            filePath.endsWith(`${path.sep}registerSW.js`)
+            filePath.endsWith(`${path.sep}registerSW.js`) ||
+            filePath.endsWith(`${path.sep}firebase-messaging-sw.js`)
           ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.endsWith('.webmanifest')) {

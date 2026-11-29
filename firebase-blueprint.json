@@ -239,6 +239,7 @@
         "maxVideoSizeMB": { "type": "number" },
         "maxReelDurationSec": { "type": "number" },
         "allowVideoReels": { "type": "boolean" },
+        "fcmVapidKey": { "type": "string", "maxLength": 200 },
         "updatedByUid": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -313,6 +314,43 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "Firebase Cloud Messaging Web Push registration token and notification preferences isolated per owner UID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "token": { "type": "string", "minLength": 20, "maxLength": 512 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "enabled": { "type": "boolean" },
+        "prefFollows": { "type": "boolean" },
+        "prefLikes": { "type": "boolean" },
+        "prefComments": { "type": "boolean" },
+        "prefMentions": { "type": "boolean" },
+        "prefMessages": { "type": "boolean" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "userId",
+        "token",
+        "platform",
+        "enabled",
+        "prefFollows",
+        "prefLikes",
+        "prefComments",
+        "prefMentions",
+        "prefMessages",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -355,6 +393,10 @@
     "/call_signals/{signalId}": {
       "schema": { "$ref": "#/entities/CallSignal" },
       "description": "Real-time cross-device WebRTC audio/video call signaling scoped strictly to call participants."
+    },
+    "/push_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/PushToken" },
+      "description": "FCM Web Push tokens isolated strictly to the owning Firebase user."
     }
   }
 }

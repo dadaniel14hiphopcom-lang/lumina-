@@ -88,6 +88,20 @@ import {
   stopCallRingtone,
 } from '../lib/realtimeCalls';
 import {
+  DEFAULT_WEB_PUSH_PREFERENCES,
+  fetchServerPushConfig,
+  getWebPushPermission,
+  isFcmMessagingSupported,
+  loadStoredWebPushMeta,
+  loadWebPushPreferences,
+  registerFcmWebPush,
+  saveWebPushPreferences,
+  subscribeForegroundFcmMessages,
+  triggerServerWebPush,
+  unregisterFcmWebPush,
+  type WebPushPermission,
+} from '../lib/webPush';
+import {
   ActiveCallSession,
   CallSignalPayload,
   CallType,
@@ -102,6 +116,7 @@ import {
   TextPostStyle,
   UserProfile,
   VideoRulesConfig,
+  WebPushPreferences,
 } from '../types';
 import {
   SEED_NOTIFICATIONS,
@@ -435,6 +450,7 @@ const DEFAULT_SITE_META: SiteMeta = {
   maintenanceMode: false,
   realUsersOnly: true,
   videoRules: DEFAULT_VIDEO_RULES,
+  fcmVapidKey: '',
 };
 
 function decodeInviteMeta(rawMeta: string | null): PendingInviteMeta | null {
@@ -833,6 +849,22 @@ interface SocialContextValue {
   toggleVerifyUser: (userId: string, tokenOverride?: string | null) => void;
   deleteUserByAdmin: (userId: string, tokenOverride?: string | null) => Promise<boolean>;
 
+  webPushState: {
+    supported: boolean;
+    permission: WebPushPermission;
+    enabled: boolean;
+    loading: boolean;
+    vapidConfigured: boolean;
+    serverSenderReady: boolean;
+    preferences: WebPushPreferences;
+    error: string | null;
+  };
+  enableWebPush: () => Promise<{ ok: boolean; error?: string }>;
+  disableWebPush: () => Promise<void>;
+  updateWebPushPreferences: (prefs: Partial<WebPushPreferences>) => Promise<void>;
+  sendTestWebPush: () => Promise<{ ok: boolean; error?: string }>;
+  handlePushNavigationUrl: (rawUrl: string) => void;
+
   getUserById: (id: string) => UserProfile | undefined;
 }
 
@@ -1112,9 +1144,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     } | null;
     error: string | null;
   }>({ running: false, lastResult: null, error: null });
-  const [activeNav, setActiveNav] = useState<NavSection>(() =>
-    extractInitialProfileParam() ? 'profile' : 'feed'
-  );
+  const [activeNav, setActiveNav] = useState<NavSection>(() => {
+    if (extractInitialProfileParam()) return 'profile';
+    if (typeof window !== 'undefined') {
+      const navParam = new URLSearchParams(window.location.search).get('nav')?.trim();
+      if (
+        navParam === 'feed' ||
+        navParam === 'explore' ||
+        navParam === 'reels' ||
+        navParam === 'messages' ||
+        navParam === 'notifications' ||
+        navParam === 'profile'
+      ) {
+        return navParam;
+      }
+    }
+    return 'feed';
+  });
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null);
   const [exploreQuery, setExploreQuery] = useState('');
   const [selectedPostId, setSelectedPostId] = useState<string | null>(() => {
@@ -1158,6 +1204,34 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const [credentialsVersion, setCredentialsVersion] = useState(0);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [adminMemoryToken, setAdminMemoryToken] = useState<string | null>(null);
+  const userSessionTokenRef = useRef<string | null>(null);
+  const [webPushState, setWebPushState] = useState<{
+    supported: boolean;
+    permission: WebPushPermission;
+    enabled: boolean;
+    loading: boolean;
+    vapidConfigured: boolean;
+    serverSenderReady: boolean;
+    preferences: WebPushPreferences;
+    error: string | null;
+  }>(() => {
+    const storedMeta = loadStoredWebPushMeta();
+    const perm = getWebPushPermission();
+    return {
+      supported: perm !== 'unsupported',
+      permission: perm,
+      enabled: Boolean(storedMeta?.enabled && perm === 'granted'),
+      loading: false,
+      vapidConfigured: Boolean(
+        typeof import.meta !== 'undefined' &&
+          typeof import.meta.env?.VITE_FIREBASE_VAPID_KEY === 'string' &&
+          import.meta.env.VITE_FIREBASE_VAPID_KEY.trim()
+      ),
+      serverSenderReady: false,
+      preferences: storedMeta?.preferences || loadWebPushPreferences(),
+      error: null,
+    };
+  });
   const [serverSyncAvailable, setServerSyncAvailable] = useState(false);
   const [siteMetaReady, setSiteMetaReady] = useState(false);
   const [runtimeConfigVersion, setRuntimeConfigVersion] = useState(0);
@@ -1221,6 +1295,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const currentUserIdRef = useRef(state.currentUserId);
   currentUserIdRef.current = state.currentUserId;
+  const siteMetaRef = useRef(siteMeta);
+  siteMetaRef.current = siteMeta;
 
   const getActiveAdminFlagOverrides = (): AdminUserFlagOverrideMap => {
     const now = Date.now();
@@ -1265,7 +1341,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             maintenanceMode: Boolean(data.maintenanceMode),
             realUsersOnly: Boolean(data.realUsersOnly),
             videoRules: normalizeVideoRules(data.videoRules),
+            fcmVapidKey: typeof data.fcmVapidKey === 'string' ? data.fcmVapidKey : '',
           });
+          if (typeof data.fcmVapidKey === 'string' && data.fcmVapidKey.trim()) {
+            setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
+          }
           return;
         }
       }
@@ -1278,11 +1358,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           const parsed = JSON.parse(raw) as {
             site?: Partial<SiteMeta>;
             supabase?: Partial<BrowserSupabaseConfig>;
+            fcm?: { vapidKey?: string };
           };
           if (parsed?.supabase) {
             setRuntimePublicSupabaseConfig(parsed.supabase);
           }
-          if (parsed?.site) {
+          const localVapid =
+            (typeof parsed?.fcm?.vapidKey === 'string' ? parsed.fcm.vapidKey.trim() : '') ||
+            (typeof parsed?.site?.fcmVapidKey === 'string' ? parsed.site.fcmVapidKey.trim() : '');
+          if (parsed?.site || localVapid) {
             setSiteMeta((prev) => ({
               version: typeof parsed.site?.version === 'string' ? parsed.site.version : prev.version,
               announcementBanner:
@@ -1298,6 +1382,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                   ? parsed.site.realUsersOnly
                   : prev.realUsersOnly,
               videoRules: normalizeVideoRules(parsed.site?.videoRules || prev.videoRules),
+              fcmVapidKey: localVapid || prev.fcmVapidKey || '',
             }));
           }
         }
@@ -1501,6 +1586,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   usersRef.current = state.users;
   const postsRef = useRef(state.posts);
   postsRef.current = state.posts;
+  const notificationsRef = useRef(state.notifications);
+  notificationsRef.current = state.notifications;
 
   const hydrateGoogleProfileSession = (
     fbUser: FirebaseUser,
@@ -2355,7 +2442,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           const hasUnseenPosts = remote.posts.some(
             (rp) => !postsRef.current.some((lp) => lp.id === rp.id)
           );
-          if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts) {
+          const hasUnseenNotifications =
+            Array.isArray(remote.notifications) &&
+            remote.notifications.some(
+              (rn) => rn?.id && !notificationsRef.current.some((ln) => ln.id === rn.id)
+            );
+          if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts || hasUnseenNotifications) {
             if (remote.updatedAt) {
               lastServerUpdatedAtRef.current = Math.max(
                 lastServerUpdatedAtRef.current,
@@ -2567,7 +2659,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       pullMessagesNowRef.current = null;
       window.clearInterval(timer);
     };
-  }, [activeNav, state.isAuthenticated, state.currentUserId, serverSyncAvailable, runtimeConfigVersion]);
+  }, [activeNav, state.isAuthenticated, state.currentUserId, firebaseUser?.uid, serverSyncAvailable, runtimeConfigVersion]);
 
   // Real-time WebSocket signaling + HTTP polling fallback for instant DM & WebRTC Calls
   useEffect(() => {
@@ -2594,13 +2686,17 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         if (event.type === 'call_signal' && event.signal) {
           handleCallSignalRef.current?.(event.signal);
-        } else if (event.type === 'chat_message' || event.type === 'chat_read') {
-          if (event.type === 'chat_message' && event.senderId) {
+        } else if (event.type === 'chat_message') {
+          if (event.senderId) {
             const senderObj = usersRef.current.find(
               (u) => u.id === event.senderId || u.uid === event.senderId
             );
             setTypingByUserId((prev) => {
-              if (!prev[event.senderId] && !(senderObj?.id && prev[senderObj.id]) && !(senderObj?.uid && prev[senderObj.uid])) {
+              if (
+                !prev[event.senderId] &&
+                !(senderObj?.id && prev[senderObj.id]) &&
+                !(senderObj?.uid && prev[senderObj.uid])
+              ) {
                 return prev;
               }
               const next = { ...prev };
@@ -2610,11 +2706,86 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
               return next;
             });
           }
+          if (event.message && event.threadId) {
+            const incomingMsg = event.message;
+            const incomingThreadId = event.threadId;
+            const incomingSenderId = event.senderId;
+            const incomingRecipientId = event.recipientId;
+            const incomingUpdatedAt =
+              event.threadUpdatedAt || incomingMsg.createdAt || Date.now();
+            skipNextServerPushRef.current = true;
+            skipNextStateBroadcastRef.current = true;
+            setState((prev) => {
+              const me = prev.users.find((u) => u.id === prev.currentUserId);
+              const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
+              const myIdSet = new Set(myIds);
+              const isFromMe = myIdSet.has(incomingSenderId);
+              const syntheticThread: DirectThread = {
+                id: incomingThreadId,
+                participantIds: Array.from(
+                  new Set([incomingSenderId, incomingRecipientId].filter(Boolean))
+                ),
+                messages: [incomingMsg],
+                unreadBy: !isFromMe && incomingRecipientId ? [incomingRecipientId] : [],
+                updatedAt: incomingUpdatedAt,
+              };
+              return {
+                ...prev,
+                threads: mergeThreadsSmart(
+                  prev.threads,
+                  [syntheticThread],
+                  myIds,
+                  threadReadWatermarkRef.current
+                ),
+              };
+            });
+          } else {
+            void pullMessagesNowRef.current?.();
+          }
+        } else if (event.type === 'chat_read') {
           void pullMessagesNowRef.current?.();
+        } else if (event.type === 'notification_new' && Array.isArray(event.notifications)) {
+          if (event.notifications.length > 0) {
+            skipNextServerPushRef.current = true;
+            skipNextStateBroadcastRef.current = true;
+            setState((prev) => ({
+              ...prev,
+              notifications: mergeNotificationsSmart(
+                prev.notifications,
+                event.notifications,
+                readNotifIdsRef.current
+              ),
+            }));
+          }
         } else if (event.type === 'social_update') {
           void pullServerStateNowRef.current?.();
         } else if (event.type === 'site_meta_update') {
+          if (event.clearCaches && typeof window !== 'undefined') {
+            if ('caches' in window) {
+              void window.caches
+                .keys()
+                .then((keys) =>
+                  Promise.all(
+                    keys
+                      .filter((k) => k.startsWith('lumina-') || k.includes('workbox'))
+                      .map((k) => window.caches.delete(k))
+                  )
+                )
+                .catch(() => {});
+            }
+            if ('serviceWorker' in navigator) {
+              void navigator.serviceWorker
+                .getRegistrations()
+                .then((regs) => regs.forEach((r) => void r.update().catch(() => {})))
+                .catch(() => {});
+            }
+          }
+          const nextVer = typeof event.version === 'string' ? event.version : '';
+          if (nextVer && nextVer !== siteMetaRef.current.version) {
+            showToast(`Versão v${nextVer} aplicada no site`);
+          }
           void refreshSiteMeta();
+          void pullServerStateNowRef.current?.();
         } else if (event.type === 'presence_update' && event.userId) {
           skipNextServerPushRef.current = true;
           skipNextStateBroadcastRef.current = true;
@@ -2707,7 +2878,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     void pollCallSignals();
     const callPollTimer = window.setInterval(() => {
       void pollCallSignals();
-    }, 1500);
+    }, 1000);
 
     return () => {
       active = false;
@@ -2718,7 +2889,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       }
       wsConnectedRef.current = false;
     };
-  }, [state.isAuthenticated, state.currentUserId, runtimeConfigVersion]);
+  }, [state.isAuthenticated, state.currentUserId, firebaseUser?.uid, runtimeConfigVersion]);
 
   // Real-time online/offline presence heartbeat for real authenticated users
   useEffect(() => {
@@ -3484,6 +3655,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         const data = (await res.json()) as {
           ok?: boolean;
           token?: string;
+          userToken?: string;
           adminEmail?: string;
           user?: UserProfile;
           site?: Partial<SiteMeta>;
@@ -3499,6 +3671,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           };
         }
         resolvedToken = data.token;
+        if (data.userToken) {
+          userSessionTokenRef.current = data.userToken;
+        }
         resolvedEmail = (data.adminEmail || cleanEmail).trim().toLowerCase();
         if (data.user) {
           resolvedUser = {
@@ -3617,6 +3792,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     setGuestBrowsing(false);
     setViewingProfileId(null);
     setAdminMemoryToken(null);
+    userSessionTokenRef.current = null;
     setActiveNav('feed');
     setState((prev) => ({
       ...prev,
@@ -3997,11 +4173,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           error?: string;
           user?: UserProfile;
+          userToken?: string;
           grantVerified?: boolean;
           supabaseSynced?: boolean;
         };
         if (!res.ok || !data.ok) {
           return { ok: false, error: data.error || 'Não foi possível concluir o cadastro.' };
+        }
+        if (data.userToken) {
+          userSessionTokenRef.current = data.userToken;
         }
         if (data.user?.id) resolvedId = data.user.id;
         resolvedVerified = Boolean(data.grantVerified ?? data.user?.verified);
@@ -4173,6 +4353,19 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           if (isAdminLocalCred) {
             setAdminMemoryToken(`static_admin_${targetUser.id}`);
           }
+          if (serverSyncAvailable) {
+            void fetch('/api/auth/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ identifier: rawId, password }),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d: { userToken?: string; adminToken?: string } | null) => {
+                if (d?.userToken) userSessionTokenRef.current = d.userToken;
+                if (d?.adminToken) setAdminMemoryToken(d.adminToken);
+              })
+              .catch(() => {});
+          }
           setGuestBrowsing(false);
           setViewingProfileId(null);
           setIsInviteModalOpen(false);
@@ -4202,11 +4395,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           displayName?: string;
           email?: string;
           user?: UserProfile;
+          userToken?: string;
           isAdmin?: boolean;
           adminToken?: string;
           error?: string;
         };
         if (res.ok && data.ok) {
+          if (data.userToken) {
+            userSessionTokenRef.current = data.userToken;
+          }
           if (data.isAdmin && data.adminToken) {
             activateAdminProfileSession(data.adminToken, {
               ...(data.user || {}),
@@ -4635,8 +4832,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         });
         const ct = res.headers.get('content-type') || '';
         if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as { supabaseSynced?: boolean };
-          serverOk = Boolean(data.supabaseSynced);
+          const data = (await res.json()) as {
+            supabaseHandled?: boolean;
+            supabaseSynced?: boolean;
+          };
+          serverOk = Boolean(data.supabaseHandled || data.supabaseSynced);
         }
       } catch {
         // Static hosting fallback
@@ -4686,8 +4886,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         });
         const ct = res.headers.get('content-type') || '';
         if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as { supabaseSynced?: boolean };
-          serverOk = Boolean(data.supabaseSynced);
+          const data = (await res.json()) as {
+            supabaseHandled?: boolean;
+            supabaseSynced?: boolean;
+          };
+          serverOk = Boolean(data.supabaseHandled || data.supabaseSynced);
         }
       } catch {
         // Static hosting fallback
@@ -4708,6 +4911,17 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         }
       }
     })();
+  };
+
+  const persistNotificationsRemote = (
+    items: Array<NotificationItem & { recipientUid?: string }>
+  ) => {
+    if (items.length === 0) return;
+    void fetch('/api/social/notifications', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notifications: items }),
+    }).catch(() => {});
   };
 
   const persistMessageRemote = (
@@ -4732,8 +4946,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         });
         const ct = res.headers.get('content-type') || '';
         if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as { supabaseSynced?: boolean };
-          serverOk = Boolean(data.supabaseSynced);
+          const data = (await res.json()) as {
+            supabaseHandled?: boolean;
+            supabaseSynced?: boolean;
+          };
+          serverOk = Boolean(data.supabaseHandled || data.supabaseSynced);
         }
       } catch {
         // Static hosting fallback
@@ -4787,6 +5004,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     showToast('Perfil atualizado');
   };
 
+  const syncNotificationToCloud = (notif: NotificationItem, recipientUser?: UserProfile) => {
+    if (auth.currentUser && auth.currentUser.emailVerified && recipientUser?.uid) {
+      void createNotificationInCloud(notif, recipientUser.uid, auth.currentUser).catch(() => {});
+    }
+  };
+
   const toggleFollow = (targetUserId: string) => {
     if (!requireAuthForAction()) return;
     if (targetUserId === currentUser.id) return;
@@ -4802,6 +5025,18 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         : [...targetUser.followers, currentUser.id]
       : [];
 
+    const followNotif: NotificationItem | null =
+      !isFollowing && canonicalTargetId !== currentUser.id
+        ? {
+            id: `notif_follow_${currentUser.id}_${canonicalTargetId}_${Date.now()}`,
+            recipientId: canonicalTargetId,
+            actorId: currentUser.id,
+            type: 'follow',
+            createdAt: Date.now(),
+            read: false,
+          }
+        : null;
+
     setState((prev) => {
       const me = prev.users.find((u) => u.id === prev.currentUserId);
       if (!me) return prev;
@@ -4816,18 +5051,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         return u;
       });
 
-      const newNotifs = !isFollowing
-        ? [
-            {
-              id: `notif_${Date.now()}`,
-              recipientId: canonicalTargetId,
-              actorId: prev.currentUserId,
-              type: 'follow' as const,
-              createdAt: Date.now(),
-              read: false,
-            },
-            ...prev.notifications,
-          ]
+      const newNotifs = followNotif
+        ? [followNotif, ...prev.notifications]
         : prev.notifications;
 
       return { ...prev, users: updatedUsers, notifications: newNotifs };
@@ -4845,11 +5070,21 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (targetUser && !targetUser.isDemoSeed) {
       persistUserPatchRemote(targetUser.id, { followers: nextTargetFollowers });
     }
-  };
-
-  const syncNotificationToCloud = (notif: NotificationItem, recipientUser?: UserProfile) => {
-    if (auth.currentUser && auth.currentUser.emailVerified && recipientUser?.uid) {
-      void createNotificationInCloud(notif, recipientUser.uid, auth.currentUser).catch(() => {});
+    if (followNotif) {
+      syncNotificationToCloud(followNotif, targetUser);
+      persistNotificationsRemote([{ ...followNotif, recipientUid: targetUser?.uid }]);
+      void triggerServerWebPush({
+        recipientId: canonicalTargetId,
+        recipientUid: targetUser?.uid,
+        recipientUsername: targetUser?.username,
+        actorId: currentUser.id,
+        actorUid: currentUser.uid,
+        actorUsername: currentUser.username,
+        actorDisplayName: currentUser.displayName,
+        type: 'follow',
+        eventId: followNotif.id,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      });
     }
   };
 
@@ -4908,6 +5143,20 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
     if (likeNotif) {
       syncNotificationToCloud(likeNotif, postAuthor);
+      persistNotificationsRemote([{ ...likeNotif, recipientUid: postAuthor?.uid }]);
+      void triggerServerWebPush({
+        recipientId: likeNotif.recipientId,
+        recipientUid: postAuthor?.uid,
+        recipientUsername: postAuthor?.username,
+        actorId: currentUser.id,
+        actorUid: currentUser.uid,
+        actorUsername: currentUser.username,
+        actorDisplayName: currentUser.displayName,
+        type: 'like',
+        postId,
+        eventId: likeNotif.id,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      });
     }
 
     if (targetPost) {
@@ -5066,8 +5315,31 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       return { ...prev, posts, notifications };
     });
 
+    if (newNotifications.length > 0) {
+      persistNotificationsRemote(
+        newNotifications.map((entry) => ({
+          ...entry.notif,
+          recipientUid: entry.user?.uid,
+        }))
+      );
+    }
+
     for (const entry of newNotifications) {
       syncNotificationToCloud(entry.notif, entry.user);
+      void triggerServerWebPush({
+        recipientId: entry.notif.recipientId,
+        recipientUid: entry.user?.uid,
+        recipientUsername: entry.user?.username,
+        actorId: currentUser.id,
+        actorUid: currentUser.uid,
+        actorUsername: currentUser.username,
+        actorDisplayName: currentUser.displayName,
+        type: entry.notif.type === 'mention' ? 'mention' : 'comment',
+        postId,
+        text: entry.notif.text,
+        eventId: entry.notif.id,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      });
     }
 
     if (targetPost) {
@@ -5211,8 +5483,31 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           ? [...captionMentions.map((m) => m.notif), ...prev.notifications]
           : prev.notifications,
     }));
+    if (captionMentions.length > 0) {
+      persistNotificationsRemote(
+        captionMentions.map((entry) => ({
+          ...entry.notif,
+          recipientUid: entry.user.uid,
+        }))
+      );
+    }
+
     for (const entry of captionMentions) {
       syncNotificationToCloud(entry.notif, entry.user);
+      void triggerServerWebPush({
+        recipientId: entry.notif.recipientId,
+        recipientUid: entry.user.uid,
+        recipientUsername: entry.user.username,
+        actorId: currentUser.id,
+        actorUid: currentUser.uid,
+        actorUsername: currentUser.username,
+        actorDisplayName: currentUser.displayName,
+        type: 'mention',
+        postId: newPost.id,
+        text: entry.notif.text,
+        eventId: entry.notif.id,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      });
     }
     if (auth.currentUser && auth.currentUser.emailVerified) {
       void createPostInCloud(newPost, currentUser, auth.currentUser).catch(() => {});
@@ -5645,6 +5940,21 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (!currentUser.isDemoSeed) {
       persistMessageRemote(updatedThread, currentUser.id, canonicalRecipientId, newMsg);
     }
+    if (!options?.isCallLog && canonicalRecipientId !== currentUser.id) {
+      void triggerServerWebPush({
+        recipientId: canonicalRecipientId,
+        recipientUid: resolvedRecipient?.uid,
+        recipientUsername: resolvedRecipient?.username,
+        actorId: currentUser.id,
+        actorUid: currentUser.uid,
+        actorUsername: currentUser.username,
+        actorDisplayName: currentUser.displayName,
+        type: 'message',
+        text: trimmed || fallbackLabel,
+        eventId: msgId,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      });
+    }
   };
 
   const markThreadRead = (threadId: string) => {
@@ -5739,8 +6049,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             body: JSON.stringify({ readerIds: myIds, readAt: now }),
           });
           if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
-            const data = (await res.json()) as { supabaseSynced?: boolean };
-            serverSynced = Boolean(data.supabaseSynced);
+            const data = (await res.json()) as {
+              supabaseHandled?: boolean;
+              supabaseSynced?: boolean;
+            };
+            serverSynced = Boolean(data.supabaseHandled || data.supabaseSynced);
           }
         } catch {
           // Ignore on static hosting
@@ -5813,8 +6126,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           }
         );
         if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
-          const data = (await res.json()) as { supabaseSynced?: boolean };
-          serverSynced = Boolean(data.supabaseSynced);
+          const data = (await res.json()) as {
+            supabaseHandled?: boolean;
+            supabaseSynced?: boolean;
+          };
+          serverSynced = Boolean(data.supabaseHandled || data.supabaseSynced);
         }
       } catch {
         // Static hosting fallback
@@ -5916,7 +6232,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       type: 'call_signal',
       signal: enrichedSignal,
     });
-    if (!sentViaWs && serverSyncAvailable) {
+    const isCriticalSignal =
+      enrichedSignal.type === 'call:invite' ||
+      enrichedSignal.type === 'call:answer' ||
+      enrichedSignal.type === 'call:reject' ||
+      enrichedSignal.type === 'call:end' ||
+      enrichedSignal.type === 'call:busy';
+    if (isCriticalSignal || !sentViaWs) {
       void fetch('/api/social/calls/signal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5961,7 +6283,24 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     setActiveCall(null);
   };
 
-  const acquireCallMedia = async (callType: CallType, facing: 'user' | 'environment'): Promise<{ stream: MediaStream; cameraUnavailable: boolean }> => {
+  const isHardwareMissingError = (err: unknown): boolean => {
+    const name = err instanceof Error ? err.name : '';
+    return (
+      name === 'NotFoundError' ||
+      name === 'DevicesNotFoundError' ||
+      name === 'OverconstrainedError'
+    );
+  };
+
+  const isPermissionDeniedError = (err: unknown): boolean => {
+    const name = err instanceof Error ? err.name : '';
+    return name === 'NotAllowedError' || name === 'PermissionDeniedError';
+  };
+
+  const acquireCallMedia = async (
+    callType: CallType,
+    facing: 'user' | 'environment'
+  ): Promise<{ stream: MediaStream; cameraUnavailable: boolean; micUnavailable: boolean }> => {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Navegador sem suporte a chamadas de áudio/vídeo.');
     }
@@ -5971,15 +6310,38 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           audio: true,
           video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
         });
-        return { stream, cameraUnavailable: false };
-      } catch {
-        // Fallback to audio-only if camera hardware/permission is unavailable
-        const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
-        return { stream: audioOnly, cameraUnavailable: true };
+        return { stream, cameraUnavailable: false, micUnavailable: false };
+      } catch (err) {
+        if (isPermissionDeniedError(err)) throw err;
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
+          return { stream: audioOnly, cameraUnavailable: true, micUnavailable: false };
+        } catch (audioErr) {
+          if (isPermissionDeniedError(audioErr)) throw audioErr;
+          if (isHardwareMissingError(audioErr)) {
+            return {
+              stream: new MediaStream(),
+              cameraUnavailable: true,
+              micUnavailable: true,
+            };
+          }
+          throw audioErr;
+        }
       }
     }
-    const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    return { stream: audioStream, cameraUnavailable: false };
+    try {
+      const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      return { stream: audioStream, cameraUnavailable: false, micUnavailable: false };
+    } catch (err) {
+      if (isHardwareMissingError(err)) {
+        return {
+          stream: new MediaStream(),
+          cameraUnavailable: true,
+          micUnavailable: true,
+        };
+      }
+      throw err;
+    }
   };
 
   const logCallInChat = (
@@ -6062,14 +6424,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const { stream, cameraUnavailable } = await acquireCallMedia(callType, callFacingMode);
-      if (cameraUnavailable) {
-        showToast('Câmera indisponível — chamada iniciada apenas com áudio');
+      const { stream, cameraUnavailable, micUnavailable } = await acquireCallMedia(
+        callType,
+        callFacingMode
+      );
+      if (micUnavailable) {
+        showToast('Microfone não encontrado — chamada iniciada em modo escuta');
+        setIsCallMicMuted(true);
         setIsCallCameraOff(true);
       } else {
-        setIsCallCameraOff(callType === 'audio');
+        setIsCallMicMuted(false);
+        if (cameraUnavailable) {
+          showToast('Câmera indisponível — chamada iniciada apenas com áudio');
+          setIsCallCameraOff(true);
+        } else {
+          setIsCallCameraOff(callType === 'audio');
+        }
       }
-      setIsCallMicMuted(false);
       localCallStreamRef.current = stream;
       setLocalCallStream(stream);
 
@@ -6112,6 +6483,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       });
       pcRef.current = pc;
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      if (stream.getAudioTracks().length === 0) {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+      if (callType === 'video' && stream.getVideoTracks().length === 0) {
+        pc.addTransceiver('video', { direction: 'recvonly' });
+      }
 
       const offer = await pc.createOffer({
         offerToReceiveAudio: true,
@@ -6158,9 +6535,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           endActiveCall('missed');
         }
       }, 45_000);
-    } catch {
+    } catch (err) {
       cleanupCallResources();
-      showToast('Permita acesso ao microfone/câmera para iniciar chamadas.');
+      showToast(
+        isPermissionDeniedError(err)
+          ? 'Permita acesso ao microfone/câmera para iniciar chamadas.'
+          : 'Não foi possível acessar o dispositivo de áudio para iniciar a chamada.'
+      );
     }
   };
 
@@ -6176,14 +6557,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const { stream, cameraUnavailable } = await acquireCallMedia(session.callType, callFacingMode);
-      if (cameraUnavailable && session.callType === 'video') {
-        showToast('Câmera indisponível — atendendo com áudio');
+      const { stream, cameraUnavailable, micUnavailable } = await acquireCallMedia(
+        session.callType,
+        callFacingMode
+      );
+      if (micUnavailable) {
+        showToast('Microfone não encontrado — atendendo em modo escuta');
+        setIsCallMicMuted(true);
         setIsCallCameraOff(true);
       } else {
-        setIsCallCameraOff(session.callType === 'audio');
+        setIsCallMicMuted(false);
+        if (cameraUnavailable && session.callType === 'video') {
+          showToast('Câmera indisponível — atendendo com áudio');
+          setIsCallCameraOff(true);
+        } else {
+          setIsCallCameraOff(session.callType === 'audio');
+        }
       }
-      setIsCallMicMuted(false);
       localCallStreamRef.current = stream;
       setLocalCallStream(stream);
 
@@ -6219,6 +6609,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       });
       pcRef.current = pc;
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      if (stream.getAudioTracks().length === 0) {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+      if (session.callType === 'video' && stream.getVideoTracks().length === 0) {
+        pc.addTransceiver('video', { direction: 'recvonly' });
+      }
 
       await pc.setRemoteDescription(new RTCSessionDescription(offerSignal.sdp));
       const queuedIce = pendingIceCandidatesRef.current.get(session.callId) || [];
@@ -6251,9 +6647,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         sdp: answer,
         createdAt: Date.now(),
       });
-    } catch {
+    } catch (err) {
       rejectIncomingCall();
-      showToast('Não foi possível acessar microfone/câmera para atender.');
+      showToast(
+        isPermissionDeniedError(err)
+          ? 'Permita acesso ao microfone/câmera para atender.'
+          : 'Não foi possível acessar microfone/câmera para atender.'
+      );
     }
   };
 
@@ -6381,7 +6781,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
     const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
     if (myIds.has(sig.fromUserId) || (sig.fromUid && myIds.has(sig.fromUid))) return;
-    if (!myIds.has(sig.toUserId) && !(sig.toUid && myIds.has(sig.toUid))) return;
+    const resolvedToIds = (sig as CallSignalPayload & { resolvedToIds?: string[] }).resolvedToIds;
+    const matchesRecipient =
+      myIds.has(sig.toUserId) ||
+      Boolean(sig.toUid && myIds.has(sig.toUid)) ||
+      Boolean(Array.isArray(resolvedToIds) && resolvedToIds.some((id) => myIds.has(id)));
+    if (!matchesRecipient) return;
 
     // Ignore calls from blocked users
     if (isUserBlocked(sig.fromUserId) || (sig.fromUid && isUserBlocked(sig.fromUid))) {
@@ -6590,6 +6995,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (auth.currentUser && auth.currentUser.emailVerified) {
       void markNotificationsReadInCloud(unreadIds, auth.currentUser).catch(() => {});
     }
+    void fetch('/api/social/notifications/read', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: unreadIds }),
+    }).catch(() => {});
   };
 
   const addRecentSearch = (term: string) => {
@@ -7030,6 +7440,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const handleSetSiteMeta = (nextMeta: SiteMeta) => {
     setSiteMeta(nextMeta);
+    if (nextMeta.fcmVapidKey?.trim()) {
+      setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
+    }
     if (auth.currentUser && auth.currentUser.emailVerified) {
       void syncSiteMetaToCloud(nextMeta, auth.currentUser).catch(() => {});
     }
@@ -7038,6 +7451,249 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       type: 'sitemeta_sync',
       siteMeta: nextMeta,
     });
+  };
+
+  useEffect(() => {
+    let active = true;
+    const syncPushStatus = async () => {
+      const [supported, serverCfg] = await Promise.all([
+        isFcmMessagingSupported(),
+        fetchServerPushConfig(),
+      ]);
+      if (!active) return;
+      const perm = getWebPushPermission();
+      const storedMeta = loadStoredWebPushMeta();
+      const hasVapid = Boolean(
+        serverCfg.vapidKey ||
+          (siteMeta.fcmVapidKey && siteMeta.fcmVapidKey.trim())
+      );
+      setWebPushState((prev) => ({
+        ...prev,
+        supported,
+        permission: perm,
+        enabled: Boolean(supported && storedMeta?.enabled && perm === 'granted'),
+        vapidConfigured: hasVapid,
+        serverSenderReady: serverCfg.serverSenderReady,
+        preferences: storedMeta?.preferences || loadWebPushPreferences(),
+      }));
+    };
+    void syncPushStatus();
+    return () => {
+      active = false;
+    };
+  }, [siteMeta.fcmVapidKey]);
+
+  useEffect(() => {
+    if (!isAuthenticated || currentUser.isDemoSeed) return;
+    let active = true;
+    let unsubForeground: (() => void) | null = null;
+
+    void subscribeForegroundFcmMessages((payload) => {
+      if (!active) return;
+      const label = [payload.title, payload.body].filter(Boolean).join(': ');
+      if (label) {
+        showToast(label);
+      }
+      void pullMessagesNowRef.current?.();
+      void pullServerStateNowRef.current?.();
+    }).then((unsub) => {
+      if (!active) {
+        unsub();
+      } else {
+        unsubForeground = unsub;
+      }
+    });
+
+    const stored = loadStoredWebPushMeta();
+    if (stored?.enabled && getWebPushPermission() === 'granted') {
+      void registerFcmWebPush({
+        userId: currentUser.id,
+        uid: currentUser.uid || auth.currentUser?.uid,
+        username: currentUser.username,
+        vapidKey: siteMeta.fcmVapidKey,
+        preferences: stored.preferences || loadWebPushPreferences(),
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+        fbUser: auth.currentUser,
+        requestPermission: false,
+      }).then((res) => {
+        if (!active) return;
+        setWebPushState((prev) => ({
+          ...prev,
+          enabled: res.ok,
+          permission: res.permission,
+          error: res.ok ? null : prev.error,
+        }));
+      });
+    }
+
+    return () => {
+      active = false;
+      if (unsubForeground) unsubForeground();
+    };
+  }, [
+    isAuthenticated,
+    currentUser.id,
+    currentUser.uid,
+    currentUser.username,
+    currentUser.isDemoSeed,
+    siteMeta.fcmVapidKey,
+    adminMemoryToken,
+  ]);
+
+  const enableWebPush = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAuthenticated || currentUser.isDemoSeed) {
+      const msg = 'Entre em sua conta real para ativar notificações Web Push.';
+      setWebPushState((prev) => ({ ...prev, error: msg }));
+      return { ok: false, error: msg };
+    }
+    setWebPushState((prev) => ({ ...prev, loading: true, error: null }));
+    const result = await registerFcmWebPush({
+      userId: currentUser.id,
+      uid: currentUser.uid || auth.currentUser?.uid,
+      username: currentUser.username,
+      vapidKey: siteMeta.fcmVapidKey,
+      preferences: webPushState.preferences,
+      userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      fbUser: auth.currentUser,
+      requestPermission: true,
+    });
+    const serverCfg = await fetchServerPushConfig();
+    setWebPushState((prev) => ({
+      ...prev,
+      loading: false,
+      enabled: result.ok,
+      permission: result.permission,
+      vapidConfigured: prev.vapidConfigured || Boolean(serverCfg.vapidKey || siteMeta.fcmVapidKey),
+      serverSenderReady: serverCfg.serverSenderReady,
+      error: result.ok ? null : result.error || 'Não foi possível ativar as notificações.',
+    }));
+    if (result.ok) {
+      showToast('Notificações Web Push ativadas com sucesso!');
+    } else if (result.error) {
+      showToast(result.error);
+    }
+    return { ok: result.ok, error: result.error };
+  };
+
+  const disableWebPush = async (): Promise<void> => {
+    setWebPushState((prev) => ({ ...prev, loading: true, error: null }));
+    await unregisterFcmWebPush({
+      userId: currentUser.id,
+      userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+      fbUser: auth.currentUser,
+    });
+    setWebPushState((prev) => ({
+      ...prev,
+      loading: false,
+      enabled: false,
+      permission: getWebPushPermission(),
+      error: null,
+    }));
+    showToast('Notificações Web Push desativadas neste navegador.');
+  };
+
+  const updateWebPushPreferences = async (
+    patch: Partial<WebPushPreferences>
+  ): Promise<void> => {
+    const nextPrefs: WebPushPreferences = {
+      ...DEFAULT_WEB_PUSH_PREFERENCES,
+      ...webPushState.preferences,
+      ...patch,
+    };
+    saveWebPushPreferences(nextPrefs);
+    setWebPushState((prev) => ({ ...prev, preferences: nextPrefs }));
+
+    if (webPushState.enabled && isAuthenticated && !currentUser.isDemoSeed) {
+      await registerFcmWebPush({
+        userId: currentUser.id,
+        uid: currentUser.uid || auth.currentUser?.uid,
+        username: currentUser.username,
+        vapidKey: siteMeta.fcmVapidKey,
+        preferences: nextPrefs,
+        userSessionToken: userSessionTokenRef.current || adminMemoryToken,
+        fbUser: auth.currentUser,
+        requestPermission: false,
+      });
+    }
+  };
+
+  const sendTestWebPush = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAuthenticated || currentUser.isDemoSeed) {
+      return { ok: false, error: 'Entre em uma conta para testar Web Push.' };
+    }
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        const idToken = await fbUser.getIdToken().catch(() => '');
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      }
+      if (!headers.Authorization && adminMemoryToken) {
+        headers.Authorization = `Bearer ${adminMemoryToken}`;
+      }
+      const sessionTok = userSessionTokenRef.current || adminMemoryToken;
+      if (sessionTok) {
+        headers['X-Lumina-User-Token'] = sessionTok;
+      }
+
+      const res = await fetch('/api/push/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: currentUser.id,
+          uid: currentUser.uid || auth.currentUser?.uid,
+        }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        const msg = 'Endpoint de envio Web Push não encontrado neste servidor estático.';
+        showToast(msg);
+        return { ok: false, error: msg };
+      }
+      const data = (await res.json()) as { ok?: boolean; sent?: number; error?: string };
+      if (!res.ok || !data.ok) {
+        const msg = data.error || 'Não foi possível enviar a notificação de teste.';
+        showToast(msg);
+        return { ok: false, error: msg };
+      }
+      showToast(`Notificação de teste enviada para ${data.sent || 1} dispositivo(s)!`);
+      return { ok: true };
+    } catch {
+      const msg = 'Falha de rede ao enviar notificação de teste.';
+      showToast(msg);
+      return { ok: false, error: msg };
+    }
+  };
+
+  const handlePushNavigationUrl = (rawUrl: string) => {
+    if (!rawUrl) return;
+    try {
+      const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://lumina.app');
+      const perfil = parsed.searchParams.get('perfil')?.trim();
+      const post = parsed.searchParams.get('post')?.trim();
+      const nav = parsed.searchParams.get('nav')?.trim();
+      if (perfil) {
+        openProfile(perfil);
+        return;
+      }
+      if (post) {
+        setSelectedPostId(post);
+        setActiveNav('feed');
+        return;
+      }
+      if (
+        nav === 'notifications' ||
+        nav === 'messages' ||
+        nav === 'explore' ||
+        nav === 'reels' ||
+        nav === 'feed' ||
+        nav === 'profile'
+      ) {
+        setActiveNav(nav);
+      }
+    } catch {
+      // Ignore malformed notification URL
+    }
   };
 
   return (
@@ -7182,6 +7838,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toggleBoostUser,
         toggleVerifyUser,
         deleteUserByAdmin,
+        webPushState,
+        enableWebPush,
+        disableWebPush,
+        updateWebPushPreferences,
+        sendTestWebPush,
+        handlePushNavigationUrl,
         getUserById,
       }}
     >

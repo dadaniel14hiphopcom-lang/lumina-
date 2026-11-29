@@ -47,6 +47,7 @@ const DEFAULT_GCS_BUCKET = 'gen-lang-client-0008718661.firebasestorage.app';
 const DEFAULT_GCP_REGION = 'us-east1';
 
 let cachedAccessToken: { token: string; clientEmail: string; expiresAtMs: number } | null = null;
+let cachedFcmToken: { token: string; clientEmail: string; expiresAtMs: number } | null = null;
 
 export function readFirebaseAppletConfig(): FirebaseAppletDefaults {
   try {
@@ -455,4 +456,169 @@ export function resolveGcsPlaybackUrl(key: string): string {
     .filter(Boolean)
     .join('/');
   return `/api/media/gcs/${cleanKey}`;
+}
+
+export async function getFcmAccessToken(
+  creds: GcpServiceAccountCredentials
+): Promise<string | null> {
+  if (
+    cachedFcmToken &&
+    cachedFcmToken.clientEmail === creds.clientEmail &&
+    cachedFcmToken.expiresAtMs > Date.now() + 60_000
+  ) {
+    return cachedFcmToken.token;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claimSet = base64UrlEncode(
+    JSON.stringify({
+      iss: creds.clientEmail,
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    })
+  );
+
+  const signingInput = `${header}.${claimSet}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signingInput);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(creds.privateKey));
+  const assertion = `${signingInput}.${signature}`;
+
+  const body = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion,
+  });
+
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+    signal: AbortSignal.timeout(7000),
+  });
+
+  if (!resp.ok) {
+    return null;
+  }
+
+  const data = (await resp.json()) as { access_token?: string; expires_in?: number };
+  if (!data.access_token) return null;
+
+  const expiresInMs = Math.max(120, Number(data.expires_in || 3600)) * 1000;
+  cachedFcmToken = {
+    token: data.access_token,
+    clientEmail: creds.clientEmail,
+    expiresAtMs: Date.now() + expiresInMs,
+  };
+  return data.access_token;
+}
+
+export interface FcmSendResult {
+  ok: boolean;
+  status: number;
+  unregistered?: boolean;
+  messageId?: string;
+  error?: string;
+}
+
+export async function sendFcmWebPushMessage(params: {
+  projectId: string;
+  creds: GcpServiceAccountCredentials;
+  token: string;
+  title: string;
+  body: string;
+  url: string;
+  icon?: string;
+  tag?: string;
+  data?: Record<string, string>;
+}): Promise<FcmSendResult> {
+  const accessToken = await getFcmAccessToken(params.creds);
+  if (!accessToken) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Não foi possível obter token OAuth2 para Firebase Cloud Messaging.',
+    };
+  }
+
+  const projectId = sanitizeGcpProjectId(params.projectId);
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/messages:send`;
+
+  const stringData: Record<string, string> = {
+    title: params.title.slice(0, 120),
+    body: params.body.slice(0, 240),
+    url: params.url.slice(0, 300),
+    icon: (params.icon || '/pwa-192x192.png').slice(0, 300),
+    badge: '/pwa-192x192.png',
+    tag: (params.tag || 'lumina-activity').slice(0, 80),
+  };
+  if (params.data) {
+    for (const [k, v] of Object.entries(params.data)) {
+      if (typeof v === 'string' && v.length > 0) {
+        stringData[k] = v.slice(0, 300);
+      }
+    }
+  }
+
+  const payload = {
+    message: {
+      token: params.token,
+      webpush: {
+        headers: {
+          Urgency: 'high',
+          TTL: '86400',
+        },
+        fcm_options: {
+          link: params.url.slice(0, 300),
+        },
+      },
+      data: stringData,
+    },
+  };
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (resp.ok) {
+      const json = (await resp.json().catch(() => ({}))) as { name?: string };
+      return {
+        ok: true,
+        status: resp.status,
+        messageId: json.name,
+      };
+    }
+
+    const errText = await resp.text().catch(() => '');
+    const isUnregistered =
+      resp.status === 404 ||
+      errText.includes('UNREGISTERED') ||
+      errText.includes('registration-token-not-registered') ||
+      (resp.status === 400 && errText.includes('not a valid FCM registration token'));
+
+    return {
+      ok: false,
+      status: resp.status,
+      unregistered: isUnregistered,
+      error: errText.slice(0, 240) || `HTTP ${resp.status}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err instanceof Error ? err.message : 'Erro de rede ao enviar via FCM.',
+    };
+  }
 }

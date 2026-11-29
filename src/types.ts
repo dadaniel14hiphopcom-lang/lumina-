@@ -59,6 +59,7 @@ export interface SiteMeta {
   maintenanceMode: boolean;
   realUsersOnly: boolean;
   videoRules: VideoRulesConfig;
+  fcmVapidKey?: string;
 }
 
 export interface CommentReply {
@@ -223,6 +224,14 @@ export interface NotificationItem {
   text?: string;
   createdAt: number;
   read: boolean;
+}
+
+export interface WebPushPreferences {
+  follows: boolean;
+  likes: boolean;
+  comments: boolean;
+  mentions: boolean;
+  messages: boolean;
 }
 
 export type FilterPresetId =

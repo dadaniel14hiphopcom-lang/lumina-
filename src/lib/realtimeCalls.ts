@@ -1,8 +1,15 @@
-import type { CallSignalPayload } from '../types';
+import type { CallSignalPayload, DirectMessage, NotificationItem } from '../types';
 
 export type RealtimeServerEvent =
-  | { type: 'call_signal'; signal: CallSignalPayload }
-  | { type: 'chat_message'; threadId: string; senderId: string; recipientId: string }
+  | { type: 'call_signal'; signal: CallSignalPayload & { resolvedToIds?: string[] } }
+  | {
+      type: 'chat_message';
+      threadId: string;
+      senderId: string;
+      recipientId: string;
+      message?: DirectMessage;
+      threadUpdatedAt?: number;
+    }
   | {
       type: 'chat_typing';
       fromUserId: string;
@@ -13,8 +20,13 @@ export type RealtimeServerEvent =
       isTyping: boolean;
     }
   | { type: 'chat_read'; threadId: string; readerIds: string[] }
+  | {
+      type: 'notification_new';
+      notifications: NotificationItem[];
+    }
   | { type: 'social_update'; scope: 'posts' | 'stories' | 'users' | 'all'; updatedAt?: number }
-  | { type: 'site_meta_update'; updatedAt?: number }
+  | { type: 'site_meta_update'; updatedAt?: number; version?: string; clearCaches?: boolean }
+  | { type: 'pong'; ts?: number }
   | {
       type: 'presence_update';
       userId: string;
@@ -180,12 +192,22 @@ export function connectRealtimeSocket(
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: number | null = null;
+  let heartbeatTimer: number | null = null;
+  let lastPongAt = Date.now();
   let backoffMs = 1000;
 
   const cleanIds = Array.from(new Set(userIds.map((s) => s.trim()).filter(Boolean))).slice(0, 4);
 
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
   const openSocket = () => {
     if (closed || cleanIds.length === 0 || typeof window === 'undefined') return;
+    stopHeartbeat();
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const qs = encodeURIComponent(cleanIds.join(','));
@@ -194,13 +216,36 @@ export function connectRealtimeSocket(
 
       socket.onopen = () => {
         backoffMs = 1000;
+        lastPongAt = Date.now();
         onStatusChange?.(true);
+        heartbeatTimer = window.setInterval(() => {
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - lastPongAt > 48_000) {
+            try {
+              socket.close();
+            } catch {
+              // Force reconnect on stale half-open proxy connection
+            }
+            return;
+          }
+          try {
+            socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          } catch {
+            try {
+              socket.close();
+            } catch {
+              // Ignore
+            }
+          }
+        }, 20_000);
       };
 
       socket.onmessage = (evt) => {
+        lastPongAt = Date.now();
         try {
           const parsed = JSON.parse(String(evt.data || '')) as RealtimeServerEvent;
           if (parsed && typeof parsed.type === 'string') {
+            if (parsed.type === 'pong') return;
             onEvent(parsed);
           }
         } catch {
@@ -209,8 +254,9 @@ export function connectRealtimeSocket(
       };
 
       socket.onclose = () => {
+        stopHeartbeat();
         onStatusChange?.(false);
-        ws = null;
+        if (ws === socket) ws = null;
         if (!closed) {
           reconnectTimer = window.setTimeout(() => {
             backoffMs = Math.min(8000, backoffMs * 1.5);
@@ -248,6 +294,7 @@ export function connectRealtimeSocket(
     isOpen: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
     close: () => {
       closed = true;
+      stopHeartbeat();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;

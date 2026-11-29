@@ -150,9 +150,24 @@ function LuminaShell() {
     currentUser,
     notifications,
     markNotificationsRead,
+    handlePushNavigationUrl,
   } = useSocial();
   const canSeeAdminEntry = isExclusiveAdmin;
   const [createMode, setCreateMode] = useState<'post' | 'text' | 'story' | 'reel'>('post');
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; url?: string } | null;
+      if (payload?.type === 'LUMINA_OPEN_URL' && typeof payload.url === 'string') {
+        handlePushNavigationUrl(payload.url);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [handlePushNavigationUrl]);
 
   useEffect(() => {
     if (activeNav !== 'notifications') return;

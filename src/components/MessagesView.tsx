@@ -328,6 +328,8 @@ export function MessagesView() {
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
   const [typingClock, setTypingClock] = useState(() => Date.now());
   const [mobileTrayOpen, setMobileTrayOpen] = useState(false);
+  const [isUploadingChatMedia, setIsUploadingChatMedia] = useState(false);
+  const [chatUploadPercent, setChatUploadPercent] = useState(0);
 
   // Advanced Chat Options & In-Thread Search
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -372,14 +374,23 @@ export function MessagesView() {
   const attachmentFileInputRef = useRef<HTMLInputElement | null>(null);
   const recordedVideoBlobRef = useRef<Blob | null>(null);
 
-  const INLINE_CHAT_DATA_URL_MAX_BYTES = 220_000;
+  const INLINE_CHAT_DATA_URL_MAX_BYTES = 180_000;
 
   const uploadChatMedia = async (blob: Blob, fileName: string): Promise<string | null> => {
     if (blob.size <= INLINE_CHAT_DATA_URL_MAX_BYTES) {
       return await readBlobAsDataUrl(blob);
     }
+    setIsUploadingChatMedia(true);
+    setChatUploadPercent(5);
     try {
-      const res = await uploadMediaToCloud(blob, fileName);
+      const res = await uploadMediaToCloud(
+        blob,
+        fileName,
+        (pct) => {
+          setChatUploadPercent(pct);
+        },
+        { fastChat: true }
+      );
       if (!res.fallbackNeeded && res.url) {
         return res.url;
       }
@@ -394,6 +405,9 @@ export function MessagesView() {
           : 'Não foi possível enviar o arquivo para o servidor.'
       );
       return null;
+    } finally {
+      setIsUploadingChatMedia(false);
+      setChatUploadPercent(0);
     }
   };
 
@@ -2057,6 +2071,26 @@ export function MessagesView() {
                     >
                       <X className="h-4 w-4" />
                     </button>
+                  </div>
+                )}
+
+                {isUploadingChatMedia && (
+                  <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-200 bg-sky-50/70 px-3 py-2 text-xs sm:px-4 dark:border-zinc-800 dark:bg-sky-950/30">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-600" />
+                      <span className="shrink-0 font-medium text-sky-800 dark:text-sky-200">
+                        Enviando arquivo...
+                      </span>
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-sky-200/70 dark:bg-sky-900">
+                        <div
+                          className="h-full rounded-full bg-sky-600 transition-all duration-150"
+                          style={{ width: `${Math.max(8, chatUploadPercent)}%` }}
+                        />
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-[11px] font-semibold text-sky-700 tabular-nums dark:text-sky-300">
+                      {chatUploadPercent}%
+                    </span>
                   </div>
                 )}
 

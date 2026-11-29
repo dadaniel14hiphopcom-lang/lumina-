@@ -136,6 +136,10 @@ interface ServerOverview {
       lastVerifiedAt: number | null;
       lastStatus: string | null;
     };
+    fcm?: {
+      vapidKey: string;
+      enabled: boolean;
+    };
     site: {
       version: string;
       channel: 'stable' | 'beta';
@@ -163,6 +167,8 @@ interface ServerOverview {
     gcpCloudRunDetected?: boolean;
     gcpServiceName?: string | null;
     gcpFirestoreConfigured?: boolean;
+    fcmVapidConfigured?: boolean;
+    fcmSenderConfigured?: boolean;
   };
 }
 
@@ -279,6 +285,14 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
     lastVerifiedAt: null,
     lastStatus: null,
   },
+  fcm: {
+    vapidKey:
+      typeof import.meta !== 'undefined' &&
+      typeof import.meta.env?.VITE_FIREBASE_VAPID_KEY === 'string'
+        ? import.meta.env.VITE_FIREBASE_VAPID_KEY.trim()
+        : '',
+    enabled: true,
+  },
   site: {
     version: '2.4.0',
     channel: 'stable',
@@ -335,6 +349,13 @@ function loadLocalAdminState(): ServerOverview['state'] {
           ...(parsed.gcp || {}),
           firestoreDatabaseId: DEFAULT_LOCAL_STATE.gcp.firestoreDatabaseId,
         },
+        fcm: {
+          vapidKey:
+            typeof parsed.fcm?.vapidKey === 'string'
+              ? parsed.fcm.vapidKey.trim()
+              : DEFAULT_LOCAL_STATE.fcm?.vapidKey || '',
+          enabled: parsed.fcm?.enabled !== false,
+        },
         site: {
           ...DEFAULT_LOCAL_STATE.site,
           ...(parsed.site || {}),
@@ -374,6 +395,7 @@ export function AdminPanelView() {
     deleteUserByAdmin,
     openProfile,
     showToast,
+    siteMeta,
     setSiteMeta,
     refreshSiteMeta,
     invites,
@@ -561,14 +583,56 @@ export function AdminPanelView() {
     return res;
   };
 
-  const syncMetaFromSiteState = (site: ServerOverview['state']['site']) => {
-    setSiteMeta({
+  const purgeLuminaBrowserCaches = () => {
+    if (typeof window === 'undefined') return;
+    if ('caches' in window) {
+      void window.caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys
+              .filter((k) => k.startsWith('lumina-') || k.includes('workbox'))
+              .map((k) => window.caches.delete(k))
+          )
+        )
+        .catch(() => {});
+    }
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => regs.forEach((r) => void r.update().catch(() => {})))
+        .catch(() => {});
+    }
+  };
+
+  const syncMetaFromSiteState = (
+    site: ServerOverview['state']['site'],
+    options?: { purgeCaches?: boolean; syncCloud?: boolean; fcmVapidKey?: string }
+  ) => {
+    const nextMeta = {
       version: site.version,
       announcementBanner: site.announcementBanner,
       maintenanceMode: site.maintenanceMode,
       realUsersOnly: Boolean(site.realUsersOnly),
       videoRules: site.videoRules || DEFAULT_VIDEO_RULES,
-    });
+      fcmVapidKey: options?.fcmVapidKey ?? siteMeta.fcmVapidKey ?? '',
+    };
+    setSiteMeta(nextMeta);
+    try {
+      const currentLocal = loadLocalAdminState();
+      saveLocalAdminState({
+        ...currentLocal,
+        site,
+      });
+    } catch {
+      // Ignore storage quota error
+    }
+    if (options?.purgeCaches) {
+      purgeLuminaBrowserCaches();
+    }
+    if (options?.syncCloud && auth.currentUser?.emailVerified) {
+      void syncSiteMetaToCloud(nextMeta, auth.currentUser).catch(() => {});
+    }
   };
 
   const loadLocalOverview = () => {
@@ -1157,7 +1221,7 @@ export function AdminPanelView() {
   };
 
   const saveIntegrations = async (
-    patch: Partial<Pick<ServerOverview['state'], 'aws' | 'supabase' | 'wordpress' | 'gcp'>>
+    patch: Partial<Pick<ServerOverview['state'], 'aws' | 'supabase' | 'wordpress' | 'gcp' | 'fcm'>>
   ) => {
     let normalizedPatch = patch;
     if (patch.supabase) {
@@ -1234,14 +1298,26 @@ export function AdminPanelView() {
           gcp: normalizedPatch.gcp
             ? { ...prev.state.gcp, ...normalizedPatch.gcp }
             : prev.state.gcp,
+          fcm: normalizedPatch.fcm
+            ? { ...(prev.state.fcm || { vapidKey: '', enabled: true }), ...normalizedPatch.fcm }
+            : prev.state.fcm,
         };
         saveLocalAdminState(nextState);
+        if (normalizedPatch.fcm) {
+          setSiteMeta({
+            ...siteMeta,
+            fcmVapidKey: (normalizedPatch.fcm.vapidKey || '').trim(),
+          });
+        }
         return {
           ...prev,
           state: nextState,
           envStatus: {
             ...prev.envStatus,
             supabaseKeysEnv: Boolean(nextAnon),
+            fcmVapidConfigured: Boolean(
+              nextState.fcm?.vapidKey?.trim() || prev.envStatus.fcmVapidConfigured
+            ),
           },
         };
       });
@@ -1250,8 +1326,8 @@ export function AdminPanelView() {
       showToast(
         normalizedPatch.aws
           ? 'Configurações da AWS salvas localmente neste domínio'
-          : normalizedPatch.gcp
-          ? 'Configurações do Google Cloud salvas localmente neste domínio'
+          : normalizedPatch.gcp || normalizedPatch.fcm
+          ? 'Configurações do Google Cloud & Web Push salvas localmente neste domínio'
           : normalizedPatch.wordpress
           ? 'Configurações do WordPress salvas localmente neste domínio'
           : 'Configurações do Supabase salvas neste domínio'
@@ -1311,9 +1387,18 @@ export function AdminPanelView() {
                 data.state.supabase.anonKey?.trim() ||
                 cleanAnonKey
             ),
+            fcmVapidConfigured: Boolean(
+              data.state.fcm?.vapidKey?.trim() || prev.envStatus.fcmVapidConfigured
+            ),
           },
         };
       });
+      if (normalizedPatch.fcm) {
+        setSiteMeta({
+          ...siteMeta,
+          fcmVapidKey: (data.state.fcm?.vapidKey || normalizedPatch.fcm.vapidKey || '').trim(),
+        });
+      }
       await refreshSiteMeta();
       void refreshPublicUsersFromSupabase();
       showToast('Configurações salvas no servidor');
@@ -2060,24 +2145,35 @@ export function AdminPanelView() {
       if (url === '/api/admin/updates/sample-package') {
         const pkg = {
           packageType: 'lumina-site-update',
-          version: '2.5.0',
+          version: '2.6.0',
           channel: 'stable',
-          releasedAt: '2026-11-21T14:00:00Z',
+          releasedAt: '2026-11-29T12:00:00Z',
           notes: [
-            'Novo suporte a destaques impulsionados no feed principal',
-            'Otimizações no conector Supabase e ponte WordPress auto-hospedado',
-            'Correções de acessibilidade e contraste no tema escuro',
+            'Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e suporte a modo escuta quando o microfone estiver indisponível',
+            'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio de banco externo',
+            'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
+            'Web Push via Firebase Cloud Messaging e suporte offline com Service Worker',
+            'Stories com música MP3, modelos coloridos e publicações em texto no feed',
+            'Aplicação real de configurações, regras de vídeo e limpeza automática de cache ao atualizar pelo Painel ADM',
           ],
           configPatch: {
-            announcementBanner: 'Lumina v2.5.0 instalada com sucesso.',
+            announcementBanner:
+              'Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.',
             maintenanceMode: false,
+            realUsersOnly: false,
+            videoRules: {
+              maxVideoSizeMB: 50,
+              maxReelDurationSec: 90,
+              allowVideoReels: true,
+            },
+            clearCaches: true,
           },
         };
         triggerBlobDownload(
           new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' }),
-          'lumina-update-2.5.0.json'
+          'lumina-update-2.6.0.json'
         );
-        showToast('Pacote de exemplo baixado');
+        showToast('Arquivo lumina-update-2.6.0.json baixado');
         return;
       }
       showToast('Para baixar o código-fonte completo (.zip), execute com o servidor Node.js (npm start)');
@@ -2104,17 +2200,18 @@ export function AdminPanelView() {
   const handleCheckUpdates = async () => {
     if (!authStatus.serverAvailable) {
       const currentVersion = overview?.state.site.version || '2.4.0';
-      const latestVersion = '2.5.0';
+      const latestVersion = '2.6.0';
       const result: UpdateCheckResult = {
         currentVersion,
         latestVersion,
         hasUpdate: currentVersion !== latestVersion,
-        releaseDate: '2026-11-21',
+        releaseDate: '2026-11-29',
         changelog: [
-          'Motor de feed com prioridade para criadores impulsionados',
-          'Suporte a banner de comunicado global e modo manutenção',
-          'Otimização do exportador WXR e bridge WordPress REST API',
-          'Melhorias de contraste e compressão de mídia local',
+          'Chamadas de áudio e vídeo em tempo real com entrega dupla e modo escuta',
+          'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio',
+          'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
+          'Web Push FCM e suporte offline com Service Worker',
+          'Aplicação real de configurações, regras de vídeo e limpeza automática de cache',
         ],
       };
       setUpdateCheck(result);
@@ -2148,11 +2245,18 @@ export function AdminPanelView() {
     source?: 'upload' | 'remote';
     channel?: 'stable' | 'beta';
     notes?: unknown[];
-    configPatch?: { announcementBanner?: string; maintenanceMode?: boolean };
+    configPatch?: {
+      announcementBanner?: string;
+      maintenanceMode?: boolean;
+      realUsersOnly?: boolean;
+      videoRules?: Partial<VideoRulesConfig>;
+      fcm?: { enabled?: boolean; vapidKey?: string };
+      clearCaches?: boolean;
+    };
   }) => {
     const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
     if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
-      showToast('Versão semântica inválida no pacote (ex: 2.5.0)');
+      showToast('Versão semântica inválida no pacote (ex: 2.6.0)');
       return;
     }
     const notes = Array.isArray(pkg.notes)
@@ -2174,6 +2278,22 @@ export function AdminPanelView() {
         },
         ...prev.state.site.updateHistory,
       ].slice(0, 20);
+      const patchVideo = pkg.configPatch?.videoRules;
+      const currentVideo = prev.state.site.videoRules || DEFAULT_VIDEO_RULES;
+      const nextVideoRules: VideoRulesConfig = {
+        maxVideoSizeMB:
+          typeof patchVideo?.maxVideoSizeMB === 'number' && patchVideo.maxVideoSizeMB >= 1
+            ? Math.min(250, patchVideo.maxVideoSizeMB)
+            : currentVideo.maxVideoSizeMB,
+        maxReelDurationSec:
+          typeof patchVideo?.maxReelDurationSec === 'number' && patchVideo.maxReelDurationSec >= 5
+            ? Math.min(300, patchVideo.maxReelDurationSec)
+            : currentVideo.maxReelDurationSec,
+        allowVideoReels:
+          typeof patchVideo?.allowVideoReels === 'boolean'
+            ? patchVideo.allowVideoReels
+            : currentVideo.allowVideoReels,
+      };
       const nextSite: ServerOverview['state']['site'] = {
         ...prev.state.site,
         version,
@@ -2189,15 +2309,35 @@ export function AdminPanelView() {
           typeof pkg.configPatch?.maintenanceMode === 'boolean'
             ? pkg.configPatch.maintenanceMode
             : prev.state.site.maintenanceMode,
+        realUsersOnly:
+          typeof pkg.configPatch?.realUsersOnly === 'boolean'
+            ? pkg.configPatch.realUsersOnly
+            : prev.state.site.realUsersOnly,
+        videoRules: nextVideoRules,
         updateHistory: nextHistory,
       };
-      const nextState = { ...prev.state, site: nextSite };
+      const nextFcm = {
+        enabled:
+          typeof pkg.configPatch?.fcm?.enabled === 'boolean'
+            ? pkg.configPatch.fcm.enabled
+            : prev.state.fcm?.enabled ?? true,
+        vapidKey:
+          typeof pkg.configPatch?.fcm?.vapidKey === 'string' && pkg.configPatch.fcm.vapidKey.trim()
+            ? pkg.configPatch.fcm.vapidKey.trim()
+            : prev.state.fcm?.vapidKey || '',
+      };
+      const nextState = { ...prev.state, fcm: nextFcm, site: nextSite };
       saveLocalAdminState(nextState);
-      syncMetaFromSiteState(nextSite);
+      syncMetaFromSiteState(nextSite, {
+        purgeCaches: pkg.configPatch?.clearCaches !== false,
+        syncCloud: true,
+        fcmVapidKey: nextFcm.vapidKey,
+      });
       setUpdateCheck((uc) =>
         uc ? { ...uc, currentVersion: nextSite.version, hasUpdate: false } : uc
       );
-      showToast(`Atualização v${nextSite.version} aplicada`);
+      void refreshSiteMeta();
+      showToast(`Atualização v${nextSite.version} aplicada e ativa no site`);
       return { ...prev, state: nextState };
     });
   };
@@ -2210,7 +2350,9 @@ export function AdminPanelView() {
         source: 'remote',
         notes: updateCheck.changelog,
         configPatch: {
-          announcementBanner: `Lumina v${updateCheck.latestVersion} ativa.`,
+          announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
+          maintenanceMode: false,
+          clearCaches: true,
         },
       });
       return;
@@ -2225,22 +2367,39 @@ export function AdminPanelView() {
           source: 'remote',
           notes: updateCheck.changelog,
           configPatch: {
-            announcementBanner: `Lumina v${updateCheck.latestVersion} ativa.`,
+            announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
+            maintenanceMode: false,
+            clearCaches: true,
           },
         }),
       });
       if (res.ok) {
         const data = (await res.json()) as {
           site: ServerOverview['state']['site'];
+          fcm?: ServerOverview['state']['fcm'];
         };
         setOverview((prev) =>
-          prev ? { ...prev, state: { ...prev.state, site: data.site } } : prev
+          prev
+            ? {
+                ...prev,
+                state: {
+                  ...prev.state,
+                  ...(data.fcm ? { fcm: data.fcm } : {}),
+                  site: data.site,
+                },
+              }
+            : prev
         );
-        syncMetaFromSiteState(data.site);
+        syncMetaFromSiteState(data.site, {
+          purgeCaches: true,
+          syncCloud: true,
+          fcmVapidKey: data.fcm?.vapidKey,
+        });
         setUpdateCheck((prev) =>
           prev ? { ...prev, currentVersion: data.site.version, hasUpdate: false } : prev
         );
-        showToast(`Atualização v${data.site.version} aplicada`);
+        await refreshSiteMeta();
+        showToast(`Atualização v${data.site.version} aplicada e ativa no site`);
       }
     } finally {
       setApplyingUpdate(false);
@@ -2254,7 +2413,19 @@ export function AdminPanelView() {
 
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
+      const parsed = JSON.parse(text) as {
+        version?: string;
+        channel?: 'stable' | 'beta';
+        notes?: unknown[];
+        configPatch?: {
+          announcementBanner?: string;
+          maintenanceMode?: boolean;
+          realUsersOnly?: boolean;
+          videoRules?: Partial<VideoRulesConfig>;
+          fcm?: { enabled?: boolean; vapidKey?: string };
+          clearCaches?: boolean;
+        };
+      };
       if (!authStatus.serverAvailable) {
         applyLocalUpdatePayload({ ...parsed, source: 'upload' });
         return;
@@ -2269,16 +2440,48 @@ export function AdminPanelView() {
         ok?: boolean;
         error?: string;
         site?: ServerOverview['state']['site'];
+        fcm?: ServerOverview['state']['fcm'];
       };
       if (!res.ok || !data.site) {
         showToast(data.error || 'Arquivo de atualização inválido');
         return;
       }
       setOverview((prev) =>
-        prev ? { ...prev, state: { ...prev.state, site: data.site! } } : prev
+        prev
+          ? {
+              ...prev,
+              state: {
+                ...prev.state,
+                ...(data.fcm ? { fcm: data.fcm } : {}),
+                site: data.site!,
+              },
+            }
+          : prev
       );
-      syncMetaFromSiteState(data.site);
-      showToast(`Pacote v${data.site.version} instalado com sucesso`);
+      syncMetaFromSiteState(data.site, {
+        purgeCaches: parsed?.configPatch?.clearCaches !== false,
+        syncCloud: true,
+        fcmVapidKey: data.fcm?.vapidKey,
+      });
+      setUpdateCheck((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentVersion: data.site!.version,
+              hasUpdate: prev.latestVersion !== data.site!.version,
+            }
+          : {
+              currentVersion: data.site!.version,
+              latestVersion: data.site!.version,
+              hasUpdate: false,
+              releaseDate: new Date().toISOString().slice(0, 10),
+              changelog: Array.isArray(parsed.notes)
+                ? parsed.notes.filter((n): n is string => typeof n === 'string')
+                : [],
+            }
+      );
+      await refreshSiteMeta();
+      showToast(`Pacote v${data.site.version} instalado e aplicado com sucesso`);
     } catch {
       showToast('Envie um arquivo de atualização .json válido');
     } finally {
@@ -2991,6 +3194,8 @@ GCP_HOSTING_DOMAIN=${quoteEnv(sanitizeEnvVal(cur.gcp.hostingDomain))}
 GCP_CLIENT_EMAIL=
 GCP_PRIVATE_KEY=
 GCP_SERVICE_ACCOUNT_JSON=
+FIREBASE_VAPID_KEY=${quoteEnv(sanitizeEnvVal(cur.fcm?.vapidKey))}
+VITE_FIREBASE_VAPID_KEY=${quoteEnv(sanitizeEnvVal(cur.fcm?.vapidKey))}
 
 # WordPress Auto-Hospedado
 WORDPRESS_SITE_URL=${quoteEnv(sanitizeEnvVal(cur.wordpress.siteUrl))}
@@ -4426,11 +4631,104 @@ ${itemsXml}
               ))}
             </div>
 
+            {/* Firebase Cloud Messaging (Web Push) */}
+            <div className="space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-900/50">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-zinc-950 dark:text-white">
+                    Notificações Web Push (Firebase Cloud Messaging)
+                  </h3>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Envie alertas de novos seguidores, curtidas, comentários, menções e DMs mesmo com o site fechado.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      overview?.envStatus.fcmVapidConfigured || state.fcm?.vapidKey?.trim()
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {overview?.envStatus.fcmVapidConfigured || state.fcm?.vapidKey?.trim()
+                      ? 'VAPID Configurada'
+                      : 'VAPID Pendente'}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      overview?.envStatus.fcmSenderConfigured
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                    }`}
+                  >
+                    {overview?.envStatus.fcmSenderConfigured
+                      ? 'Envio em 2º Plano Ativo'
+                      : 'Requer Conta de Serviço no Servidor'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                    Chave Pública Web Push (VAPID)
+                  </span>
+                  <input
+                    type="text"
+                    value={state.fcm?.vapidKey || ''}
+                    onChange={(e) =>
+                      setOverview((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              state: {
+                                ...prev.state,
+                                fcm: {
+                                  enabled: prev.state.fcm?.enabled !== false,
+                                  vapidKey: e.target.value,
+                                },
+                              },
+                            }
+                          : prev
+                      )
+                    }
+                    placeholder="B..."
+                    className="h-10 w-full rounded-xl border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-950 dark:text-white"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between self-end rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200">
+                  <span>Ativar Web Push</span>
+                  <input
+                    type="checkbox"
+                    checked={state.fcm?.enabled !== false}
+                    onChange={(e) =>
+                      setOverview((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              state: {
+                                ...prev.state,
+                                fcm: {
+                                  vapidKey: prev.state.fcm?.vapidKey || '',
+                                  enabled: e.target.checked,
+                                },
+                              },
+                            }
+                          : prev
+                      )
+                    }
+                    className="h-4 w-4 accent-sky-600"
+                  />
+                </label>
+              </div>
+            </div>
+
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               A plataforma já está conectada ao projeto Google Cloud{' '}
               <code className="font-mono">{state.gcp.projectId}</code> com banco{' '}
               <strong>Cloud Firestore</strong> em tempo real para perfis, publicações, presença online e chamadas.
-              Para gravar mídias no bucket <code className="font-mono">gs://{state.gcp.gcsBucket}</code> e gerar URLs assinadas V4,
+              Para gravar mídias no bucket <code className="font-mono">gs://{state.gcp.gcsBucket}</code> e enviar notificações FCM em segundo plano,
               defina <code className="font-mono">GCP_SERVICE_ACCOUNT_JSON</code> (ou <code className="font-mono">GCP_CLIENT_EMAIL</code> + <code className="font-mono">GCP_PRIVATE_KEY</code>) apenas nas variáveis do servidor.
             </p>
 
@@ -4443,10 +4741,15 @@ ${itemsXml}
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => saveIntegrations({ gcp: state.gcp })}
+                onClick={() =>
+                  saveIntegrations({
+                    gcp: state.gcp,
+                    fcm: state.fcm || { vapidKey: '', enabled: true },
+                  })
+                }
                 className="h-10 rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
               >
-                Salvar Google Cloud
+                Salvar Google Cloud &amp; Push
               </button>
               <button
                 type="button"
@@ -5361,13 +5664,13 @@ ${itemsXml}
                   onClick={() =>
                     handleDownloadProtected(
                       '/api/admin/updates/sample-package',
-                      'lumina-update-2.5.0.json'
+                      'lumina-update-2.6.0.json'
                     )
                   }
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>Baixar pacote exemplo (v2.5.0)</span>
+                  <span>Baixar lumina-update-2.6.0.json</span>
                 </button>
               </div>
 
