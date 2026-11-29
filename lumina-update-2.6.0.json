@@ -20,6 +20,14 @@
       "maxReelDurationSec": 90,
       "allowVideoReels": true
     },
+    "features": {
+      "showSuggestions": true,
+      "enableTextPosts": true,
+      "enableStoryMusic": true,
+      "enableStoryTemplates": true,
+      "enableCalls": true,
+      "showVersionBadge": true
+    },
     "clearCaches": true
   }
 }

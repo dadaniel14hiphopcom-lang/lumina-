@@ -1126,15 +1126,35 @@ export async function syncSiteMetaToCloud(
   const ref = doc(db, 'site_meta', 'config');
   try {
     const snap = await getDoc(ref);
+    const cleanNotes = Array.isArray(meta.releaseNotes)
+      ? meta.releaseNotes
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .slice(0, 12)
+          .map((n) => n.trim().slice(0, 240))
+      : [];
     const payload = {
       scope: 'public',
       version: meta.version.slice(0, 32),
+      channel: meta.channel === 'beta' ? 'beta' : 'stable',
+      releaseNotes: cleanNotes,
+      updatedAtMs:
+        typeof meta.updatedAt === 'number' && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0
+          ? meta.updatedAt
+          : Date.now(),
       announcementBanner: meta.announcementBanner.slice(0, 240),
       maintenanceMode: Boolean(meta.maintenanceMode),
       realUsersOnly: Boolean(meta.realUsersOnly),
       maxVideoSizeMB: meta.videoRules.maxVideoSizeMB,
       maxReelDurationSec: meta.videoRules.maxReelDurationSec,
       allowVideoReels: Boolean(meta.videoRules.allowVideoReels),
+      features: {
+        showSuggestions: meta.features?.showSuggestions !== false,
+        enableTextPosts: meta.features?.enableTextPosts !== false,
+        enableStoryMusic: meta.features?.enableStoryMusic !== false,
+        enableStoryTemplates: meta.features?.enableStoryTemplates !== false,
+        enableCalls: meta.features?.enableCalls !== false,
+        showVersionBadge: meta.features?.showVersionBadge !== false,
+      },
       ...(meta.fcmVapidKey ? { fcmVapidKey: meta.fcmVapidKey.trim().slice(0, 200) } : {}),
       updatedByUid: fbUser.uid,
       updatedAt: serverTimestamp(),
@@ -1307,17 +1327,41 @@ export function subscribeToCloudState(
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data();
+        const rawFeatures =
+          data.features && typeof data.features === 'object'
+            ? (data.features as Record<string, unknown>)
+            : null;
         callbacks.onSiteMeta({
-          version: String(data.version || '2.4.0'),
+          version: String(data.version || '2.6.0'),
+          channel: data.channel === 'beta' ? 'beta' : 'stable',
+          releaseNotes: Array.isArray(data.releaseNotes)
+            ? data.releaseNotes.filter((n): n is string => typeof n === 'string')
+            : undefined,
+          updatedAt:
+            typeof data.updatedAtMs === 'number' && Number.isFinite(data.updatedAtMs)
+              ? data.updatedAtMs
+              : toMillis(data.updatedAt, 0),
           announcementBanner: String(data.announcementBanner || ''),
           maintenanceMode: Boolean(data.maintenanceMode),
           realUsersOnly: Boolean(data.realUsersOnly),
           videoRules: {
-            maxVideoSizeMB: Number(data.maxVideoSizeMB || 25),
-            maxReelDurationSec: Number(data.maxReelDurationSec || 60),
+            maxVideoSizeMB: Number(data.maxVideoSizeMB || 50),
+            maxReelDurationSec: Number(data.maxReelDurationSec || 90),
             allowVideoReels:
               typeof data.allowVideoReels === 'boolean' ? data.allowVideoReels : true,
           },
+          ...(rawFeatures
+            ? {
+                features: {
+                  showSuggestions: rawFeatures.showSuggestions !== false,
+                  enableTextPosts: rawFeatures.enableTextPosts !== false,
+                  enableStoryMusic: rawFeatures.enableStoryMusic !== false,
+                  enableStoryTemplates: rawFeatures.enableStoryTemplates !== false,
+                  enableCalls: rawFeatures.enableCalls !== false,
+                  showVersionBadge: rawFeatures.showVersionBadge !== false,
+                },
+              }
+            : {}),
           fcmVapidKey:
             typeof data.fcmVapidKey === 'string' && data.fcmVapidKey.trim()
               ? data.fcmVapidKey.trim()

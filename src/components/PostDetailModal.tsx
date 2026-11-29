@@ -27,6 +27,7 @@ export function PostDetailModal() {
     currentUser,
     getUserById,
     toggleLikePost,
+    pendingLikePostIds,
     toggleSavePost,
     addComment,
     toggleLikeComment,
@@ -69,6 +70,7 @@ export function PostDetailModal() {
   if (!post || !author) return null;
 
   const isLiked = post.likes.includes(currentUser.id);
+  const isLikePending = pendingLikePostIds.includes(post.id);
   const isSaved = post.savedBy.includes(currentUser.id);
   const isOwn = post.authorId === currentUser.id;
 
@@ -353,7 +355,10 @@ export function PostDetailModal() {
                   type="button"
                   onClick={() => toggleLikePost(post.id)}
                   aria-label="Curtir"
-                  className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                  aria-busy={isLikePending}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-transform hover:bg-zinc-100 active:scale-90 dark:hover:bg-zinc-900 ${
+                    isLikePending ? 'scale-105 opacity-80' : ''
+                  }`}
                 >
                   <Heart
                     className={`h-5 w-5 ${

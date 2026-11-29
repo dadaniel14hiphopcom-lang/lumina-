@@ -53,12 +53,25 @@ export interface InviteRecord {
   acceptedByUserId?: string;
 }
 
+export interface SiteFeaturesConfig {
+  showSuggestions: boolean;
+  enableTextPosts: boolean;
+  enableStoryMusic: boolean;
+  enableStoryTemplates: boolean;
+  enableCalls: boolean;
+  showVersionBadge: boolean;
+}
+
 export interface SiteMeta {
   version: string;
+  channel?: 'stable' | 'beta';
+  releaseNotes?: string[];
+  updatedAt?: number;
   announcementBanner: string;
   maintenanceMode: boolean;
   realUsersOnly: boolean;
   videoRules: VideoRulesConfig;
+  features?: SiteFeaturesConfig;
   fcmVapidKey?: string;
 }
 
@@ -203,6 +216,7 @@ export interface DirectMessage {
   callType?: CallType;
   callStatus?: 'completed' | 'missed' | 'rejected';
   callDurationSec?: number;
+  deliveryStatus?: 'sending' | 'sent' | 'error';
   createdAt: number;
 }
 

@@ -243,18 +243,35 @@ service cloud.firestore {
         'allowVideoReels', 'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'scope', 'version', 'announcementBanner', 'maintenanceMode',
-        'realUsersOnly', 'maxVideoSizeMB', 'maxReelDurationSec',
-        'allowVideoReels', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
+        'scope', 'version', 'channel', 'releaseNotes', 'updatedAtMs',
+        'announcementBanner', 'maintenanceMode', 'realUsersOnly',
+        'maxVideoSizeMB', 'maxReelDurationSec', 'allowVideoReels',
+        'features', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.scope == 'public' &&
       data.version is string && data.version.size() <= 32 &&
+      (!('channel' in data) || data.channel in ['stable', 'beta']) &&
+      (!('releaseNotes' in data) || (data.releaseNotes is list && data.releaseNotes.size() <= 20 && (data.releaseNotes.size() == 0 || data.releaseNotes[0] is string))) &&
+      (!('updatedAtMs' in data) || (data.updatedAtMs is number && data.updatedAtMs >= 0)) &&
       data.announcementBanner is string && data.announcementBanner.size() <= 240 &&
       data.maintenanceMode is bool &&
       data.realUsersOnly is bool &&
       data.maxVideoSizeMB is number && data.maxVideoSizeMB >= 1 && data.maxVideoSizeMB <= 250 &&
       data.maxReelDurationSec is number && data.maxReelDurationSec >= 5 && data.maxReelDurationSec <= 300 &&
       data.allowVideoReels is bool &&
+      (!('features' in data) || (
+        data.features is map &&
+        data.features.keys().hasOnly([
+          'showSuggestions', 'enableTextPosts', 'enableStoryMusic',
+          'enableStoryTemplates', 'enableCalls', 'showVersionBadge'
+        ]) &&
+        (!('showSuggestions' in data.features) || data.features.showSuggestions is bool) &&
+        (!('enableTextPosts' in data.features) || data.features.enableTextPosts is bool) &&
+        (!('enableStoryMusic' in data.features) || data.features.enableStoryMusic is bool) &&
+        (!('enableStoryTemplates' in data.features) || data.features.enableStoryTemplates is bool) &&
+        (!('enableCalls' in data.features) || data.features.enableCalls is bool) &&
+        (!('showVersionBadge' in data.features) || data.features.showVersionBadge is bool)
+      )) &&
       (!('fcmVapidKey' in data) || (data.fcmVapidKey is string && data.fcmVapidKey.size() <= 200)) &&
       isValidId(data.updatedByUid) &&
       data.createdAt is timestamp &&

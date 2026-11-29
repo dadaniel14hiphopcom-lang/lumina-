@@ -9,6 +9,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Sparkles,
   X,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
@@ -34,9 +35,11 @@ export function RightSidebar() {
     openAuthModal,
     isAuthenticated,
     logout,
+    siteMeta,
   } = useSocial();
 
   const [switchModalOpen, setSwitchModalOpen] = useState(false);
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [modalTab, setModalTab] = useState<'switch' | 'login'>('login');
 
   const [loginId, setLoginId] = useState('');
@@ -285,7 +288,9 @@ export function RightSidebar() {
         )}
 
         {/* Suggestions */}
-        <SuggestedUsers excludeIds={trendingIdSet} limit={5} />
+        {siteMeta.features?.showSuggestions !== false && (
+          <SuggestedUsers excludeIds={trendingIdSet} limit={5} />
+        )}
 
         {/* Quiet Footer Links */}
         <footer className="border-t border-zinc-200/80 pt-4 text-xs leading-relaxed text-zinc-400 dark:border-zinc-800/80 dark:text-zinc-500">
@@ -334,7 +339,18 @@ export function RightSidebar() {
               Restaurar feed inicial
             </button>
           </div>
-          <p className="mt-2">© 2026 Lumina</p>
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span>© 2026 Lumina</span>
+            {siteMeta.features?.showVersionBadge !== false && (
+              <button
+                type="button"
+                onClick={() => setChangelogOpen(true)}
+                className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-200 hover:text-zinc-900 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                Lumina v{siteMeta.version}
+              </button>
+            )}
+          </div>
         </footer>
       </div>
 
@@ -575,6 +591,65 @@ export function RightSidebar() {
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Version Changelog Modal */}
+      {changelogOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Notas da versão"
+          onClick={() => setChangelogOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-800 dark:bg-zinc-950"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-3 dark:border-zinc-900">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-sky-500" />
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                    Lumina v{siteMeta.version}
+                  </h3>
+                </div>
+                <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Canal {siteMeta.channel === 'beta' ? 'Beta' : 'Estável'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChangelogOpen(false)}
+                aria-label="Fechar notas da versão"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900 dark:hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {siteMeta.announcementBanner.trim().length > 0 && (
+              <p className="mt-3 rounded-xl bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+                {siteMeta.announcementBanner}
+              </p>
+            )}
+
+            <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1">
+              {(siteMeta.releaseNotes && siteMeta.releaseNotes.length > 0
+                ? siteMeta.releaseNotes
+                : ['Atualização de estabilidade e melhorias gerais na plataforma.']
+              ).map((note, idx) => (
+                <div
+                  key={`${idx}_${note.slice(0, 12)}`}
+                  className="flex items-start gap-2 text-xs leading-relaxed text-zinc-700 dark:text-zinc-300"
+                >
+                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" />
+                  <span>{note}</span>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

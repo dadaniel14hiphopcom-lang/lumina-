@@ -111,6 +111,7 @@ import {
   NotificationItem,
   Post,
   PostCategory,
+  SiteFeaturesConfig,
   SiteMeta,
   StoryItem,
   TextPostStyle,
@@ -118,6 +119,14 @@ import {
   VideoRulesConfig,
   WebPushPreferences,
 } from '../types';
+import {
+  compareSemver,
+  LUMINA_260_ANNOUNCEMENT_BANNER,
+  LUMINA_260_RELEASE_NOTES,
+  LUMINA_CURRENT_RELEASE_VERSION,
+  mergeSiteMetaPreservingFields,
+  shouldAcceptSiteMeta,
+} from '../utils/siteVersion';
 import {
   SEED_NOTIFICATIONS,
   SEED_POSTS,
@@ -439,17 +448,41 @@ function saveLocalCredentials(records: LocalUserCredential[]): void {
 }
 
 export const DEFAULT_VIDEO_RULES: VideoRulesConfig = {
-  maxVideoSizeMB: 25,
-  maxReelDurationSec: 60,
+  maxVideoSizeMB: 50,
+  maxReelDurationSec: 90,
   allowVideoReels: true,
 };
 
+export const DEFAULT_SITE_FEATURES: SiteFeaturesConfig = {
+  showSuggestions: true,
+  enableTextPosts: true,
+  enableStoryMusic: true,
+  enableStoryTemplates: true,
+  enableCalls: true,
+  showVersionBadge: true,
+};
+
+function normalizeSiteFeatures(raw?: Partial<SiteFeaturesConfig>): SiteFeaturesConfig {
+  return {
+    showSuggestions: raw?.showSuggestions !== false,
+    enableTextPosts: raw?.enableTextPosts !== false,
+    enableStoryMusic: raw?.enableStoryMusic !== false,
+    enableStoryTemplates: raw?.enableStoryTemplates !== false,
+    enableCalls: raw?.enableCalls !== false,
+    showVersionBadge: raw?.showVersionBadge !== false,
+  };
+}
+
 const DEFAULT_SITE_META: SiteMeta = {
-  version: '2.4.0',
-  announcementBanner: '',
+  version: LUMINA_CURRENT_RELEASE_VERSION,
+  channel: 'stable',
+  releaseNotes: LUMINA_260_RELEASE_NOTES,
+  updatedAt: 0,
+  announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
   maintenanceMode: false,
   realUsersOnly: true,
   videoRules: DEFAULT_VIDEO_RULES,
+  features: DEFAULT_SITE_FEATURES,
   fcmVapidKey: '',
 };
 
@@ -746,6 +779,7 @@ interface SocialContextValue {
 
   toggleFollow: (targetUserId: string) => void;
   toggleLikePost: (postId: string) => void;
+  pendingLikePostIds: string[];
   toggleSavePost: (postId: string) => void;
   addComment: (postId: string, text: string, parentCommentId?: string) => void;
   toggleLikeComment: (postId: string, commentId: string) => void;
@@ -806,6 +840,7 @@ interface SocialContextValue {
       callDurationSec?: number;
     }
   ) => void;
+  retrySendMessage: (threadId: string, messageId: string) => void;
   markThreadRead: (threadId: string) => void;
   reactToMessage: (threadId: string, messageId: string, emoji: string) => void;
   typingByUserId: Record<string, number>;
@@ -1028,7 +1063,13 @@ function mergeThreadsSmart(
     base: DirectThread['messages'][number] | undefined,
     inc: DirectThread['messages'][number]
   ): DirectThread['messages'][number] => {
-    if (!base) return inc;
+    const incomingStatus =
+      inc.deliveryStatus === 'sending' || inc.deliveryStatus === 'error'
+        ? inc.deliveryStatus
+        : 'sent';
+    if (!base) {
+      return { ...inc, deliveryStatus: incomingStatus };
+    }
     const mergedReadBy = Array.from(
       new Set([...(base.readBy || []), ...(inc.readBy || [])])
     );
@@ -1040,9 +1081,16 @@ function mergeThreadsSmart(
       typeof base.seenAt === 'number' || typeof inc.seenAt === 'number'
         ? Math.max(base.seenAt || 0, inc.seenAt || 0)
         : undefined;
+    const resolvedStatus =
+      inc.deliveryStatus === 'sending' || inc.deliveryStatus === 'error'
+        ? base.deliveryStatus === 'sent'
+          ? 'sent'
+          : inc.deliveryStatus
+        : 'sent';
     return {
       ...base,
       ...inc,
+      deliveryStatus: resolvedStatus,
       readBy: mergedReadBy.length > 0 ? mergedReadBy : undefined,
       reactions:
         mergedReactions && Object.keys(mergedReactions).length > 0
@@ -1265,6 +1313,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const readNotifIdsRef = useRef<Set<string>>(loadReadNotifIds());
   const [typingByUserId, setTypingByUserId] = useState<Record<string, number>>({});
   const lastTypingEmitRef = useRef<Record<string, number>>({});
+  const [pendingLikePostIds, setPendingLikePostIds] = useState<string[]>([]);
   const [chatPrefs, setChatPrefs] = useState<ChatPrefsStore>(loadChatPrefs);
   const chatPrefsRef = useRef(chatPrefs);
   chatPrefsRef.current = chatPrefs;
@@ -1322,9 +1371,73 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     return combined;
   };
 
+  const applySiteMetaIfFresher = (
+    incoming: Partial<SiteMeta> & { version?: string },
+    options?: { force?: boolean; mirrorLocal?: boolean }
+  ): boolean => {
+    const current = siteMetaRef.current;
+    if (!options?.force && !shouldAcceptSiteMeta(current, incoming)) {
+      if (
+        typeof incoming.fcmVapidKey === 'string' &&
+        incoming.fcmVapidKey.trim() &&
+        incoming.fcmVapidKey.trim() !== (current.fcmVapidKey || '').trim()
+      ) {
+        const updatedWithVapid: SiteMeta = {
+          ...current,
+          fcmVapidKey: incoming.fcmVapidKey.trim(),
+        };
+        siteMetaRef.current = updatedWithVapid;
+        setSiteMeta(updatedWithVapid);
+        setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
+      }
+      return false;
+    }
+
+    const nextMeta = mergeSiteMetaPreservingFields(current, incoming);
+    siteMetaRef.current = nextMeta;
+    setSiteMeta(nextMeta);
+    if (nextMeta.fcmVapidKey?.trim()) {
+      setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
+    }
+
+    if (options?.mirrorLocal !== false) {
+      try {
+        const rawLocal = localStorage.getItem('lumina_admin_local_state_v1');
+        if (rawLocal) {
+          const parsedLocal = JSON.parse(rawLocal) as Record<string, unknown>;
+          const prevSite =
+            parsedLocal.site && typeof parsedLocal.site === 'object'
+              ? (parsedLocal.site as Record<string, unknown>)
+              : {};
+          localStorage.setItem(
+            'lumina_admin_local_state_v1',
+            JSON.stringify({
+              ...parsedLocal,
+              site: {
+                ...prevSite,
+                version: nextMeta.version,
+                channel: nextMeta.channel || 'stable',
+                announcementBanner: nextMeta.announcementBanner,
+                maintenanceMode: nextMeta.maintenanceMode,
+                realUsersOnly: nextMeta.realUsersOnly,
+                updatedAt: nextMeta.updatedAt,
+                videoRules: nextMeta.videoRules,
+                features: nextMeta.features,
+              },
+            })
+          );
+        }
+      } catch {
+        // Ignore local cache mirror errors
+      }
+    }
+    return true;
+  };
+
   const refreshSiteMeta = async () => {
+    let loadedFromServer = false;
     try {
-      const res = await fetch('/api/site/meta');
+      const res = await fetch('/api/site/meta', { cache: 'no-store' });
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
         setServerSyncAvailable(true);
@@ -1335,59 +1448,84 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           setRuntimePublicSupabaseConfig(data.supabase);
         }
         if (data && typeof data.version === 'string') {
-          setSiteMeta({
+          const nextMeta: SiteMeta = {
             version: data.version,
+            channel: data.channel === 'beta' ? 'beta' : 'stable',
+            releaseNotes: Array.isArray(data.releaseNotes)
+              ? data.releaseNotes.filter((n): n is string => typeof n === 'string')
+              : [],
+            updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
             announcementBanner: data.announcementBanner || '',
             maintenanceMode: Boolean(data.maintenanceMode),
             realUsersOnly: Boolean(data.realUsersOnly),
             videoRules: normalizeVideoRules(data.videoRules),
+            features: normalizeSiteFeatures(data.features),
             fcmVapidKey: typeof data.fcmVapidKey === 'string' ? data.fcmVapidKey : '',
-          });
-          if (typeof data.fcmVapidKey === 'string' && data.fcmVapidKey.trim()) {
-            setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
-          }
-          return;
+          };
+          loadedFromServer = true;
+          applySiteMetaIfFresher(nextMeta, { mirrorLocal: true });
         }
       }
     } catch {
       // Fallback to local admin state on static hosting
     } finally {
-      try {
-        const raw = localStorage.getItem('lumina_admin_local_state_v1');
-        if (raw) {
-          const parsed = JSON.parse(raw) as {
-            site?: Partial<SiteMeta>;
-            supabase?: Partial<BrowserSupabaseConfig>;
-            fcm?: { vapidKey?: string };
-          };
-          if (parsed?.supabase) {
-            setRuntimePublicSupabaseConfig(parsed.supabase);
+      if (!loadedFromServer) {
+        try {
+          const raw = localStorage.getItem('lumina_admin_local_state_v1');
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              site?: Partial<SiteMeta>;
+              supabase?: Partial<BrowserSupabaseConfig>;
+              fcm?: { vapidKey?: string };
+            };
+            if (parsed?.supabase) {
+              setRuntimePublicSupabaseConfig(parsed.supabase);
+            }
+            const localVapid =
+              (typeof parsed?.fcm?.vapidKey === 'string' ? parsed.fcm.vapidKey.trim() : '') ||
+              (typeof parsed?.site?.fcmVapidKey === 'string' ? parsed.site.fcmVapidKey.trim() : '');
+            if (localVapid) {
+              applySiteMetaIfFresher(
+                { version: siteMetaRef.current.version, fcmVapidKey: localVapid },
+                { mirrorLocal: false }
+              );
+            }
+            if (parsed?.site) {
+              const cur = siteMetaRef.current;
+              const candidate: Partial<SiteMeta> & { version?: string } = {
+                version: typeof parsed.site.version === 'string' ? parsed.site.version : cur.version,
+                channel: parsed.site.channel === 'beta' ? 'beta' : cur.channel || 'stable',
+                releaseNotes: Array.isArray(parsed.site.releaseNotes)
+                  ? parsed.site.releaseNotes
+                  : cur.releaseNotes,
+                updatedAt:
+                  typeof parsed.site.updatedAt === 'number' ? parsed.site.updatedAt : cur.updatedAt,
+                announcementBanner:
+                  typeof parsed.site.announcementBanner === 'string'
+                    ? parsed.site.announcementBanner
+                    : cur.announcementBanner,
+                maintenanceMode:
+                  typeof parsed.site.maintenanceMode === 'boolean'
+                    ? parsed.site.maintenanceMode
+                    : cur.maintenanceMode,
+                realUsersOnly:
+                  typeof parsed.site.realUsersOnly === 'boolean'
+                    ? parsed.site.realUsersOnly
+                    : cur.realUsersOnly,
+                videoRules: parsed.site.videoRules
+                  ? normalizeVideoRules(parsed.site.videoRules)
+                  : cur.videoRules,
+                features: parsed.site.features
+                  ? normalizeSiteFeatures(parsed.site.features)
+                  : cur.features,
+                fcmVapidKey: localVapid || cur.fcmVapidKey || '',
+              };
+              applySiteMetaIfFresher(candidate, { mirrorLocal: false });
+            }
           }
-          const localVapid =
-            (typeof parsed?.fcm?.vapidKey === 'string' ? parsed.fcm.vapidKey.trim() : '') ||
-            (typeof parsed?.site?.fcmVapidKey === 'string' ? parsed.site.fcmVapidKey.trim() : '');
-          if (parsed?.site || localVapid) {
-            setSiteMeta((prev) => ({
-              version: typeof parsed.site?.version === 'string' ? parsed.site.version : prev.version,
-              announcementBanner:
-                typeof parsed.site?.announcementBanner === 'string'
-                  ? parsed.site.announcementBanner
-                  : prev.announcementBanner,
-              maintenanceMode:
-                typeof parsed.site?.maintenanceMode === 'boolean'
-                  ? parsed.site.maintenanceMode
-                  : prev.maintenanceMode,
-              realUsersOnly:
-                typeof parsed.site?.realUsersOnly === 'boolean'
-                  ? parsed.site.realUsersOnly
-                  : prev.realUsersOnly,
-              videoRules: normalizeVideoRules(parsed.site?.videoRules || prev.videoRules),
-              fcmVapidKey: localVapid || prev.fcmVapidKey || '',
-            }));
-          }
+        } catch {
+          // Ignore storage error
         }
-      } catch {
-        // Ignore storage error
       }
       setSiteMetaReady(true);
       setRuntimeConfigVersion((v) => v + 1);
@@ -1876,7 +2014,17 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           }));
         },
         onSiteMeta: (cloudMeta) => {
-          setSiteMeta(cloudMeta);
+          if (compareSemver(siteMetaRef.current.version, cloudMeta.version) > 0) {
+            if (
+              auth.currentUser &&
+              auth.currentUser.emailVerified &&
+              isExclusiveAdminUser(auth.currentUser)
+            ) {
+              void syncSiteMetaToCloud(siteMetaRef.current, auth.currentUser).catch(() => {});
+            }
+            return;
+          }
+          applySiteMetaIfFresher(cloudMeta, { mirrorLocal: true });
         },
       });
 
@@ -2371,7 +2519,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Node server + Supabase cross-device sync (parallelized for lower latency)
+  // Node server + Supabase cross-device sync (decoupled so fast Node updates never block on Supabase)
   useEffect(() => {
     let active = true;
     const pullServerState = async () => {
@@ -2385,10 +2533,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
       const nodePromise = (async () => {
         try {
-          const res = await fetch(`/api/social/state${qs}`);
+          const res = await fetch(`/api/social/state${qs}`, { cache: 'no-store' });
           const ct = res.headers.get('content-type') || '';
-          if (!res.ok || !ct.includes('application/json')) return null;
-          return (await res.json()) as {
+          if (!res.ok || !ct.includes('application/json')) return;
+          const nodeData = (await res.json()) as {
             ok?: boolean;
             state?: {
               updatedAt?: number;
@@ -2400,142 +2548,146 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
               userFlagOverrides?: AdminUserFlagOverrideMap;
             } | null;
           };
+          if (!active || !nodeData?.ok) return;
+          setServerSyncAvailable(true);
+          const remote = nodeData.state;
+          if (remote?.userFlagOverrides && typeof remote.userFlagOverrides === 'object') {
+            serverAdminFlagsRef.current = remote.userFlagOverrides;
+          }
+          if (remote && Array.isArray(remote.users) && Array.isArray(remote.posts)) {
+            const isNewerTimestamp =
+              !remote.updatedAt || remote.updatedAt > lastServerUpdatedAtRef.current;
+            const hasUnseenUsers = remote.users.some(
+              (ru) =>
+                !usersRef.current.some(
+                  (lu) =>
+                    lu.id === ru.id ||
+                    (!ru.isDemoSeed &&
+                      !lu.isDemoSeed &&
+                      lu.username.toLowerCase() === ru.username.toLowerCase())
+                )
+            );
+            const hasUnseenPosts = remote.posts.some(
+              (rp) => !postsRef.current.some((lp) => lp.id === rp.id)
+            );
+            const hasUnseenNotifications =
+              Array.isArray(remote.notifications) &&
+              remote.notifications.some(
+                (rn) => rn?.id && !notificationsRef.current.some((ln) => ln.id === rn.id)
+              );
+            if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts || hasUnseenNotifications) {
+              if (remote.updatedAt) {
+                lastServerUpdatedAtRef.current = Math.max(
+                  lastServerUpdatedAtRef.current,
+                  remote.updatedAt
+                );
+              }
+              const activeFlags = getActiveAdminFlagOverrides();
+              void upsertCachedProfiles(remote.users.filter((u) => !u.isDemoSeed));
+              skipNextServerPushRef.current = true;
+              skipNextStateBroadcastRef.current = true;
+              setState((prev) => {
+                const me = prev.users.find((u) => u.id === prev.currentUserId);
+                const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
+                return {
+                  ...prev,
+                  users: mergeUsersSmart(prev.users, remote.users!, activeFlags),
+                  posts: mergeRecordsById(prev.posts, remote.posts!).sort(
+                    (a, b) => b.createdAt - a.createdAt
+                  ),
+                  stories: Array.isArray(remote.stories)
+                    ? mergeRecordsById(prev.stories, remote.stories).sort(
+                        (a, b) => b.createdAt - a.createdAt
+                      )
+                    : prev.stories,
+                  threads: Array.isArray(remote.threads)
+                    ? mergeThreadsSmart(
+                        prev.threads,
+                        remote.threads,
+                        myIds,
+                        threadReadWatermarkRef.current
+                      )
+                    : prev.threads,
+                  notifications: Array.isArray(remote.notifications)
+                    ? mergeNotificationsSmart(
+                        prev.notifications,
+                        remote.notifications,
+                        readNotifIdsRef.current
+                      )
+                    : prev.notifications,
+                };
+              });
+            }
+          }
         } catch {
-          return null;
+          // Non-fatal Node poll error
         }
       })();
 
       const sbPromise =
         sbConfig.autoSyncUsers && sbConfig.anonKey
           ? Promise.all([
-              fetchPublicUsersFromSupabaseBrowser(sbConfig),
-              fetchPublicPostsFromSupabaseBrowser(sbConfig),
-              fetchPublicStoriesFromSupabaseBrowser(sbConfig),
+              fetchPublicUsersFromSupabaseBrowser(sbConfig).catch(() => [] as UserProfile[]),
+              fetchPublicPostsFromSupabaseBrowser(sbConfig).catch(() => [] as Post[]),
+              fetchPublicStoriesFromSupabaseBrowser(sbConfig).catch(() => [] as StoryItem[]),
               activeIds.length > 0
-                ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds)
+                ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds).catch(
+                    () => [] as DirectThread[]
+                  )
                 : Promise.resolve([] as DirectThread[]),
             ])
-          : Promise.resolve(null);
+              .then(([sbUsers, sbPosts, sbStories, sbThreads]) => {
+                if (!active) return;
+                if (
+                  sbUsers.length > 0 ||
+                  sbPosts.length > 0 ||
+                  sbStories.length > 0 ||
+                  sbThreads.length > 0
+                ) {
+                  const activeFlags = getActiveAdminFlagOverrides();
+                  if (sbUsers.length > 0) {
+                    void upsertCachedProfiles(sbUsers.filter((u) => !u.isDemoSeed));
+                  }
+                  skipNextServerPushRef.current = true;
+                  skipNextStateBroadcastRef.current = true;
+                  setState((prev) => {
+                    const me = prev.users.find((u) => u.id === prev.currentUserId);
+                    const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
+                    return {
+                      ...prev,
+                      users:
+                        sbUsers.length > 0
+                          ? mergeUsersSmart(prev.users, sbUsers, activeFlags)
+                          : prev.users,
+                      posts:
+                        sbPosts.length > 0
+                          ? mergeRecordsById(prev.posts, sbPosts).sort(
+                              (a, b) => b.createdAt - a.createdAt
+                            )
+                          : prev.posts,
+                      stories:
+                        sbStories.length > 0
+                          ? mergeRecordsById(prev.stories, sbStories).sort(
+                              (a, b) => b.createdAt - a.createdAt
+                            )
+                          : prev.stories,
+                      threads:
+                        sbThreads.length > 0
+                          ? mergeThreadsSmart(
+                              prev.threads,
+                              sbThreads,
+                              myIds,
+                              threadReadWatermarkRef.current
+                            )
+                          : prev.threads,
+                    };
+                  });
+                }
+              })
+              .catch(() => {})
+          : Promise.resolve();
 
-      const [nodeData, sbData] = await Promise.all([nodePromise, sbPromise]);
-      if (!active) return;
-
-      if (nodeData?.ok) {
-        setServerSyncAvailable(true);
-        const remote = nodeData.state;
-        if (remote?.userFlagOverrides && typeof remote.userFlagOverrides === 'object') {
-          serverAdminFlagsRef.current = remote.userFlagOverrides;
-        }
-        if (remote && Array.isArray(remote.users) && Array.isArray(remote.posts)) {
-          const isNewerTimestamp =
-            !remote.updatedAt || remote.updatedAt > lastServerUpdatedAtRef.current;
-          const hasUnseenUsers = remote.users.some(
-            (ru) =>
-              !usersRef.current.some(
-                (lu) =>
-                  lu.id === ru.id ||
-                  (!ru.isDemoSeed &&
-                    !lu.isDemoSeed &&
-                    lu.username.toLowerCase() === ru.username.toLowerCase())
-              )
-          );
-          const hasUnseenPosts = remote.posts.some(
-            (rp) => !postsRef.current.some((lp) => lp.id === rp.id)
-          );
-          const hasUnseenNotifications =
-            Array.isArray(remote.notifications) &&
-            remote.notifications.some(
-              (rn) => rn?.id && !notificationsRef.current.some((ln) => ln.id === rn.id)
-            );
-          if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts || hasUnseenNotifications) {
-            if (remote.updatedAt) {
-              lastServerUpdatedAtRef.current = Math.max(
-                lastServerUpdatedAtRef.current,
-                remote.updatedAt
-              );
-            }
-            const activeFlags = getActiveAdminFlagOverrides();
-            void upsertCachedProfiles(remote.users.filter((u) => !u.isDemoSeed));
-            skipNextServerPushRef.current = true;
-            skipNextStateBroadcastRef.current = true;
-            setState((prev) => {
-              const me = prev.users.find((u) => u.id === prev.currentUserId);
-              const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
-              return {
-                ...prev,
-                users: mergeUsersSmart(prev.users, remote.users!, activeFlags),
-                posts: mergeRecordsById(prev.posts, remote.posts!).sort(
-                  (a, b) => b.createdAt - a.createdAt
-                ),
-                stories: Array.isArray(remote.stories)
-                  ? mergeRecordsById(prev.stories, remote.stories).sort(
-                      (a, b) => b.createdAt - a.createdAt
-                    )
-                  : prev.stories,
-                threads: Array.isArray(remote.threads)
-                  ? mergeThreadsSmart(
-                      prev.threads,
-                      remote.threads,
-                      myIds,
-                      threadReadWatermarkRef.current
-                    )
-                  : prev.threads,
-                notifications: Array.isArray(remote.notifications)
-                  ? mergeNotificationsSmart(
-                      prev.notifications,
-                      remote.notifications,
-                      readNotifIdsRef.current
-                    )
-                  : prev.notifications,
-              };
-            });
-          }
-        }
-      }
-
-      if (active && sbData) {
-        const [sbUsers, sbPosts, sbStories, sbThreads] = sbData;
-        if (
-          sbUsers.length > 0 ||
-          sbPosts.length > 0 ||
-          sbStories.length > 0 ||
-          sbThreads.length > 0
-        ) {
-          const activeFlags = getActiveAdminFlagOverrides();
-          if (sbUsers.length > 0) {
-            void upsertCachedProfiles(sbUsers.filter((u) => !u.isDemoSeed));
-          }
-          skipNextServerPushRef.current = true;
-          skipNextStateBroadcastRef.current = true;
-          setState((prev) => {
-            const me = prev.users.find((u) => u.id === prev.currentUserId);
-            const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
-            return {
-              ...prev,
-              users: sbUsers.length > 0 ? mergeUsersSmart(prev.users, sbUsers, activeFlags) : prev.users,
-              posts:
-                sbPosts.length > 0
-                  ? mergeRecordsById(prev.posts, sbPosts).sort((a, b) => b.createdAt - a.createdAt)
-                  : prev.posts,
-              stories:
-                sbStories.length > 0
-                  ? mergeRecordsById(prev.stories, sbStories).sort(
-                      (a, b) => b.createdAt - a.createdAt
-                    )
-                  : prev.stories,
-              threads:
-                sbThreads.length > 0
-                  ? mergeThreadsSmart(
-                      prev.threads,
-                      sbThreads,
-                      myIds,
-                      threadReadWatermarkRef.current
-                    )
-                  : prev.threads,
-            };
-          });
-        }
-      }
+      await Promise.allSettled([nodePromise, sbPromise]);
     };
     pullServerStateNowRef.current = pullServerState;
     void pullServerState();
@@ -2549,7 +2701,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     };
   }, [runtimeConfigVersion, state.currentUserId, state.isAuthenticated]);
 
-  // Fast lightweight Messenger sync loop (messages + read receipts + live typing indicator)
+  // Fast decoupled Messenger sync loop (messages + read receipts + live typing indicator)
   useEffect(() => {
     if (!state.isAuthenticated) return;
     const activeUser = usersRef.current.find((u) => u.id === currentUserIdRef.current);
@@ -2558,67 +2710,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (activeIds.length === 0) return;
 
     let active = true;
-    const intervalMs = activeNav === 'messages' ? 1800 : 5000;
+    const intervalMs = activeNav === 'messages' ? 900 : 4000;
 
-    const pullMessagesAndTyping = async () => {
-      const qs = `?userIds=${encodeURIComponent(activeIds.join(','))}`;
-      const sbConfig = getBrowserSupabaseConfig();
-
-      const [nodeMsgsRes, typingRes, sbThreads] = await Promise.all([
-        fetch(`/api/social/messages${qs}`)
-          .then(async (r) => {
-            if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return null;
-            return (await r.json()) as { ok?: boolean; threads?: DirectThread[] };
-          })
-          .catch(() => null),
-        activeNav === 'messages'
-          ? fetch(`/api/social/typing${qs}`)
-              .then(async (r) => {
-                if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return null;
-                return (await r.json()) as { ok?: boolean; typingFromIds?: string[] };
-              })
-              .catch(() => null)
-          : Promise.resolve(null),
-        !serverSyncAvailable && sbConfig.anonKey
-          ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds).catch(() => [] as DirectThread[])
-          : Promise.resolve([] as DirectThread[]),
-      ]);
-
-      if (!active) return;
-
-      if (typingRes?.ok && Array.isArray(typingRes.typingFromIds)) {
-        const now = Date.now();
-        setTypingByUserId((prev) => {
-          const next: Record<string, number> = {};
-          for (const [k, ts] of Object.entries(prev)) {
-            // Preserve recent WS/BroadcastChannel typing signals briefly so poll lag doesn't flicker
-            if (now - ts < 1600 && !isUserBlocked(k)) {
-              next[k] = ts;
-            }
-          }
-          for (const id of typingRes.typingFromIds!) {
-            if (!isUserBlocked(id)) {
-              next[id] = now;
-            }
-          }
-          const prevKeys = Object.keys(prev);
-          const nextKeys = Object.keys(next);
-          if (
-            prevKeys.length === nextKeys.length &&
-            nextKeys.every((k) => prev[k] !== undefined && now - prev[k] < 900)
-          ) {
-            return prev;
-          }
-          return next;
-        });
-      }
-
-      const incomingThreads = [
-        ...(Array.isArray(nodeMsgsRes?.threads) ? nodeMsgsRes!.threads : []),
-        ...sbThreads,
-      ];
-      if (incomingThreads.length === 0) return;
-
+    const applyIncomingThreads = (incomingThreads: DirectThread[]) => {
+      if (!active || incomingThreads.length === 0) return;
       skipNextServerPushRef.current = true;
       skipNextStateBroadcastRef.current = true;
       setState((prev) => {
@@ -2635,11 +2730,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             .map((t) => {
               const last = t.messages[t.messages.length - 1];
               const lastReadLen = last?.readBy?.length || 0;
+              const statusSig = last?.deliveryStatus || 'sent';
               const reactCount = t.messages.reduce(
                 (acc, m) => acc + Object.keys(m.reactions || {}).length + (m.reaction ? 1 : 0),
                 0
               );
-              return `${t.id}:${t.messages.length}:${t.unreadBy.join(',')}:${lastReadLen}:${reactCount}`;
+              return `${t.id}:${t.messages.length}:${t.unreadBy.join(',')}:${lastReadLen}:${statusSig}:${reactCount}`;
             })
             .join('|');
         if (sig(merged) === sig(prev.threads)) {
@@ -2649,15 +2745,88 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       });
     };
 
+    const pullMessagesAndTyping = async () => {
+      const qs = `?userIds=${encodeURIComponent(activeIds.join(','))}`;
+      const sbConfig = getBrowserSupabaseConfig();
+
+      const nodeMsgsPromise = fetch(`/api/social/messages${qs}`, { cache: 'no-store' })
+        .then(async (r) => {
+          if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return;
+          const nodeMsgsRes = (await r.json()) as { ok?: boolean; threads?: DirectThread[] };
+          if (Array.isArray(nodeMsgsRes?.threads)) {
+            applyIncomingThreads(nodeMsgsRes.threads);
+          }
+        })
+        .catch(() => {});
+
+      const typingPromise =
+        activeNav === 'messages'
+          ? fetch(`/api/social/typing${qs}`, { cache: 'no-store' })
+              .then(async (r) => {
+                if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return;
+                const typingRes = (await r.json()) as { ok?: boolean; typingFromIds?: string[] };
+                if (!active || !typingRes?.ok || !Array.isArray(typingRes.typingFromIds)) return;
+                const now = Date.now();
+                setTypingByUserId((prev) => {
+                  const next: Record<string, number> = {};
+                  for (const [k, ts] of Object.entries(prev)) {
+                    if (now - ts < 1600 && !isUserBlocked(k)) {
+                      next[k] = ts;
+                    }
+                  }
+                  for (const id of typingRes.typingFromIds!) {
+                    if (!isUserBlocked(id)) {
+                      next[id] = now;
+                    }
+                  }
+                  const prevKeys = Object.keys(prev);
+                  const nextKeys = Object.keys(next);
+                  if (
+                    prevKeys.length === nextKeys.length &&
+                    nextKeys.every((k) => prev[k] !== undefined && now - prev[k] < 900)
+                  ) {
+                    return prev;
+                  }
+                  return next;
+                });
+              })
+              .catch(() => {})
+          : Promise.resolve();
+
+      const sbThreadsPromise = sbConfig.anonKey
+        ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds)
+            .then((sbThreads) => {
+              applyIncomingThreads(sbThreads);
+            })
+            .catch(() => {})
+        : Promise.resolve();
+
+      await Promise.allSettled([nodeMsgsPromise, typingPromise, sbThreadsPromise]);
+    };
+
     pullMessagesNowRef.current = pullMessagesAndTyping;
     void pullMessagesAndTyping();
     const timer = window.setInterval(() => {
       void pullMessagesAndTyping();
     }, intervalMs);
+    const onWake = () => {
+      void pullMessagesAndTyping();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullMessagesAndTyping();
+      }
+    };
+    window.addEventListener('focus', onWake);
+    window.addEventListener('online', onWake);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       active = false;
       pullMessagesNowRef.current = null;
       window.clearInterval(timer);
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [activeNav, state.isAuthenticated, state.currentUserId, firebaseUser?.uid, serverSyncAvailable, runtimeConfigVersion]);
 
@@ -3058,7 +3227,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           skipNextInvitesBroadcastRef.current = true;
           setInvites(payload.invites);
         } else if (payload.type === 'sitemeta_sync' && payload.siteMeta) {
-          setSiteMeta(payload.siteMeta);
+          applySiteMetaIfFresher(payload.siteMeta, { mirrorLocal: false });
         }
       };
     }
@@ -3734,7 +3903,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             ...parsedLocalAdmin,
             site: {
               ...prevSite,
-              version: typeof prevSite.version === 'string' ? prevSite.version : '2.4.0',
+              version:
+                typeof prevSite.version === 'string' &&
+                compareSemver(prevSite.version, LUMINA_CURRENT_RELEASE_VERSION) >= 0
+                  ? prevSite.version
+                  : LUMINA_CURRENT_RELEASE_VERSION,
               announcementBanner:
                 typeof prevSite.announcementBanner === 'string' ? prevSite.announcementBanner : '',
               maintenanceMode: Boolean(prevSite.maintenanceMode),
@@ -4821,42 +4994,50 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     })();
   };
 
-  const persistPostRemote = (post: Post) => {
-    void (async () => {
-      let serverOk = false;
-      try {
-        const res = await fetch('/api/social/posts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ post }),
-        });
-        const ct = res.headers.get('content-type') || '';
-        if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as {
-            supabaseHandled?: boolean;
-            supabaseSynced?: boolean;
-          };
-          serverOk = Boolean(data.supabaseHandled || data.supabaseSynced);
-        }
-      } catch {
-        // Static hosting fallback
+  const persistPostRemote = async (post: Post): Promise<boolean> => {
+    let nodeSaved = false;
+    let serverSbHandled = false;
+    let nodeRejected = false;
+    try {
+      const res = await fetch('/api/social/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ post }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok) {
+        nodeRejected = res.status >= 400 && ct.includes('application/json');
+      } else if (ct.includes('application/json')) {
+        nodeSaved = true;
+        const data = (await res.json()) as {
+          supabaseHandled?: boolean;
+          supabaseSynced?: boolean;
+        };
+        serverSbHandled = Boolean(data.supabaseHandled || data.supabaseSynced);
       }
-      if (!serverOk) {
-        const sbConfig = getBrowserSupabaseConfig();
-        if (sbConfig.anonKey) {
-          const ok = await upsertPostToSupabaseBrowser(sbConfig, post);
-          if (!ok) {
-            const author = usersRef.current.find(
-              (u) => !u.isDemoSeed && (u.id === post.authorId || (post.authorUid && u.uid === post.authorUid))
-            );
-            if (author) {
-              await syncUsersToSupabaseFromBrowser(sbConfig, [author]);
-              await upsertPostToSupabaseBrowser(sbConfig, post);
-            }
-          }
+    } catch {
+      // Static hosting or offline fallback
+    }
+    if (nodeRejected) return false;
+
+    const sbConfig = getBrowserSupabaseConfig();
+    if (!serverSbHandled && sbConfig.anonKey) {
+      let ok = await upsertPostToSupabaseBrowser(sbConfig, post);
+      if (!ok) {
+        const author = usersRef.current.find(
+          (u) => !u.isDemoSeed && (u.id === post.authorId || (post.authorUid && u.uid === post.authorUid))
+        );
+        if (author) {
+          await syncUsersToSupabaseFromBrowser(sbConfig, [author]);
+          ok = await upsertPostToSupabaseBrowser(sbConfig, post);
         }
       }
-    })();
+      if (!ok && !nodeSaved) return false;
+      return true;
+    }
+
+    if (serverSyncAvailable && !nodeSaved) return false;
+    return true;
   };
 
   const persistDeletePostRemote = (postId: string) => {
@@ -4924,61 +5105,97 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }).catch(() => {});
   };
 
-  const persistMessageRemote = (
+  const stripTransientMessageFields = (
+    msg: DirectThread['messages'][number]
+  ): DirectThread['messages'][number] => {
+    const clean = { ...msg };
+    delete clean.deliveryStatus;
+    return clean;
+  };
+
+  const persistMessageRemote = async (
     thread: DirectThread,
     senderId: string,
     recipientId: string,
     message: DirectThread['messages'][number]
-  ) => {
-    void (async () => {
-      let serverOk = false;
-      try {
-        const res = await fetch('/api/social/messages', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            threadId: thread.id,
-            senderId,
-            recipientId,
-            message,
-            thread,
-          }),
-        });
-        const ct = res.headers.get('content-type') || '';
-        if (res.ok && ct.includes('application/json')) {
-          const data = (await res.json()) as {
-            supabaseHandled?: boolean;
-            supabaseSynced?: boolean;
-          };
-          serverOk = Boolean(data.supabaseHandled || data.supabaseSynced);
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanMessage = stripTransientMessageFields(message);
+    const cleanThread: DirectThread = {
+      ...thread,
+      messages: thread.messages.map((m) =>
+        m.id === cleanMessage.id ? cleanMessage : stripTransientMessageFields(m)
+      ),
+    };
+    let nodeOk = false;
+    let serverSbHandled = false;
+    let serverError: string | undefined;
+    try {
+      const res = await fetch('/api/social/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          threadId: cleanThread.id,
+          senderId,
+          recipientId,
+          message: cleanMessage,
+          thread: cleanThread,
+        }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok) {
+        if (ct.includes('application/json')) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          serverError = errData.error || 'Falha ao enviar mensagem.';
+          return { ok: false, error: serverError };
         }
-      } catch {
-        // Static hosting fallback
+      } else if (ct.includes('application/json')) {
+        nodeOk = true;
+        const data = (await res.json()) as {
+          supabaseHandled?: boolean;
+          supabaseSynced?: boolean;
+        };
+        serverSbHandled = Boolean(data.supabaseHandled || data.supabaseSynced);
       }
-      if (!serverOk) {
-        const sbConfig = getBrowserSupabaseConfig();
-        if (sbConfig.anonKey) {
-          const msgPayload = {
-            threadId: thread.id,
-            senderId,
-            recipientId,
-            message,
-          };
-          const ok = await upsertDirectMessageToSupabaseBrowser(sbConfig, msgPayload);
-          if (!ok) {
-            const participants = [senderId, recipientId]
-              .map((pid) =>
-                usersRef.current.find((u) => !u.isDemoSeed && (u.id === pid || u.uid === pid))
-              )
-              .filter((u): u is UserProfile => Boolean(u));
-            if (participants.length > 0) {
-              await syncUsersToSupabaseFromBrowser(sbConfig, participants);
-              await upsertDirectMessageToSupabaseBrowser(sbConfig, msgPayload);
-            }
-          }
+    } catch {
+      // Network error or static hosting fallback
+    }
+
+    const sbConfig = getBrowserSupabaseConfig();
+    if (!serverSbHandled && sbConfig.anonKey) {
+      const msgPayload = {
+        threadId: cleanThread.id,
+        senderId,
+        recipientId,
+        message: cleanMessage,
+      };
+      let sbOk = await upsertDirectMessageToSupabaseBrowser(sbConfig, msgPayload);
+      if (!sbOk) {
+        const participants = [senderId, recipientId]
+          .map((pid) =>
+            usersRef.current.find((u) => !u.isDemoSeed && (u.id === pid || u.uid === pid))
+          )
+          .filter((u): u is UserProfile => Boolean(u));
+        if (participants.length > 0) {
+          await syncUsersToSupabaseFromBrowser(sbConfig, participants);
+          sbOk = await upsertDirectMessageToSupabaseBrowser(sbConfig, msgPayload);
         }
       }
-    })();
+      if (nodeOk || sbOk) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: serverError || 'Não foi possível salvar a mensagem no servidor.',
+      };
+    }
+
+    if (nodeOk || (!serverSyncAvailable && auth.currentUser?.emailVerified)) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: serverError || 'Sem conexão com o servidor. Toque para reenviar.',
+    };
   };
 
   const updateProfile = (
@@ -5091,26 +5308,26 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const toggleLikePost = (postId: string) => {
     if (!requireAuthForAction()) return;
     const targetPost = state.posts.find((p) => p.id === postId);
-    const alreadyLiked = targetPost?.likes.includes(currentUser.id);
-    const nextLikes = targetPost
-      ? alreadyLiked
-        ? targetPost.likes.filter((id) => id !== currentUser.id)
-        : [...targetPost.likes, currentUser.id]
-      : [];
+    if (!targetPost) return;
+    const actorId = currentUser.id;
+    const alreadyLiked = targetPost.likes.includes(actorId);
+    const nextLikes = alreadyLiked
+      ? targetPost.likes.filter((id) => id !== actorId)
+      : [...targetPost.likes, actorId];
 
-    const postAuthor = targetPost ? getUserById(targetPost.authorId) : undefined;
-    const canonicalRecipientId = postAuthor?.id || targetPost?.authorId || '';
+    const postAuthor = getUserById(targetPost.authorId);
+    const canonicalRecipientId = postAuthor?.id || targetPost.authorId || '';
     const isSelfPost =
       !canonicalRecipientId ||
-      canonicalRecipientId === currentUser.id ||
+      canonicalRecipientId === actorId ||
       (Boolean(currentUser.uid) && canonicalRecipientId === currentUser.uid);
 
     const likeNotif: NotificationItem | null =
-      !alreadyLiked && targetPost && !isSelfPost
+      !alreadyLiked && !isSelfPost
         ? {
-            id: `notif_like_${postId}_${currentUser.id}_${Date.now()}`,
+            id: `notif_like_${postId}_${actorId}_${Date.now()}`,
             recipientId: canonicalRecipientId,
-            actorId: currentUser.id,
+            actorId,
             type: 'like',
             postId,
             createdAt: Date.now(),
@@ -5118,6 +5335,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           }
         : null;
 
+    setPendingLikePostIds((prev) => (prev.includes(postId) ? prev : [...prev, postId]));
     setState((prev) => {
       const posts = prev.posts.map((p) =>
         p.id === postId ? { ...p, likes: nextLikes } : p
@@ -5148,7 +5366,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         recipientId: likeNotif.recipientId,
         recipientUid: postAuthor?.uid,
         recipientUsername: postAuthor?.username,
-        actorId: currentUser.id,
+        actorId,
         actorUid: currentUser.uid,
         actorUsername: currentUser.username,
         actorDisplayName: currentUser.displayName,
@@ -5159,13 +5377,37 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       });
     }
 
-    if (targetPost) {
-      const updatedPost = { ...targetPost, likes: nextLikes };
-      if (auth.currentUser && auth.currentUser.emailVerified) {
-        void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    const updatedPost = { ...targetPost, likes: nextLikes };
+    void (async () => {
+      try {
+        const [cloudOk, remoteOk] = await Promise.all([
+          auth.currentUser && auth.currentUser.emailVerified
+            ? updatePostInteractionInCloud(updatedPost)
+                .then(() => true)
+                .catch(() => false)
+            : Promise.resolve(true),
+          persistPostRemote(updatedPost),
+        ]);
+        if (!remoteOk && (!auth.currentUser?.emailVerified || !cloudOk)) {
+          setState((prev) => ({
+            ...prev,
+            posts: prev.posts.map((p) => {
+              if (p.id !== postId) return p;
+              const rolledLikes = alreadyLiked
+                ? Array.from(new Set([...p.likes, actorId]))
+                : p.likes.filter((id) => id !== actorId);
+              return { ...p, likes: rolledLikes };
+            }),
+            notifications: likeNotif
+              ? prev.notifications.filter((n) => n.id !== likeNotif.id)
+              : prev.notifications,
+          }));
+          showToast('Não foi possível salvar a curtida no servidor.');
+        }
+      } finally {
+        setPendingLikePostIds((prev) => prev.filter((id) => id !== postId));
       }
-      persistPostRemote(updatedPost);
-    }
+    })();
   };
 
   const toggleSavePost = (postId: string) => {
@@ -5858,6 +6100,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       ? 'Compartilhou uma publicação'
       : '';
 
+    const initialDeliveryStatus: 'sending' | 'sent' =
+      currentUser.isDemoSeed || options?.isCallLog ? 'sent' : 'sending';
+
     const newMsg: DirectThread['messages'][number] = {
       id: msgId,
       senderId: currentUser.id,
@@ -5880,6 +6125,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       callStatus: options?.callStatus,
       callDurationSec: options?.callDurationSec,
       readBy: [currentUser.id],
+      deliveryStatus: initialDeliveryStatus,
       createdAt: now,
     };
 
@@ -5933,13 +6179,62 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       };
     });
 
-    if (auth.currentUser && auth.currentUser.emailVerified) {
+    const setMessageDeliveryStatus = (
+      targetThreadId: string,
+      targetMsgId: string,
+      status: 'sending' | 'sent' | 'error'
+    ) => {
+      setState((prev) => ({
+        ...prev,
+        threads: prev.threads.map((t) =>
+          t.id === targetThreadId
+            ? {
+                ...t,
+                messages: t.messages.map((m) =>
+                  m.id === targetMsgId ? { ...m, deliveryStatus: status } : m
+                ),
+              }
+            : t
+        ),
+      }));
+    };
+
+    if (!currentUser.isDemoSeed && !options?.isCallLog) {
+      void (async () => {
+        const cleanThread: DirectThread = {
+          ...updatedThread,
+          messages: updatedThread.messages.map((m) => stripTransientMessageFields(m)),
+        };
+        const cloudPromise =
+          auth.currentUser && auth.currentUser.emailVerified
+            ? upsertThreadInCloud(
+                cleanThread,
+                [auth.currentUser.uid, resolvedRecipient?.uid || ''].filter(Boolean),
+                auth.currentUser
+              )
+                .then(() => true)
+                .catch(() => false)
+            : Promise.resolve(false);
+        const [cloudOk, remoteRes] = await Promise.all([
+          cloudPromise,
+          persistMessageRemote(updatedThread, currentUser.id, canonicalRecipientId, newMsg),
+        ]);
+        if (remoteRes.ok || (cloudOk && !remoteRes.error)) {
+          setMessageDeliveryStatus(updatedThread.id, msgId, 'sent');
+        } else {
+          setMessageDeliveryStatus(updatedThread.id, msgId, 'error');
+          showToast(remoteRes.error || 'Falha ao enviar mensagem. Toque para reenviar.');
+        }
+      })();
+    } else if (auth.currentUser && auth.currentUser.emailVerified) {
+      const cleanThread: DirectThread = {
+        ...updatedThread,
+        messages: updatedThread.messages.map((m) => stripTransientMessageFields(m)),
+      };
       const participantUids = [auth.currentUser.uid, resolvedRecipient?.uid || ''].filter(Boolean);
-      void upsertThreadInCloud(updatedThread, participantUids, auth.currentUser).catch(() => {});
+      void upsertThreadInCloud(cleanThread, participantUids, auth.currentUser).catch(() => {});
     }
-    if (!currentUser.isDemoSeed) {
-      persistMessageRemote(updatedThread, currentUser.id, canonicalRecipientId, newMsg);
-    }
+
     if (!options?.isCallLog && canonicalRecipientId !== currentUser.id) {
       void triggerServerWebPush({
         recipientId: canonicalRecipientId,
@@ -5955,6 +6250,69 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         userSessionToken: userSessionTokenRef.current || adminMemoryToken,
       });
     }
+  };
+
+  const retrySendMessage = (threadId: string, messageId: string) => {
+    const thread = state.threads.find((t) => t.id === threadId);
+    const targetMsg = thread?.messages.find((m) => m.id === messageId);
+    if (!thread || !targetMsg || targetMsg.senderId !== currentUser.id) return;
+
+    const peerId =
+      thread.participantIds.find((id) => id !== currentUser.id) || currentUser.id;
+    const resolvedPeer = getUserById(peerId);
+    const canonicalRecipientId = resolvedPeer?.id || peerId;
+
+    setState((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) =>
+        t.id === threadId
+          ? {
+              ...t,
+              messages: t.messages.map((m) =>
+                m.id === messageId ? { ...m, deliveryStatus: 'sending' } : m
+              ),
+            }
+          : t
+      ),
+    }));
+
+    void (async () => {
+      const cleanThread: DirectThread = {
+        ...thread,
+        messages: thread.messages.map((m) => stripTransientMessageFields(m)),
+      };
+      const cloudPromise =
+        auth.currentUser && auth.currentUser.emailVerified
+          ? upsertThreadInCloud(
+              cleanThread,
+              [auth.currentUser.uid, resolvedPeer?.uid || ''].filter(Boolean),
+              auth.currentUser
+            )
+              .then(() => true)
+              .catch(() => false)
+          : Promise.resolve(false);
+      const [cloudOk, remoteRes] = await Promise.all([
+        cloudPromise,
+        persistMessageRemote(thread, currentUser.id, canonicalRecipientId, targetMsg),
+      ]);
+      const finalStatus = remoteRes.ok || (cloudOk && !remoteRes.error) ? 'sent' : 'error';
+      setState((prev) => ({
+        ...prev,
+        threads: prev.threads.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                messages: t.messages.map((m) =>
+                  m.id === messageId ? { ...m, deliveryStatus: finalStatus } : m
+                ),
+              }
+            : t
+        ),
+      }));
+      if (finalStatus === 'error') {
+        showToast(remoteRes.error || 'Falha ao reenviar mensagem.');
+      }
+    })();
   };
 
   const markThreadRead = (threadId: string) => {
@@ -7439,17 +7797,22 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   };
 
   const handleSetSiteMeta = (nextMeta: SiteMeta) => {
-    setSiteMeta(nextMeta);
-    if (nextMeta.fcmVapidKey?.trim()) {
+    const normalized = mergeSiteMetaPreservingFields(siteMetaRef.current, {
+      ...nextMeta,
+      updatedAt: nextMeta.updatedAt || Date.now(),
+    });
+    siteMetaRef.current = normalized;
+    setSiteMeta(normalized);
+    if (normalized.fcmVapidKey?.trim()) {
       setWebPushState((prev) => ({ ...prev, vapidConfigured: true }));
     }
-    if (auth.currentUser && auth.currentUser.emailVerified) {
-      void syncSiteMetaToCloud(nextMeta, auth.currentUser).catch(() => {});
+    if (auth.currentUser && auth.currentUser.emailVerified && isExclusiveAdminUser(auth.currentUser)) {
+      void syncSiteMetaToCloud(normalized, auth.currentUser).catch(() => {});
     }
     channelRef.current?.postMessage({
       senderTabId: tabIdRef.current,
       type: 'sitemeta_sync',
-      siteMeta: nextMeta,
+      siteMeta: normalized,
     });
   };
 
@@ -7793,6 +8156,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         updateProfile,
         toggleFollow,
         toggleLikePost,
+        pendingLikePostIds,
         toggleSavePost,
         addComment,
         toggleLikeComment,
@@ -7802,6 +8166,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         markStoryViewed,
         reactToStory,
         sendMessage,
+        retrySendMessage,
         markThreadRead,
         reactToMessage,
         typingByUserId,

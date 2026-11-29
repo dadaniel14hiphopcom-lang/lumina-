@@ -12,6 +12,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { createZipBuffer } from './server/zip.ts';
 import type { ZipEntryInput } from './server/zip.ts';
 import {
+  compareSemver,
+  LUMINA_260_ANNOUNCEMENT_BANNER,
+  LUMINA_260_RELEASE_NOTES,
+  LUMINA_CURRENT_RELEASE_VERSION,
+} from './src/utils/siteVersion.ts';
+import {
   buildReelObjectKey,
   getAwsCredentialsFromEnv,
   getSignedReelDownloadUrl,
@@ -50,6 +56,7 @@ import {
   fetchPublicRealUsersFromSupabase,
   fetchPublicStoriesFromSupabase,
   fetchPublicUserByUsernameFromSupabase,
+  hasServerSupabaseWriteKey,
   isSecretSupabaseKey,
   markThreadMessagesReadInSupabase,
   reactToMessageInSupabase,
@@ -237,6 +244,9 @@ let supabaseContentCache: {
   posts: Record<string, unknown>[];
   stories: Record<string, unknown>[];
 } | null = null;
+let supabaseUsersRefreshing: Promise<void> | null = null;
+let supabaseContentRefreshing: Promise<void> | null = null;
+const sbThreadsRefreshingSet = new Set<string>();
 const deletedPostIds = new Set<string>();
 const deletedUserIds = new Set<string>();
 const deletedUserHandles = new Set<string>();
@@ -518,10 +528,19 @@ interface IntegrationState {
     announcementBanner: string;
     maintenanceMode: boolean;
     realUsersOnly: boolean;
+    updatedAt?: number;
     videoRules: {
       maxVideoSizeMB: number;
       maxReelDurationSec: number;
       allowVideoReels: boolean;
+    };
+    features?: {
+      showSuggestions: boolean;
+      enableTextPosts: boolean;
+      enableStoryMusic: boolean;
+      enableStoryTemplates: boolean;
+      enableCalls: boolean;
+      showVersionBadge: boolean;
     };
     updateHistory: {
       id: string;
@@ -620,17 +639,33 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
     enabled: true,
   },
   site: {
-    version: '2.4.0',
+    version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
-    announcementBanner: '',
+    announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
     maintenanceMode: false,
     realUsersOnly: true,
+    updatedAt: Date.now(),
     videoRules: {
-      maxVideoSizeMB: 25,
-      maxReelDurationSec: 60,
+      maxVideoSizeMB: 50,
+      maxReelDurationSec: 90,
       allowVideoReels: true,
     },
+    features: {
+      showSuggestions: true,
+      enableTextPosts: true,
+      enableStoryMusic: true,
+      enableStoryTemplates: true,
+      enableCalls: true,
+      showVersionBadge: true,
+    },
     updateHistory: [
+      {
+        id: 'upd_2_6_0',
+        version: LUMINA_CURRENT_RELEASE_VERSION,
+        source: 'remote',
+        notes: LUMINA_260_RELEASE_NOTES,
+        appliedAt: Date.now(),
+      },
       {
         id: 'upd_init',
         version: '2.4.0',
@@ -656,7 +691,9 @@ function readAdminState(): IntegrationState {
     if (fs.existsSync(ADMIN_STATE_FILE)) {
       const raw = fs.readFileSync(ADMIN_STATE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<IntegrationState>;
-      return {
+      const storedRawVersion =
+        typeof parsed.site?.version === 'string' ? parsed.site.version.trim() : '';
+      const resolvedState: IntegrationState = {
         aws: { ...DEFAULT_ADMIN_STATE.aws, ...(parsed.aws || {}) },
         supabase: (() => {
           const rawSchema = String(parsed.supabase?.schemaName || '').trim();
@@ -696,20 +733,68 @@ function readAdminState(): IntegrationState {
             '',
           enabled: parsed.fcm?.enabled !== false,
         },
-        site: {
-          ...DEFAULT_ADMIN_STATE.site,
-          ...(parsed.site || {}),
-          videoRules: {
-            ...DEFAULT_ADMIN_STATE.site.videoRules,
-            ...(parsed.site?.videoRules || {}),
-          },
-        },
+        site: (() => {
+          const parsedSite = parsed.site;
+          const baseSite = {
+            ...DEFAULT_ADMIN_STATE.site,
+            ...(parsedSite || {}),
+            videoRules: {
+              ...DEFAULT_ADMIN_STATE.site.videoRules,
+              ...(parsedSite?.videoRules || {}),
+            },
+            features: {
+              ...DEFAULT_ADMIN_STATE.site.features!,
+              ...(parsedSite?.features || {}),
+            },
+          };
+          const storedVersion =
+            typeof parsedSite?.version === 'string' ? parsedSite.version.trim() : '';
+          if (!storedVersion || compareSemver(storedVersion, LUMINA_CURRENT_RELEASE_VERSION) < 0) {
+            const now = Date.now();
+            const existingHistory = Array.isArray(parsedSite?.updateHistory)
+              ? parsedSite.updateHistory
+              : [];
+            const hasCurrentHistory = existingHistory.some(
+              (item) => item?.version === LUMINA_CURRENT_RELEASE_VERSION
+            );
+            const nextBanner =
+              !baseSite.announcementBanner ||
+              /v?2\.[45]\.0/i.test(baseSite.announcementBanner)
+                ? LUMINA_260_ANNOUNCEMENT_BANNER
+                : baseSite.announcementBanner;
+            return {
+              ...baseSite,
+              version: LUMINA_CURRENT_RELEASE_VERSION,
+              announcementBanner: nextBanner,
+              updatedAt: now,
+              updateHistory: hasCurrentHistory
+                ? existingHistory
+                : [
+                    {
+                      id: `upd_${now}`,
+                      version: LUMINA_CURRENT_RELEASE_VERSION,
+                      source: 'remote' as const,
+                      notes: LUMINA_260_RELEASE_NOTES,
+                      appliedAt: now,
+                    },
+                    ...existingHistory,
+                  ].slice(0, 20),
+            };
+          }
+          return baseSite;
+        })(),
         invites: Array.isArray(parsed.invites) ? parsed.invites : [],
         userFlags:
           parsed.userFlags && typeof parsed.userFlags === 'object' && !Array.isArray(parsed.userFlags)
             ? parsed.userFlags
             : {},
       };
+      if (!storedRawVersion || compareSemver(storedRawVersion, LUMINA_CURRENT_RELEASE_VERSION) < 0) {
+        writeAdminState(resolvedState);
+      } else {
+        memoryAdminState = resolvedState;
+      }
+      return resolvedState;
     }
   } catch {
     // Fallback to default state
@@ -3270,10 +3355,19 @@ async function startServer() {
       sanitizeVapidKey(process.env.VITE_FIREBASE_VAPID_KEY);
     res.json({
       version: state.site.version,
+      channel: state.site.channel || 'stable',
+      releaseNotes: Array.isArray(state.site.updateHistory?.[0]?.notes)
+        ? state.site.updateHistory[0].notes
+        : [],
+      updatedAt: state.site.updatedAt || state.site.updateHistory?.[0]?.appliedAt || 0,
       announcementBanner: state.site.announcementBanner,
       maintenanceMode: state.site.maintenanceMode,
       realUsersOnly: Boolean(state.site.realUsersOnly),
       videoRules: state.site.videoRules,
+      features: {
+        ...DEFAULT_ADMIN_STATE.site.features!,
+        ...(state.site.features || {}),
+      },
       fcmVapidKey: effectiveVapidKey,
       supabase: {
         projectUrl: state.supabase.projectUrl || DEFAULT_SUPABASE_URL,
@@ -4141,20 +4235,14 @@ async function startServer() {
   // Check for available site updates
   app.get('/api/admin/updates/check', requireAdminAuth, (_req, res) => {
     const state = readAdminState();
-    const latestAvailable = '2.6.0';
-    const hasUpdate = state.site.version !== latestAvailable;
+    const latestAvailable = LUMINA_CURRENT_RELEASE_VERSION;
+    const hasUpdate = compareSemver(latestAvailable, state.site.version) > 0;
     res.json({
       currentVersion: state.site.version,
       latestVersion: latestAvailable,
       hasUpdate,
-      releaseDate: '2026-11-28',
-      changelog: [
-        'Notificações Web Push via Firebase Cloud Messaging mesmo com o site fechado',
-        'Suporte offline com Service Worker e cache automático do feed principal',
-        'Stories com música MP3, modelos coloridos e posts de texto no feed',
-        'Áudio e vídeo bidirecionais nas chamadas e indicador de digitando em DMs',
-        'Painel ADM exclusivo com exclusão de usuários e pacote lumina-update-2.6.0.json',
-      ],
+      releaseDate: '2026-11-29',
+      changelog: LUMINA_260_RELEASE_NOTES,
     });
   });
 
@@ -4220,6 +4308,14 @@ async function startServer() {
             maxReelDurationSec: 90,
             allowVideoReels: true,
           },
+          features: {
+            showSuggestions: true,
+            enableTextPosts: true,
+            enableStoryMusic: true,
+            enableStoryTemplates: true,
+            enableCalls: true,
+            showVersionBadge: true,
+          },
           clearCaches: true,
         },
       };
@@ -4256,6 +4352,10 @@ async function startServer() {
     if (pkg.channel === 'beta' || pkg.channel === 'stable') {
       state.site.channel = pkg.channel;
     }
+    state.site.features = {
+      ...DEFAULT_ADMIN_STATE.site.features!,
+      ...(state.site.features || {}),
+    };
     const patch =
       pkg.configPatch && typeof pkg.configPatch === 'object'
         ? (pkg.configPatch as Record<string, unknown>)
@@ -4282,6 +4382,22 @@ async function startServer() {
           state.site.videoRules.allowVideoReels = vr.allowVideoReels;
         }
       }
+      if (patch.features && typeof patch.features === 'object') {
+        const ft = patch.features as Record<string, unknown>;
+        const keys = [
+          'showSuggestions',
+          'enableTextPosts',
+          'enableStoryMusic',
+          'enableStoryTemplates',
+          'enableCalls',
+          'showVersionBadge',
+        ] as const;
+        for (const k of keys) {
+          if (typeof ft[k] === 'boolean') {
+            state.site.features![k] = ft[k] as boolean;
+          }
+        }
+      }
       if (patch.fcm && typeof patch.fcm === 'object') {
         const fcmPatch = patch.fcm as Record<string, unknown>;
         state.fcm = state.fcm || { vapidKey: '', enabled: true };
@@ -4294,12 +4410,14 @@ async function startServer() {
       }
     }
 
+    const now = Date.now();
+    state.site.updatedAt = now;
     state.site.updateHistory.unshift({
-      id: `upd_${Date.now()}`,
+      id: `upd_${now}`,
       version,
       source: pkg.source === 'remote' ? 'remote' : 'upload',
       notes,
-      appliedAt: Date.now(),
+      appliedAt: now,
     });
     state.site.updateHistory = state.site.updateHistory.slice(0, 20);
 
@@ -4310,14 +4428,14 @@ async function startServer() {
     const clearCaches = Boolean(patch?.clearCaches ?? true);
     broadcastRealtimeEvent({
       type: 'site_meta_update',
-      updatedAt: Date.now(),
+      updatedAt: now,
       version: state.site.version,
       clearCaches,
     });
     res.json({ ok: true, site: state.site, fcm: state.fcm, clearCaches });
   });
 
-  // Update site banner / maintenance mode / realUsersOnly / video rules directly
+  // Update site banner / maintenance mode / realUsersOnly / video rules / feature flags directly
   app.patch('/api/admin/updates/site-flags', requireAdminAuth, (req, res) => {
     const state = readAdminState();
     if (typeof req.body?.announcementBanner === 'string') {
@@ -4341,8 +4459,35 @@ async function startServer() {
         state.site.videoRules.allowVideoReels = vr.allowVideoReels;
       }
     }
+    if (req.body?.features && typeof req.body.features === 'object') {
+      state.site.features = {
+        ...DEFAULT_ADMIN_STATE.site.features!,
+        ...(state.site.features || {}),
+      };
+      const ft = req.body.features as Record<string, unknown>;
+      const keys = [
+        'showSuggestions',
+        'enableTextPosts',
+        'enableStoryMusic',
+        'enableStoryTemplates',
+        'enableCalls',
+        'showVersionBadge',
+      ] as const;
+      for (const k of keys) {
+        if (typeof ft[k] === 'boolean') {
+          state.site.features[k] = ft[k] as boolean;
+        }
+      }
+    }
+    const now = Date.now();
+    state.site.updatedAt = now;
     writeAdminState(state);
-    broadcastRealtimeEvent({ type: 'site_meta_update', updatedAt: Date.now() });
+    broadcastRealtimeEvent({
+      type: 'site_meta_update',
+      updatedAt: now,
+      version: state.site.version,
+      clearCaches: false,
+    });
     res.json({ ok: true, site: state.site });
   });
 
@@ -5050,40 +5195,57 @@ async function startServer() {
     res.json({ ok: true, user: publicFields, posts, stories });
   });
 
-  // Shared Social State Sync (multi-device fallback for Node-hosted instances + Supabase public data)
-  app.get('/api/social/state', async (req, res) => {
+  // Shared Social State Sync (non-blocking stale-while-revalidate for instant responses)
+  app.get('/api/social/state', (req, res) => {
     const social = readSharedSocialState();
     const adminState = readAdminState();
-    const viewerIdsParam = typeof req.query.userIds === 'string' ? req.query.userIds : '';
-    const viewerIds = viewerIdsParam
+    const rawViewerIds = (typeof req.query.userIds === 'string' ? req.query.userIds : '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, 4);
+    const expandedViewerIds = Array.from(
+      new Set(rawViewerIds.flatMap((id) => resolveCallRecipientIds(id)))
+    ).slice(0, 8);
 
+    const hasSb = hasServerSupabaseWriteKey(adminState.supabase);
     if (
+      hasSb &&
       adminState.supabase.autoSyncUsers &&
-      adminState.supabase.projectUrl &&
-      (!supabaseUsersCache || Date.now() - supabaseUsersCache.fetchedAt > 1_500)
+      (!supabaseUsersCache || Date.now() - supabaseUsersCache.fetchedAt > 12_000) &&
+      !supabaseUsersRefreshing
     ) {
-      const sbUsers = await fetchPublicRealUsersFromSupabase(adminState.supabase);
-      supabaseUsersCache = { fetchedAt: Date.now(), users: sbUsers };
+      supabaseUsersRefreshing = fetchPublicRealUsersFromSupabase(adminState.supabase)
+        .then((sbUsers) => {
+          supabaseUsersCache = { fetchedAt: Date.now(), users: sbUsers };
+        })
+        .catch(() => {})
+        .finally(() => {
+          supabaseUsersRefreshing = null;
+        });
     }
 
     if (
+      hasSb &&
       adminState.supabase.autoSyncPosts &&
-      adminState.supabase.projectUrl &&
-      (!supabaseContentCache || Date.now() - supabaseContentCache.fetchedAt > 1_500)
+      (!supabaseContentCache || Date.now() - supabaseContentCache.fetchedAt > 12_000) &&
+      !supabaseContentRefreshing
     ) {
-      const [sbPosts, sbStories] = await Promise.all([
+      supabaseContentRefreshing = Promise.all([
         fetchPublicPostsFromSupabase(adminState.supabase),
         fetchPublicStoriesFromSupabase(adminState.supabase),
-      ]);
-      supabaseContentCache = {
-        fetchedAt: Date.now(),
-        posts: sbPosts,
-        stories: sbStories,
-      };
+      ])
+        .then(([sbPosts, sbStories]) => {
+          supabaseContentCache = {
+            fetchedAt: Date.now(),
+            posts: sbPosts,
+            stories: sbStories,
+          };
+        })
+        .catch(() => {})
+        .finally(() => {
+          supabaseContentRefreshing = null;
+        });
     }
 
     const sbUsers = supabaseUsersCache?.users || [];
@@ -5091,8 +5253,26 @@ async function startServer() {
     const sbStories = supabaseContentCache?.stories || [];
 
     let sbThreads: Record<string, unknown>[] = [];
-    if (viewerIds.length > 0 && adminState.supabase.projectUrl) {
-      sbThreads = await fetchDirectThreadsForUserFromSupabase(adminState.supabase, viewerIds);
+    if (hasSb && expandedViewerIds.length > 0) {
+      const cacheKey = [...expandedViewerIds].sort().join(',');
+      const cachedThreads = sbThreadsCacheMap.get(cacheKey);
+      if (cachedThreads) {
+        sbThreads = cachedThreads.threads;
+      }
+      if (
+        (!cachedThreads || Date.now() - cachedThreads.fetchedAt > 12_000) &&
+        !sbThreadsRefreshingSet.has(cacheKey)
+      ) {
+        sbThreadsRefreshingSet.add(cacheKey);
+        void fetchDirectThreadsForUserFromSupabase(adminState.supabase, expandedViewerIds)
+          .then((rows) => {
+            sbThreadsCacheMap.set(cacheKey, { fetchedAt: Date.now(), threads: rows });
+          })
+          .catch(() => {})
+          .finally(() => {
+            sbThreadsRefreshingSet.delete(cacheKey);
+          });
+      }
     }
 
     const baseState: SharedSocialState = social || {
@@ -5640,7 +5820,9 @@ async function startServer() {
 
     broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: now });
     const adminState = readAdminState();
-    const shouldSyncSupabase = Boolean(adminState.supabase.autoSyncPosts && adminState.supabase.projectUrl);
+    const shouldSyncSupabase = Boolean(
+      adminState.supabase.autoSyncPosts && hasServerSupabaseWriteKey(adminState.supabase)
+    );
     res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
 
     if (shouldSyncSupabase) {
@@ -5744,7 +5926,7 @@ async function startServer() {
 
     broadcastRealtimeEvent({ type: 'social_update', scope: 'stories', updatedAt: now });
     const adminState = readAdminState();
-    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    const shouldSyncSupabase = hasServerSupabaseWriteKey(adminState.supabase);
     res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
 
     if (shouldSyncSupabase) {
@@ -5877,18 +6059,21 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/social/messages', async (req, res) => {
+  app.get('/api/social/messages', (req, res) => {
     const userIdsParam = typeof req.query.userIds === 'string' ? req.query.userIds : '';
-    const userIds = userIdsParam
+    const rawUserIds = userIdsParam
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, 4);
-    if (userIds.length === 0) {
+    if (rawUserIds.length === 0) {
       res.status(400).json({ error: 'userIds obrigatório.' });
       return;
     }
-    const idSet = new Set(userIds);
+    const expandedIds = Array.from(
+      new Set(rawUserIds.flatMap((id) => resolveCallRecipientIds(id)))
+    ).slice(0, 8);
+    const idSet = new Set(expandedIds);
     const current = readSharedSocialState();
     const localThreads = (current?.threads || []).filter(
       (t) => Array.isArray(t.participantIds) && t.participantIds.some((id) => idSet.has(String(id)))
@@ -5896,14 +6081,22 @@ async function startServer() {
 
     const adminState = readAdminState();
     let sbThreads: Record<string, unknown>[] = [];
-    if (adminState.supabase.projectUrl) {
-      const cacheKey = [...userIds].sort().join(',');
+    if (hasServerSupabaseWriteKey(adminState.supabase)) {
+      const cacheKey = [...expandedIds].sort().join(',');
       const cached = sbThreadsCacheMap.get(cacheKey);
-      if (cached && Date.now() - cached.fetchedAt < 10_000) {
+      if (cached) {
         sbThreads = cached.threads;
-      } else {
-        sbThreads = await fetchDirectThreadsForUserFromSupabase(adminState.supabase, userIds);
-        sbThreadsCacheMap.set(cacheKey, { fetchedAt: Date.now(), threads: sbThreads });
+      }
+      if ((!cached || Date.now() - cached.fetchedAt > 12_000) && !sbThreadsRefreshingSet.has(cacheKey)) {
+        sbThreadsRefreshingSet.add(cacheKey);
+        void fetchDirectThreadsForUserFromSupabase(adminState.supabase, expandedIds)
+          .then((rows) => {
+            sbThreadsCacheMap.set(cacheKey, { fetchedAt: Date.now(), threads: rows });
+          })
+          .catch(() => {})
+          .finally(() => {
+            sbThreadsRefreshingSet.delete(cacheKey);
+          });
       }
     }
 
@@ -5982,7 +6175,7 @@ async function startServer() {
     });
 
     const adminState = readAdminState();
-    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    const shouldSyncSupabase = hasServerSupabaseWriteKey(adminState.supabase);
     res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
 
     if (shouldSyncSupabase) {

@@ -171,11 +171,27 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     };
   }, [isCreateOpen]);
 
+  const textPostsEnabled = siteMeta.features?.enableTextPosts !== false;
+  const storyTemplatesEnabled = siteMeta.features?.enableStoryTemplates !== false;
+  const storyMusicEnabled = siteMeta.features?.enableStoryMusic !== false;
+
   useEffect(() => {
     if (isCreateOpen) {
-      setMode(initialMode);
+      setMode(initialMode === 'text' && !textPostsEnabled ? 'post' : initialMode);
     }
-  }, [isCreateOpen, initialMode]);
+  }, [isCreateOpen, initialMode, textPostsEnabled]);
+
+  useEffect(() => {
+    if (!textPostsEnabled && mode === 'text') {
+      setMode('post');
+    }
+  }, [textPostsEnabled, mode]);
+
+  useEffect(() => {
+    if (!storyTemplatesEnabled && storyComposerTab === 'template') {
+      setStoryComposerTab('photo');
+    }
+  }, [storyTemplatesEnabled, storyComposerTab]);
 
   useEffect(() => {
     if (s3UploadError) {
@@ -699,7 +715,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         {step === 'pick' && (
           <div className="flex-1 overflow-y-auto p-5 sm:p-6">
             {/* Format Switcher */}
-            <div className="mx-auto mb-6 grid max-w-lg grid-cols-4 gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
+            <div
+              className={`mx-auto mb-6 grid max-w-lg gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900 ${
+                textPostsEnabled ? 'grid-cols-4' : 'grid-cols-3'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => {
@@ -716,22 +736,24 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                 <Layers className="h-4 w-4" />
                 <span>Publicação</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  stopCamera();
-                  setMode('text');
-                  setMediaError(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
-                  mode === 'text'
-                    ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
-                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
-                }`}
-              >
-                <Type className="h-4 w-4" />
-                <span>Texto</span>
-              </button>
+              {textPostsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    setMode('text');
+                    setMediaError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                    mode === 'text'
+                      ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
+                  }`}
+                >
+                  <Type className="h-4 w-4" />
+                  <span>Texto</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -944,7 +966,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
               </div>
             ) : (
               <>
-                {mode === 'story' && (
+                {mode === 'story' && storyTemplatesEnabled && (
                   <div className="mx-auto mb-5 flex max-w-xs items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 p-1 dark:border-zinc-800 dark:bg-zinc-900/70">
                     <button
                       type="button"
@@ -956,7 +978,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                       }`}
                     >
                       <ImagePlus className="h-3.5 w-3.5" />
-                      <span>Foto + MP3</span>
+                      <span>{storyMusicEnabled ? 'Foto + MP3' : 'Foto'}</span>
                     </button>
                     <button
                       type="button"
@@ -973,7 +995,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   </div>
                 )}
 
-                {mode === 'story' && storyComposerTab === 'template' ? (
+                {mode === 'story' && storyTemplatesEnabled && storyComposerTab === 'template' ? (
                   <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                     {(() => {
                       const activeTpl = getStoryTemplateById(storyTemplateId);
@@ -1071,60 +1093,62 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                       </div>
 
                       {/* MP3 Music Upload for Template Story */}
-                      <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                            <Music className="h-3.5 w-3.5 text-sky-500" />
-                            <span>Música MP3 (opcional)</span>
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={uploadingAudio}
-                              onClick={() => musicInputRef.current?.click()}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-[11px] font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950"
-                            >
-                              <Upload className="h-3 w-3" />
-                              <span>
-                                {uploadingAudio
-                                  ? `Enviando ${audioUploadProgress}%`
-                                  : storyMusicUrl
-                                  ? 'Trocar MP3'
-                                  : 'Selecionar MP3'}
-                              </span>
-                            </button>
-                            {storyMusicUrl && (
+                      {storyMusicEnabled && (
+                        <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                              <Music className="h-3.5 w-3.5 text-sky-500" />
+                              <span>Música MP3 (opcional)</span>
+                            </span>
+                            <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setStoryMusicUrl('');
-                                  setStoryMusicTitle('');
-                                }}
-                                aria-label="Remover música"
-                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200 text-zinc-500 hover:text-rose-600 dark:border-zinc-700"
+                                disabled={uploadingAudio}
+                                onClick={() => musicInputRef.current?.click()}
+                                className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-[11px] font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                <Upload className="h-3 w-3" />
+                                <span>
+                                  {uploadingAudio
+                                    ? `Enviando ${audioUploadProgress}%`
+                                    : storyMusicUrl
+                                    ? 'Trocar MP3'
+                                    : 'Selecionar MP3'}
+                                </span>
                               </button>
-                            )}
+                              {storyMusicUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setStoryMusicUrl('');
+                                    setStoryMusicTitle('');
+                                  }}
+                                  aria-label="Remover música"
+                                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200 text-zinc-500 hover:text-rose-600 dark:border-zinc-700"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          {storyMusicUrl && (
+                            <div className="space-y-2 pt-1">
+                              <input
+                                type="text"
+                                value={storyMusicTitle}
+                                onChange={(e) => setStoryMusicTitle(e.target.value)}
+                                placeholder="Nome da música..."
+                                className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                              />
+                              <audio
+                                src={resolvePlayableMediaUrl(storyMusicUrl)}
+                                controls
+                                className="h-8 w-full"
+                              />
+                            </div>
+                          )}
                         </div>
-                        {storyMusicUrl && (
-                          <div className="space-y-2 pt-1">
-                            <input
-                              type="text"
-                              value={storyMusicTitle}
-                              onChange={(e) => setStoryMusicTitle(e.target.value)}
-                              placeholder="Nome da música..."
-                              className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                            />
-                            <audio
-                              src={resolvePlayableMediaUrl(storyMusicUrl)}
-                              controls
-                              className="h-8 w-full"
-                            />
-                          </div>
-                        )}
-                      </div>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -1197,7 +1221,9 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                               : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
                             : mode === 'post'
                             ? 'Selecione até 5 imagens para criar um carrossel'
-                            : 'Selecione uma imagem e adicione música MP3 opcional na próxima etapa'}
+                            : storyMusicEnabled
+                            ? 'Selecione uma imagem e adicione música MP3 opcional na próxima etapa'
+                            : 'Selecione uma imagem para publicar no seu Story'}
                         </p>
                         {mode === 'reel' && allowVideoReels && mediaDeliveryStatus && (
                           <p className="mt-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
@@ -1602,7 +1628,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                     </div>
                   )}
 
-                  {mode === 'story' && (
+                  {mode === 'story' && storyMusicEnabled && (
                     <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/50">
                       <div className="flex items-center justify-between gap-2">
                         <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">

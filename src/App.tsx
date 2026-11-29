@@ -1,4 +1,4 @@
-import { AlertTriangle, Shield, Type } from 'lucide-react';
+import { AlertTriangle, Shield, Sparkles, Type, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { AdminPanelView } from './components/AdminPanelView';
 import { AuthView } from './components/AuthView';
@@ -28,7 +28,7 @@ function FeedStage({
   onAddStory: () => void;
   onWriteTextPost: () => void;
 }) {
-  const { posts, currentUser, users, isAuthenticated } = useSocial();
+  const { posts, currentUser, users, isAuthenticated, siteMeta } = useSocial();
   const [feedFilter, setFeedFilter] = useState<'all' | 'following'>('all');
 
   const visiblePosts = useMemo(() => {
@@ -61,7 +61,7 @@ function FeedStage({
       <div className="w-full max-w-[540px] space-y-5">
         <StoryBar onAddStory={onAddStory} />
 
-        {isAuthenticated && (
+        {isAuthenticated && siteMeta.features?.enableTextPosts !== false && (
           <div className="px-3 sm:px-0">
             <button
               type="button"
@@ -154,6 +154,7 @@ function LuminaShell() {
   } = useSocial();
   const canSeeAdminEntry = isExclusiveAdmin;
   const [createMode, setCreateMode] = useState<'post' | 'text' | 'story' | 'reel'>('post');
+  const [changelogOpen, setChangelogOpen] = useState(false);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
@@ -250,6 +251,18 @@ function LuminaShell() {
           <span>{siteMeta.announcementBanner}</span>
           <span className="mx-2 text-zinc-400" aria-hidden="true">·</span>
           <span className="font-mono text-[11px] text-zinc-500">v{siteMeta.version}</span>
+          {(siteMeta.releaseNotes?.length ?? 0) > 0 && (
+            <>
+              <span className="mx-2 text-zinc-400" aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setChangelogOpen(true)}
+                className="font-semibold text-sky-600 hover:underline dark:text-sky-400"
+              >
+                Novidades
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -315,6 +328,62 @@ function LuminaShell() {
           className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-zinc-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-950 lg:bottom-6"
         >
           {toastMessage}
+        </div>
+      )}
+
+      {/* Release Notes Modal */}
+      {changelogOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => setChangelogOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-800 dark:bg-zinc-950"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-3 dark:border-zinc-900">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-sky-500" />
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                    Novidades da Lumina v{siteMeta.version}
+                  </h3>
+                </div>
+                <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Canal {siteMeta.channel === 'beta' ? 'Beta' : 'Estável'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChangelogOpen(false)}
+                aria-label="Fechar novidades"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900 dark:hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {siteMeta.announcementBanner.trim().length > 0 && (
+              <p className="mt-3 rounded-xl bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+                {siteMeta.announcementBanner}
+              </p>
+            )}
+
+            <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1">
+              {(siteMeta.releaseNotes && siteMeta.releaseNotes.length > 0
+                ? siteMeta.releaseNotes
+                : ['Atualização de estabilidade e melhorias gerais na plataforma.']
+              ).map((note, idx) => (
+                <div
+                  key={`${idx}_${note.slice(0, 12)}`}
+                  className="flex items-start gap-2 text-xs leading-relaxed text-zinc-700 dark:text-zinc-300"
+                >
+                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" />
+                  <span>{note}</span>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </div>

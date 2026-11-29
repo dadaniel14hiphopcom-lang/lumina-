@@ -59,8 +59,13 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: ({url}) =>
-                url.pathname === '/api/social/state' ||
                 url.pathname === '/api/site/meta' ||
+                url.pathname.startsWith('/api/admin/'),
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({url}) =>
+                url.pathname === '/api/social/state' ||
                 url.pathname === '/api/social/previews/status',
               handler: 'NetworkFirst',
               options: {

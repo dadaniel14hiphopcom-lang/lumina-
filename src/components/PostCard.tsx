@@ -150,6 +150,7 @@ export function PostCard({ post }: PostCardProps) {
     getUserById,
     stories,
     toggleLikePost,
+    pendingLikePostIds,
     toggleSavePost,
     toggleFollow,
     addComment,
@@ -171,6 +172,7 @@ export function PostCard({ post }: PostCardProps) {
   if (!author) return null;
 
   const isLiked = post.likes.includes(currentUser.id);
+  const isLikePending = pendingLikePostIds.includes(post.id);
   const isSaved = post.savedBy.includes(currentUser.id);
   const isFollowing = currentUser.following.includes(author.id);
   const isOwn = author.id === currentUser.id;
@@ -470,7 +472,10 @@ export function PostCard({ post }: PostCardProps) {
             type="button"
             onClick={() => toggleLikePost(post.id)}
             aria-label={isLiked ? 'Descurtir publicação' : 'Curtir publicação'}
-            className="flex h-10 w-10 items-center justify-center rounded-full transition-transform active:scale-90"
+            aria-busy={isLikePending}
+            className={`flex h-10 w-10 items-center justify-center rounded-full transition-transform active:scale-90 ${
+              isLikePending ? 'scale-105 opacity-80' : ''
+            }`}
           >
             <Heart
               className={`h-6 w-6 transition-colors ${

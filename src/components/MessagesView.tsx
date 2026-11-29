@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowLeft,
   Ban,
   Bell,
@@ -8,6 +9,7 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  Clock,
   Download,
   ExternalLink,
   FileAudio,
@@ -25,6 +27,7 @@ import {
   Play,
   Plus,
   Reply,
+  RotateCw,
   Search,
   Send,
   SmilePlus,
@@ -258,6 +261,7 @@ export function MessagesView() {
     refreshPublicUsersFromSupabase,
     getUserById,
     sendMessage,
+    retrySendMessage,
     markThreadRead,
     reactToMessage,
     typingByUserId,
@@ -1387,26 +1391,30 @@ export function MessagesView() {
 
               {/* Call & Chat Options Actions */}
               <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-                <button
-                  type="button"
-                  disabled={recipientBlocked || Boolean(activeCall)}
-                  onClick={() => void startCall(recipient.id, 'audio')}
-                  aria-label="Ligação de áudio"
-                  title={recipientBlocked ? 'Desbloqueie para ligar' : 'Chamada de áudio'}
-                  className="flex h-10 w-10 items-center justify-center rounded-full text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-zinc-900"
-                >
-                  <Phone className="h-[19px] w-[19px]" />
-                </button>
-                <button
-                  type="button"
-                  disabled={recipientBlocked || Boolean(activeCall)}
-                  onClick={() => void startCall(recipient.id, 'video')}
-                  aria-label="Chamada de vídeo"
-                  title={recipientBlocked ? 'Desbloqueie para ligar' : 'Chamada de vídeo'}
-                  className="flex h-10 w-10 items-center justify-center rounded-full text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-zinc-900"
-                >
-                  <Video className="h-5 w-5" />
-                </button>
+                {siteMeta.features?.enableCalls !== false && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={recipientBlocked || Boolean(activeCall)}
+                      onClick={() => void startCall(recipient.id, 'audio')}
+                      aria-label="Ligação de áudio"
+                      title={recipientBlocked ? 'Desbloqueie para ligar' : 'Chamada de áudio'}
+                      className="flex h-10 w-10 items-center justify-center rounded-full text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                    >
+                      <Phone className="h-[19px] w-[19px]" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={recipientBlocked || Boolean(activeCall)}
+                      onClick={() => void startCall(recipient.id, 'video')}
+                      aria-label="Chamada de vídeo"
+                      title={recipientBlocked ? 'Desbloqueie para ligar' : 'Chamada de vídeo'}
+                      className="flex h-10 w-10 items-center justify-center rounded-full text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                    >
+                      <Video className="h-5 w-5" />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => openOptionsSheet('main')}
@@ -1908,8 +1916,25 @@ export function MessagesView() {
                         </div>
                       )}
 
-                      {/* Outgoing Read Receipt ("Visualizada" / "Enviada") */}
-                      {isLatestOutgoing && (
+                      {/* Outgoing Delivery & Read Receipt ("Enviando..." / "Falha ao enviar" / "Enviada" / "Visualizada") */}
+                      {isMine && msg.deliveryStatus === 'error' ? (
+                        <div className="mt-1 flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={() => activeThread && retrySendMessage(activeThread.id, msg.id)}
+                            className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-400 dark:hover:bg-rose-950"
+                          >
+                            <AlertCircle className="h-3 w-3 shrink-0" />
+                            <span>Falha ao enviar · Tocar para reenviar</span>
+                            <RotateCw className="h-3 w-3 shrink-0" />
+                          </button>
+                        </div>
+                      ) : isMine && msg.deliveryStatus === 'sending' ? (
+                        <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-zinc-400">
+                          <Clock className="h-3 w-3 animate-pulse" />
+                          <span>Enviando...</span>
+                        </div>
+                      ) : isLatestOutgoing ? (
                         <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-zinc-400">
                           {seenByPartner ? (
                             <>
@@ -1925,7 +1950,7 @@ export function MessagesView() {
                             </>
                           )}
                         </div>
-                      )}
+                      ) : null}
                     </div>
                   </div>
                 );

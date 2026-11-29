@@ -466,6 +466,7 @@ export function ReelsView() {
     currentUser,
     getUserById,
     toggleLikePost,
+    pendingLikePostIds,
     toggleSavePost,
     toggleFollow,
     deletePost,
@@ -655,7 +656,10 @@ export function ReelsView() {
                     type="button"
                     onClick={() => toggleLikePost(reel.id)}
                     aria-label="Curtir reel"
-                    className="flex flex-col items-center gap-1 text-white"
+                    aria-busy={pendingLikePostIds.includes(reel.id)}
+                    className={`flex flex-col items-center gap-1 text-white transition-transform active:scale-90 ${
+                      pendingLikePostIds.includes(reel.id) ? 'scale-105 opacity-80' : ''
+                    }`}
                   >
                     <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/35 backdrop-blur-xs">
                       <Heart

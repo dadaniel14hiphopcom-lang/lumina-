@@ -35,6 +35,7 @@ import { doc, getDocFromServer } from 'firebase/firestore';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
+  DEFAULT_SITE_FEATURES,
   DEFAULT_VIDEO_RULES,
   encodeInviteMeta,
   isUserEffectivelyOnline,
@@ -42,6 +43,12 @@ import {
 } from '../context/SocialContext';
 import { ADMIN_EMAIL, auth, db, FIREBASE_PROJECT_ID, isExclusiveAdminUser } from '../lib/firebase';
 import { syncSiteMetaToCloud } from '../lib/firestoreSync';
+import {
+  compareSemver,
+  LUMINA_260_ANNOUNCEMENT_BANNER,
+  LUMINA_260_RELEASE_NOTES,
+  LUMINA_CURRENT_RELEASE_VERSION,
+} from '../utils/siteVersion';
 import {
   DEFAULT_SUPABASE_URL,
   type SupabaseCacheAuditResult,
@@ -62,7 +69,7 @@ import {
   testSupabaseFromBrowser,
   upsertStoryToSupabaseBrowser,
 } from '../lib/supabaseClient';
-import { InviteRecord, VideoRulesConfig } from '../types';
+import { InviteRecord, SiteFeaturesConfig, VideoRulesConfig } from '../types';
 import {
   fetchMediaDeliveryStatus,
   getConfiguredS3ApiBaseUrl,
@@ -146,7 +153,9 @@ interface ServerOverview {
       announcementBanner: string;
       maintenanceMode: boolean;
       realUsersOnly: boolean;
+      updatedAt?: number;
       videoRules: VideoRulesConfig;
+      features?: SiteFeaturesConfig;
       updateHistory: {
         id: string;
         version: string;
@@ -294,13 +303,22 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
     enabled: true,
   },
   site: {
-    version: '2.4.0',
+    version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
-    announcementBanner: '',
+    announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
     maintenanceMode: false,
     realUsersOnly: true,
+    updatedAt: 0,
     videoRules: DEFAULT_VIDEO_RULES,
+    features: DEFAULT_SITE_FEATURES,
     updateHistory: [
+      {
+        id: 'upd_2_6_0',
+        version: LUMINA_CURRENT_RELEASE_VERSION,
+        source: 'remote',
+        notes: LUMINA_260_RELEASE_NOTES,
+        appliedAt: Date.now(),
+      },
       {
         id: 'upd_init',
         version: '2.4.0',
@@ -356,15 +374,61 @@ function loadLocalAdminState(): ServerOverview['state'] {
               : DEFAULT_LOCAL_STATE.fcm?.vapidKey || '',
           enabled: parsed.fcm?.enabled !== false,
         },
-        site: {
-          ...DEFAULT_LOCAL_STATE.site,
-          ...(parsed.site || {}),
-          realUsersOnly: Boolean(parsed.site?.realUsersOnly),
-          videoRules: {
-            ...DEFAULT_VIDEO_RULES,
-            ...(parsed.site?.videoRules || {}),
-          },
-        },
+        site: (() => {
+          const parsedSite = parsed.site;
+          const baseSite: ServerOverview['state']['site'] = {
+            ...DEFAULT_LOCAL_STATE.site,
+            ...(parsedSite || {}),
+            realUsersOnly: Boolean(parsedSite?.realUsersOnly ?? DEFAULT_LOCAL_STATE.site.realUsersOnly),
+            updatedAt:
+              typeof parsedSite?.updatedAt === 'number'
+                ? parsedSite.updatedAt
+                : DEFAULT_LOCAL_STATE.site.updatedAt,
+            videoRules: {
+              ...DEFAULT_VIDEO_RULES,
+              ...(parsedSite?.videoRules || {}),
+            },
+            features: {
+              ...DEFAULT_SITE_FEATURES,
+              ...(parsedSite?.features || {}),
+            },
+          };
+          const storedVersion =
+            typeof parsedSite?.version === 'string' ? parsedSite.version.trim() : '';
+          if (!storedVersion || compareSemver(storedVersion, LUMINA_CURRENT_RELEASE_VERSION) < 0) {
+            const now = Date.now();
+            const existingHistory = Array.isArray(parsedSite?.updateHistory)
+              ? parsedSite.updateHistory
+              : [];
+            const hasCurrent = existingHistory.some(
+              (item) => item?.version === LUMINA_CURRENT_RELEASE_VERSION
+            );
+            const nextBanner =
+              !baseSite.announcementBanner ||
+              /v?2\.[45]\.0/i.test(baseSite.announcementBanner)
+                ? LUMINA_260_ANNOUNCEMENT_BANNER
+                : baseSite.announcementBanner;
+            return {
+              ...baseSite,
+              version: LUMINA_CURRENT_RELEASE_VERSION,
+              announcementBanner: nextBanner,
+              updatedAt: now,
+              updateHistory: hasCurrent
+                ? existingHistory
+                : [
+                    {
+                      id: `upd_${now}`,
+                      version: LUMINA_CURRENT_RELEASE_VERSION,
+                      source: 'remote' as const,
+                      notes: LUMINA_260_RELEASE_NOTES,
+                      appliedAt: now,
+                    },
+                    ...existingHistory,
+                  ].slice(0, 20),
+            };
+          }
+          return baseSite;
+        })(),
       };
     }
   } catch {
@@ -605,16 +669,25 @@ export function AdminPanelView() {
     }
   };
 
-  const syncMetaFromSiteState = (
+  const syncMetaFromSiteState = async (
     site: ServerOverview['state']['site'],
     options?: { purgeCaches?: boolean; syncCloud?: boolean; fcmVapidKey?: string }
   ) => {
     const nextMeta = {
       version: site.version,
+      channel: site.channel || 'stable',
       announcementBanner: site.announcementBanner,
-      maintenanceMode: site.maintenanceMode,
+      maintenanceMode: Boolean(site.maintenanceMode),
       realUsersOnly: Boolean(site.realUsersOnly),
+      updatedAt: site.updatedAt || site.updateHistory?.[0]?.appliedAt || Date.now(),
+      releaseNotes: Array.isArray(site.updateHistory?.[0]?.notes)
+        ? site.updateHistory[0].notes
+        : LUMINA_260_RELEASE_NOTES,
       videoRules: site.videoRules || DEFAULT_VIDEO_RULES,
+      features: {
+        ...DEFAULT_SITE_FEATURES,
+        ...(site.features || {}),
+      },
       fcmVapidKey: options?.fcmVapidKey ?? siteMeta.fcmVapidKey ?? '',
     };
     setSiteMeta(nextMeta);
@@ -622,7 +695,11 @@ export function AdminPanelView() {
       const currentLocal = loadLocalAdminState();
       saveLocalAdminState({
         ...currentLocal,
-        site,
+        site: {
+          ...site,
+          features: nextMeta.features,
+          updatedAt: nextMeta.updatedAt,
+        },
       });
     } catch {
       // Ignore storage quota error
@@ -631,7 +708,11 @@ export function AdminPanelView() {
       purgeLuminaBrowserCaches();
     }
     if (options?.syncCloud && auth.currentUser?.emailVerified) {
-      void syncSiteMetaToCloud(nextMeta, auth.currentUser).catch(() => {});
+      try {
+        await syncSiteMetaToCloud(nextMeta, auth.currentUser);
+      } catch {
+        // Ignore transient cloud sync error
+      }
     }
   };
 
@@ -651,7 +732,9 @@ export function AdminPanelView() {
         gcpFirestoreConfigured: Boolean(FIREBASE_PROJECT_ID),
       },
     });
-    syncMetaFromSiteState(localState.site);
+    void syncMetaFromSiteState(localState.site, {
+      syncCloud: isExclusiveAdminUser(auth.currentUser),
+    });
   };
 
   const loadOverview = async (tokenOverride?: string, serverMode = authStatus.serverAvailable) => {
@@ -670,10 +753,16 @@ export function AdminPanelView() {
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
         const data = (await res.json()) as ServerOverview;
         const localFallback = loadLocalAdminState();
+        const serverSite = data.state.site;
+        const resolvedSite =
+          compareSemver(localFallback.site.version, serverSite.version) > 0
+            ? localFallback.site
+            : serverSite;
         const mergedAnonKey =
           (data.state.supabase.anonKey || '').trim() || localFallback.supabase.anonKey || '';
         const mergedState: ServerOverview['state'] = {
           ...data.state,
+          site: resolvedSite,
           supabase: {
             ...data.state.supabase,
             anonKey: mergedAnonKey,
@@ -691,7 +780,9 @@ export function AdminPanelView() {
         if (Array.isArray(data.state.invites)) {
           setInvites(data.state.invites);
         }
-        syncMetaFromSiteState(data.state.site);
+        void syncMetaFromSiteState(resolvedSite, {
+          syncCloud: isExclusiveAdminUser(auth.currentUser),
+        });
       }
     } finally {
       setLoadingOverview(false);
@@ -1090,9 +1181,16 @@ export function AdminPanelView() {
 
   const persistSiteRulesAndFlags = async (nextSitePatch: Partial<ServerOverview['state']['site']>) => {
     if (!overview?.state) return;
+    const nowTs = Date.now();
+    const mergedFeatures: SiteFeaturesConfig = {
+      ...DEFAULT_SITE_FEATURES,
+      ...(overview.state.site.features || {}),
+      ...(nextSitePatch.features || {}),
+    };
     const mergedSite: ServerOverview['state']['site'] = {
       ...overview.state.site,
       ...nextSitePatch,
+      updatedAt: nowTs,
       announcementBanner: (
         nextSitePatch.announcementBanner ?? overview.state.site.announcementBanner
       ).slice(0, 220),
@@ -1100,6 +1198,7 @@ export function AdminPanelView() {
         ...overview.state.site.videoRules,
         ...(nextSitePatch.videoRules || {}),
       },
+      features: mergedFeatures,
     };
     const nextState: ServerOverview['state'] = {
       ...overview.state,
@@ -1114,10 +1213,14 @@ export function AdminPanelView() {
       void syncSiteMetaToCloud(
         {
           version: mergedSite.version,
+          channel: mergedSite.channel,
           announcementBanner: mergedSite.announcementBanner,
           maintenanceMode: Boolean(mergedSite.maintenanceMode),
           realUsersOnly: Boolean(mergedSite.realUsersOnly),
+          updatedAt: mergedSite.updatedAt,
+          releaseNotes: mergedSite.updateHistory?.[0]?.notes || [],
           videoRules: mergedSite.videoRules,
+          features: mergedSite.features,
         },
         auth.currentUser!
       ).catch(() => {});
@@ -1135,6 +1238,7 @@ export function AdminPanelView() {
         maintenanceMode: mergedSite.maintenanceMode,
         realUsersOnly: mergedSite.realUsersOnly,
         videoRules: mergedSite.videoRules,
+        features: mergedSite.features,
       }),
     });
     if (res.ok) {
@@ -2166,6 +2270,14 @@ export function AdminPanelView() {
               maxReelDurationSec: 90,
               allowVideoReels: true,
             },
+            features: {
+              showSuggestions: true,
+              enableTextPosts: true,
+              enableStoryMusic: true,
+              enableStoryTemplates: true,
+              enableCalls: true,
+              showVersionBadge: true,
+            },
             clearCaches: true,
           },
         };
@@ -2199,20 +2311,14 @@ export function AdminPanelView() {
 
   const handleCheckUpdates = async () => {
     if (!authStatus.serverAvailable) {
-      const currentVersion = overview?.state.site.version || '2.4.0';
-      const latestVersion = '2.6.0';
+      const currentVersion = overview?.state.site.version || LUMINA_CURRENT_RELEASE_VERSION;
+      const latestVersion = LUMINA_CURRENT_RELEASE_VERSION;
       const result: UpdateCheckResult = {
         currentVersion,
         latestVersion,
-        hasUpdate: currentVersion !== latestVersion,
+        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
         releaseDate: '2026-11-29',
-        changelog: [
-          'Chamadas de áudio e vídeo em tempo real com entrega dupla e modo escuta',
-          'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio',
-          'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
-          'Web Push FCM e suporte offline com Service Worker',
-          'Aplicação real de configurações, regras de vídeo e limpeza automática de cache',
-        ],
+        changelog: LUMINA_260_RELEASE_NOTES,
       };
       setUpdateCheck(result);
       showToast(
@@ -2240,7 +2346,7 @@ export function AdminPanelView() {
     }
   };
 
-  const applyLocalUpdatePayload = (pkg: {
+  const applyLocalUpdatePayload = async (pkg: {
     version?: string;
     source?: 'upload' | 'remote';
     channel?: 'stable' | 'beta';
@@ -2250,6 +2356,7 @@ export function AdminPanelView() {
       maintenanceMode?: boolean;
       realUsersOnly?: boolean;
       videoRules?: Partial<VideoRulesConfig>;
+      features?: Partial<SiteFeaturesConfig>;
       fcm?: { enabled?: boolean; vapidKey?: string };
       clearCaches?: boolean;
     };
@@ -2259,6 +2366,7 @@ export function AdminPanelView() {
       showToast('Versão semântica inválida no pacote (ex: 2.6.0)');
       return;
     }
+    const baseState = overview?.state || loadLocalAdminState();
     const notes = Array.isArray(pkg.notes)
       ? pkg.notes.filter((n): n is string => typeof n === 'string').slice(0, 12)
       : ['Atualização aplicada via pacote manual'];
@@ -2266,92 +2374,129 @@ export function AdminPanelView() {
     const entrySource: 'remote' | 'upload' =
       pkg.source === 'remote' ? 'remote' : 'upload';
 
-    setOverview((prev) => {
-      if (!prev) return prev;
-      const nextHistory: ServerOverview['state']['site']['updateHistory'] = [
-        {
-          id: `upd_${Date.now()}`,
-          version,
-          source: entrySource,
-          notes,
-          appliedAt: Date.now(),
-        },
-        ...prev.state.site.updateHistory,
-      ].slice(0, 20);
-      const patchVideo = pkg.configPatch?.videoRules;
-      const currentVideo = prev.state.site.videoRules || DEFAULT_VIDEO_RULES;
-      const nextVideoRules: VideoRulesConfig = {
-        maxVideoSizeMB:
-          typeof patchVideo?.maxVideoSizeMB === 'number' && patchVideo.maxVideoSizeMB >= 1
-            ? Math.min(250, patchVideo.maxVideoSizeMB)
-            : currentVideo.maxVideoSizeMB,
-        maxReelDurationSec:
-          typeof patchVideo?.maxReelDurationSec === 'number' && patchVideo.maxReelDurationSec >= 5
-            ? Math.min(300, patchVideo.maxReelDurationSec)
-            : currentVideo.maxReelDurationSec,
-        allowVideoReels:
-          typeof patchVideo?.allowVideoReels === 'boolean'
-            ? patchVideo.allowVideoReels
-            : currentVideo.allowVideoReels,
-      };
-      const nextSite: ServerOverview['state']['site'] = {
-        ...prev.state.site,
+    const appliedAt = Date.now();
+    const nextHistory: ServerOverview['state']['site']['updateHistory'] = [
+      {
+        id: `upd_${appliedAt}`,
         version,
-        channel:
-          pkg.channel === 'beta' || pkg.channel === 'stable'
-            ? pkg.channel
-            : prev.state.site.channel,
-        announcementBanner:
-          typeof pkg.configPatch?.announcementBanner === 'string'
-            ? pkg.configPatch.announcementBanner.slice(0, 220)
-            : prev.state.site.announcementBanner,
-        maintenanceMode:
-          typeof pkg.configPatch?.maintenanceMode === 'boolean'
-            ? pkg.configPatch.maintenanceMode
-            : prev.state.site.maintenanceMode,
-        realUsersOnly:
-          typeof pkg.configPatch?.realUsersOnly === 'boolean'
-            ? pkg.configPatch.realUsersOnly
-            : prev.state.site.realUsersOnly,
-        videoRules: nextVideoRules,
-        updateHistory: nextHistory,
-      };
-      const nextFcm = {
-        enabled:
-          typeof pkg.configPatch?.fcm?.enabled === 'boolean'
-            ? pkg.configPatch.fcm.enabled
-            : prev.state.fcm?.enabled ?? true,
-        vapidKey:
-          typeof pkg.configPatch?.fcm?.vapidKey === 'string' && pkg.configPatch.fcm.vapidKey.trim()
-            ? pkg.configPatch.fcm.vapidKey.trim()
-            : prev.state.fcm?.vapidKey || '',
-      };
-      const nextState = { ...prev.state, fcm: nextFcm, site: nextSite };
-      saveLocalAdminState(nextState);
-      syncMetaFromSiteState(nextSite, {
-        purgeCaches: pkg.configPatch?.clearCaches !== false,
-        syncCloud: true,
-        fcmVapidKey: nextFcm.vapidKey,
-      });
-      setUpdateCheck((uc) =>
-        uc ? { ...uc, currentVersion: nextSite.version, hasUpdate: false } : uc
-      );
-      void refreshSiteMeta();
-      showToast(`Atualização v${nextSite.version} aplicada e ativa no site`);
-      return { ...prev, state: nextState };
+        source: entrySource,
+        notes,
+        appliedAt,
+      },
+      ...baseState.site.updateHistory,
+    ].slice(0, 20);
+    const patchVideo = pkg.configPatch?.videoRules;
+    const currentVideo = baseState.site.videoRules || DEFAULT_VIDEO_RULES;
+    const nextVideoRules: VideoRulesConfig = {
+      maxVideoSizeMB:
+        typeof patchVideo?.maxVideoSizeMB === 'number' && patchVideo.maxVideoSizeMB >= 1
+          ? Math.min(250, patchVideo.maxVideoSizeMB)
+          : currentVideo.maxVideoSizeMB,
+      maxReelDurationSec:
+        typeof patchVideo?.maxReelDurationSec === 'number' && patchVideo.maxReelDurationSec >= 5
+          ? Math.min(300, patchVideo.maxReelDurationSec)
+          : currentVideo.maxReelDurationSec,
+      allowVideoReels:
+        typeof patchVideo?.allowVideoReels === 'boolean'
+          ? patchVideo.allowVideoReels
+          : currentVideo.allowVideoReels,
+    };
+    const patchFeatures = pkg.configPatch?.features;
+    const currentFeatures = baseState.site.features || DEFAULT_SITE_FEATURES;
+    const nextFeatures: SiteFeaturesConfig = {
+      showSuggestions:
+        typeof patchFeatures?.showSuggestions === 'boolean'
+          ? patchFeatures.showSuggestions
+          : currentFeatures.showSuggestions,
+      enableTextPosts:
+        typeof patchFeatures?.enableTextPosts === 'boolean'
+          ? patchFeatures.enableTextPosts
+          : currentFeatures.enableTextPosts,
+      enableStoryMusic:
+        typeof patchFeatures?.enableStoryMusic === 'boolean'
+          ? patchFeatures.enableStoryMusic
+          : currentFeatures.enableStoryMusic,
+      enableStoryTemplates:
+        typeof patchFeatures?.enableStoryTemplates === 'boolean'
+          ? patchFeatures.enableStoryTemplates
+          : currentFeatures.enableStoryTemplates,
+      enableCalls:
+        typeof patchFeatures?.enableCalls === 'boolean'
+          ? patchFeatures.enableCalls
+          : currentFeatures.enableCalls,
+      showVersionBadge:
+        typeof patchFeatures?.showVersionBadge === 'boolean'
+          ? patchFeatures.showVersionBadge
+          : currentFeatures.showVersionBadge,
+    };
+    const nextSite: ServerOverview['state']['site'] = {
+      ...baseState.site,
+      version,
+      channel:
+        pkg.channel === 'beta' || pkg.channel === 'stable'
+          ? pkg.channel
+          : baseState.site.channel,
+      announcementBanner:
+        typeof pkg.configPatch?.announcementBanner === 'string'
+          ? pkg.configPatch.announcementBanner.slice(0, 220)
+          : baseState.site.announcementBanner,
+      maintenanceMode:
+        typeof pkg.configPatch?.maintenanceMode === 'boolean'
+          ? pkg.configPatch.maintenanceMode
+          : baseState.site.maintenanceMode,
+      realUsersOnly:
+        typeof pkg.configPatch?.realUsersOnly === 'boolean'
+          ? pkg.configPatch.realUsersOnly
+          : baseState.site.realUsersOnly,
+      updatedAt: appliedAt,
+      videoRules: nextVideoRules,
+      features: nextFeatures,
+      updateHistory: nextHistory,
+    };
+    const nextFcm = {
+      enabled:
+        typeof pkg.configPatch?.fcm?.enabled === 'boolean'
+          ? pkg.configPatch.fcm.enabled
+          : baseState.fcm?.enabled ?? true,
+      vapidKey:
+        typeof pkg.configPatch?.fcm?.vapidKey === 'string' && pkg.configPatch.fcm.vapidKey.trim()
+          ? pkg.configPatch.fcm.vapidKey.trim()
+          : baseState.fcm?.vapidKey || '',
+    };
+    const nextState: ServerOverview['state'] = { ...baseState, fcm: nextFcm, site: nextSite };
+
+    saveLocalAdminState(nextState);
+    setOverview((prev) => (prev ? { ...prev, state: nextState } : prev));
+    await syncMetaFromSiteState(nextSite, {
+      purgeCaches: pkg.configPatch?.clearCaches !== false,
+      syncCloud: true,
+      fcmVapidKey: nextFcm.vapidKey,
     });
+    setUpdateCheck((uc) =>
+      uc ? { ...uc, currentVersion: nextSite.version, hasUpdate: false } : uc
+    );
+    await refreshSiteMeta();
+    showToast(`Atualização v${nextSite.version} aplicada e ativa no site`);
   };
 
   const handleApplyRemoteUpdate = async () => {
     if (!updateCheck) return;
     if (!authStatus.serverAvailable) {
-      applyLocalUpdatePayload({
+      await applyLocalUpdatePayload({
         version: updateCheck.latestVersion,
         source: 'remote',
         notes: updateCheck.changelog,
         configPatch: {
           announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
           maintenanceMode: false,
+          features: {
+            showSuggestions: true,
+            enableTextPosts: true,
+            enableStoryMusic: true,
+            enableStoryTemplates: true,
+            enableCalls: true,
+            showVersionBadge: true,
+          },
           clearCaches: true,
         },
       });
@@ -2369,6 +2514,14 @@ export function AdminPanelView() {
           configPatch: {
             announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
             maintenanceMode: false,
+            features: {
+              showSuggestions: true,
+              enableTextPosts: true,
+              enableStoryMusic: true,
+              enableStoryTemplates: true,
+              enableCalls: true,
+              showVersionBadge: true,
+            },
             clearCaches: true,
           },
         }),
@@ -2390,7 +2543,7 @@ export function AdminPanelView() {
               }
             : prev
         );
-        syncMetaFromSiteState(data.site, {
+        await syncMetaFromSiteState(data.site, {
           purgeCaches: true,
           syncCloud: true,
           fcmVapidKey: data.fcm?.vapidKey,
@@ -2422,12 +2575,13 @@ export function AdminPanelView() {
           maintenanceMode?: boolean;
           realUsersOnly?: boolean;
           videoRules?: Partial<VideoRulesConfig>;
+          features?: Partial<SiteFeaturesConfig>;
           fcm?: { enabled?: boolean; vapidKey?: string };
           clearCaches?: boolean;
         };
       };
       if (!authStatus.serverAvailable) {
-        applyLocalUpdatePayload({ ...parsed, source: 'upload' });
+        await applyLocalUpdatePayload({ ...parsed, source: 'upload' });
         return;
       }
 
@@ -2458,7 +2612,7 @@ export function AdminPanelView() {
             }
           : prev
       );
-      syncMetaFromSiteState(data.site, {
+      await syncMetaFromSiteState(data.site, {
         purgeCaches: parsed?.configPatch?.clearCaches !== false,
         syncCloud: true,
         fcmVapidKey: data.fcm?.vapidKey,
@@ -2468,7 +2622,7 @@ export function AdminPanelView() {
           ? {
               ...prev,
               currentVersion: data.site!.version,
-              hasUpdate: prev.latestVersion !== data.site!.version,
+              hasUpdate: compareSemver(prev.latestVersion, data.site!.version) > 0,
             }
           : {
               currentVersion: data.site!.version,
@@ -2578,6 +2732,8 @@ create table if not exists ${schema}.lumina_posts (
   category text not null default 'Fotografia',
   aspect_ratio text default '4:5',
   is_reel boolean default false,
+  post_type text default 'media',
+  text_style text,
   audio_track text,
   media_urls jsonb not null default '[]'::jsonb,
   media_assets jsonb not null default '[]'::jsonb,
@@ -2594,6 +2750,8 @@ alter table ${schema}.lumina_posts add column if not exists location text;
 alter table ${schema}.lumina_posts add column if not exists category text default 'Fotografia';
 alter table ${schema}.lumina_posts add column if not exists aspect_ratio text default '4:5';
 alter table ${schema}.lumina_posts add column if not exists is_reel boolean default false;
+alter table ${schema}.lumina_posts add column if not exists post_type text default 'media';
+alter table ${schema}.lumina_posts add column if not exists text_style text;
 alter table ${schema}.lumina_posts add column if not exists audio_track text;
 alter table ${schema}.lumina_posts add column if not exists media_urls jsonb default '[]'::jsonb;
 alter table ${schema}.lumina_posts add column if not exists media_assets jsonb default '[]'::jsonb;
@@ -2608,7 +2766,13 @@ create table if not exists ${schema}.lumina_stories (
   id text primary key,
   author_id text references ${schema}.lumina_users(id) on delete cascade,
   author_uid text,
-  media_url text not null,
+  media_url text not null default '',
+  story_type text default 'media',
+  template_id text,
+  template_bg text,
+  template_text_color text,
+  music_url text,
+  music_title text,
   caption text,
   location text,
   viewed_by jsonb not null default '[]'::jsonb,
@@ -2619,7 +2783,13 @@ create table if not exists ${schema}.lumina_stories (
 
 alter table ${schema}.lumina_stories add column if not exists author_id text;
 alter table ${schema}.lumina_stories add column if not exists author_uid text;
-alter table ${schema}.lumina_stories add column if not exists media_url text;
+alter table ${schema}.lumina_stories add column if not exists media_url text default '';
+alter table ${schema}.lumina_stories add column if not exists story_type text default 'media';
+alter table ${schema}.lumina_stories add column if not exists template_id text;
+alter table ${schema}.lumina_stories add column if not exists template_bg text;
+alter table ${schema}.lumina_stories add column if not exists template_text_color text;
+alter table ${schema}.lumina_stories add column if not exists music_url text;
+alter table ${schema}.lumina_stories add column if not exists music_title text;
 alter table ${schema}.lumina_stories add column if not exists caption text;
 alter table ${schema}.lumina_stories add column if not exists location text;
 alter table ${schema}.lumina_stories add column if not exists viewed_by jsonb default '[]'::jsonb;
@@ -3210,7 +3380,7 @@ WORDPRESS_APP_PASSWORD=
   const handleDownloadWordPressPluginZip = () => {
     const entries = buildWordPressPluginEntries({
       siteTitle: overview?.state.wordpress.siteTitle || 'Lumina Editorial WP',
-      siteVersion: overview?.state.site.version || '2.5.0',
+      siteVersion: overview?.state.site.version || LUMINA_CURRENT_RELEASE_VERSION,
     });
     const blob = createBrowserZipBlob(entries);
     triggerBlobDownload(blob, 'lumina-bridge-plugin.zip');
@@ -3602,7 +3772,7 @@ ${itemsXml}
       <header className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-zinc-800">
         <div>
           <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-            Lumina Admin · v{state?.site.version || '2.4.0'} · Exclusivo ({effectiveAdminEmail})
+            Lumina Admin · v{state?.site.version || LUMINA_CURRENT_RELEASE_VERSION} · Exclusivo ({effectiveAdminEmail})
           </p>
           <h1 className="text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">
             Painel Administrativo e Infraestrutura
@@ -5764,12 +5934,62 @@ ${itemsXml}
                 />
               </label>
 
+              <div className="space-y-2 pt-1">
+                <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                  Recursos dinâmicos ativos no site
+                </p>
+                {[
+                  { key: 'showSuggestions' as const, label: 'Sugestões para Você na barra lateral' },
+                  { key: 'enableTextPosts' as const, label: 'Publicações de texto no feed' },
+                  { key: 'enableStoryMusic' as const, label: 'Música MP3 nos Stories' },
+                  { key: 'enableStoryTemplates' as const, label: 'Templates coloridos nos Stories' },
+                  { key: 'enableCalls' as const, label: 'Chamadas de áudio e vídeo no bate-papo' },
+                  { key: 'showVersionBadge' as const, label: 'Selo de versão e novidades no rodapé' },
+                ].map((feat) => {
+                  const activeFeatures = state.site.features || DEFAULT_SITE_FEATURES;
+                  return (
+                    <label
+                      key={feat.key}
+                      className="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200"
+                    >
+                      <span>{feat.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={activeFeatures[feat.key] !== false}
+                        onChange={(e) =>
+                          setOverview((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  state: {
+                                    ...prev.state,
+                                    site: {
+                                      ...prev.state.site,
+                                      features: {
+                                        ...DEFAULT_SITE_FEATURES,
+                                        ...(prev.state.site.features || {}),
+                                        [feat.key]: e.target.checked,
+                                      },
+                                    },
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-4 w-4 accent-sky-600"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+
               <button
                 type="button"
                 onClick={() =>
                   persistSiteRulesAndFlags({
                     announcementBanner: state.site.announcementBanner,
                     maintenanceMode: state.site.maintenanceMode,
+                    features: state.site.features || DEFAULT_SITE_FEATURES,
                   })
                 }
                 className="h-10 w-full rounded-xl bg-zinc-950 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"

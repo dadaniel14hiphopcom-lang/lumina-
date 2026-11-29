@@ -234,6 +234,10 @@ function getSupabaseKeys(fallbackPublicAnonKey?: string) {
   };
 }
 
+export function hasServerSupabaseWriteKey(config: SupabaseRuntimeConfig): boolean {
+  return Boolean(config.projectUrl && getSupabaseKeys(config.anonKey).hasKeys);
+}
+
 function isJwtLike(token?: string): boolean {
   const parts = (token || '').trim().split('.');
   return parts.length === 3 && parts.every((p) => p.length > 0);
