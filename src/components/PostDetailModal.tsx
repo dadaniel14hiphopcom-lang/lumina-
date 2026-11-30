@@ -12,12 +12,14 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { shouldCoverPost } from '../utils/contentModeration';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { RichCaption } from './RichCaption';
+import { SensitiveContentCover } from './SensitiveContentCover';
 
 export function PostDetailModal() {
   const {
@@ -34,12 +36,18 @@ export function PostDetailModal() {
     deletePost,
     openProfile,
     setSharePostId,
+    siteMeta,
   } = useSocial();
 
   const [slide, setSlide] = useState(0);
   const [composerOpen, setComposerOpen] = useState(false);
   const [commentText, setCommentText] = useState('');
-  const [replyingTo, setReplyingTo] = useState<{ id: string; username: string } | null>(null);
+  const [replyingTo, setReplyingTo] = useState<{
+    id: string;
+    username: string;
+    userId?: string;
+  } | null>(null);
+  const [revealedSensitive, setRevealedSensitive] = useState(false);
   const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   const post = posts.find((p) => p.id === selectedPostId);
@@ -50,6 +58,7 @@ export function PostDetailModal() {
     setCommentText('');
     setReplyingTo(null);
     setComposerOpen(false);
+    setRevealedSensitive(false);
   }, [selectedPostId]);
 
   useEffect(() => {
@@ -73,14 +82,26 @@ export function PostDetailModal() {
   const isLikePending = pendingLikePostIds.includes(post.id);
   const isSaved = post.savedBy.includes(currentUser.id);
   const isOwn = post.authorId === currentUser.id;
+  const coverCheck = shouldCoverPost(post, siteMeta.contentModeration);
+  const isCovered = coverCheck.cover;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentText.trim()) return;
-    addComment(post.id, commentText, replyingTo?.id);
+    const ok = addComment(
+      post.id,
+      commentText,
+      replyingTo?.id,
+      replyingTo ? { userId: replyingTo.userId, username: replyingTo.username } : undefined
+    );
+    if (!ok) return;
     setCommentText('');
-    setReplyingTo(null);
-    setComposerOpen(false);
+    if (replyingTo) {
+      setComposerOpen(true);
+      window.setTimeout(() => commentInputRef.current?.focus(), 30);
+    } else {
+      setComposerOpen(false);
+    }
   };
 
   return (
@@ -108,61 +129,93 @@ export function PostDetailModal() {
         {post.postType === 'text' || post.media.length === 0 ? (() => {
           const textTheme = getTextPostTheme(post.textStyle);
           return (
-            <div
-              className={`relative flex h-[34vh] max-h-[280px] w-full shrink-0 flex-col justify-center overflow-y-auto p-6 md:h-full md:max-h-none md:flex-1 md:p-10 ${textTheme.cardClass}`}
-            >
-              <span className={`mb-3 text-[11px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
-                {post.category}
-              </span>
-              <div className={`whitespace-pre-wrap break-words font-serif text-xl leading-relaxed md:text-2xl ${textTheme.textClass}`}>
-                <RichCaption text={post.caption} />
-              </div>
+            <div className="relative h-[34vh] max-h-[280px] w-full shrink-0 md:h-full md:max-h-none md:flex-1">
+              <SensitiveContentCover
+                covered={isCovered}
+                revealed={revealedSensitive}
+                onReveal={(e) => {
+                  e.stopPropagation();
+                  setRevealedSensitive(true);
+                }}
+                onHide={(e) => {
+                  e.stopPropagation();
+                  setRevealedSensitive(false);
+                }}
+                reason={coverCheck.reason || post.sensitiveReason}
+              >
+                <div
+                  className={`relative flex h-full w-full flex-col justify-center overflow-y-auto p-6 md:p-10 ${textTheme.cardClass}`}
+                >
+                  <span className={`mb-3 text-[11px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
+                    {post.category}
+                  </span>
+                  <div className={`whitespace-pre-wrap break-words font-serif text-xl leading-relaxed md:text-2xl ${textTheme.textClass}`}>
+                    <RichCaption text={post.caption} />
+                  </div>
+                </div>
+              </SensitiveContentCover>
             </div>
           );
         })() : (
           <div className="relative flex h-[34vh] max-h-[260px] w-full shrink-0 items-center justify-center bg-black md:h-full md:max-h-none md:flex-1">
-            {isVideoAsset(post.media[slide]) ? (
-              <video
-                src={resolvePlayableMediaUrl(post.media[slide]?.url)}
-                controls
-                autoPlay
-                playsInline
-                loop
-                className="max-h-full w-full object-contain"
-                style={{ filter: post.media[slide]?.filterCss || 'none' }}
-              />
-            ) : (
-              <MediaImage
-                src={post.media[slide]?.url}
-                alt={post.media[slide]?.alt || post.caption}
-                className="max-h-full w-full object-contain"
-              />
-            )}
+            <SensitiveContentCover
+              covered={isCovered}
+              revealed={revealedSensitive}
+              onReveal={(e) => {
+                e.stopPropagation();
+                setRevealedSensitive(true);
+              }}
+              onHide={(e) => {
+                e.stopPropagation();
+                setRevealedSensitive(false);
+              }}
+              reason={coverCheck.reason || post.sensitiveReason}
+            >
+              <div className="relative flex h-full w-full items-center justify-center bg-black">
+                {isVideoAsset(post.media[slide]) ? (
+                  <video
+                    src={resolvePlayableMediaUrl(post.media[slide]?.url)}
+                    controls
+                    autoPlay
+                    playsInline
+                    loop
+                    className="max-h-full w-full object-contain"
+                    style={{ filter: post.media[slide]?.filterCss || 'none' }}
+                  />
+                ) : (
+                  <MediaImage
+                    src={post.media[slide]?.url}
+                    alt={post.media[slide]?.alt || post.caption}
+                    className="max-h-full w-full object-contain"
+                  />
+                )}
 
-            {post.media.length > 1 && (
-              <>
-                {slide > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSlide((s) => s - 1)}
-                    aria-label="Imagem anterior"
-                    className="absolute top-1/2 left-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
-                  >
-                    <ChevronLeft className="h-5 w-5" />
-                  </button>
+                {post.media.length > 1 && (
+                  <>
+                    {slide > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSlide((s) => s - 1)}
+                        aria-label="Imagem anterior"
+                        className="absolute top-1/2 left-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+                      >
+                        <ChevronLeft className="h-5 w-5" />
+                      </button>
+                    )}
+                    {slide < post.media.length - 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setSlide((s) => s + 1)}
+                        aria-label="Próxima imagem"
+                        className="absolute top-1/2 right-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+                      >
+                        <ChevronRight className="h-5 w-5" />
+                      </button>
+                    )}
+                  </>
                 )}
-                {slide < post.media.length - 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setSlide((s) => s + 1)}
-                    aria-label="Próxima imagem"
-                    className="absolute top-1/2 right-3 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
-                  >
-                    <ChevronRight className="h-5 w-5" />
-                  </button>
-                )}
-              </>
-            )}
+              </div>
+            </SensitiveContentCover>
           </div>
         )}
 
@@ -295,7 +348,11 @@ export function PostDetailModal() {
                           <button
                             type="button"
                             onClick={() => {
-                              setReplyingTo({ id: comment.id, username: cUser.username });
+                              setReplyingTo({
+                                id: comment.id,
+                                username: cUser.username,
+                                userId: cUser.id,
+                              });
                               setComposerOpen(true);
                             }}
                             className="font-semibold hover:text-zinc-800 dark:hover:text-zinc-200"
@@ -326,15 +383,51 @@ export function PostDetailModal() {
                           if (!rUser) return null;
                           return (
                             <div key={rep.id} className="flex items-start gap-2.5">
-                              <AvatarRing src={rUser.avatarUrl} alt={rUser.username} size="xs" />
+                              <AvatarRing
+                                src={rUser.avatarUrl}
+                                alt={rUser.username}
+                                size="xs"
+                                onClick={() => {
+                                  setSelectedPostId(null);
+                                  openProfile(rUser.id);
+                                }}
+                              />
                               <div className="min-w-0 flex-1">
+                                {rep.replyToUsername && (
+                                  <p className="mb-0.5 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                                    em resposta a @{rep.replyToUsername}
+                                  </p>
+                                )}
                                 <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
-                                  <span className="mr-1.5 font-semibold">{rUser.username}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedPostId(null);
+                                      openProfile(rUser.id);
+                                    }}
+                                    className="mr-1.5 font-semibold hover:underline"
+                                  >
+                                    {rUser.username}
+                                  </button>
                                   <RichCaption text={rep.text} />
                                 </p>
-                                <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                                  {formatRelativeTime(rep.createdAt)}
-                                </span>
+                                <div className="mt-0.5 flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                                  <span>{formatRelativeTime(rep.createdAt)}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReplyingTo({
+                                        id: comment.id,
+                                        username: rUser.username,
+                                        userId: rUser.id,
+                                      });
+                                      setComposerOpen(true);
+                                    }}
+                                    className="font-semibold hover:text-zinc-800 dark:hover:text-zinc-200"
+                                  >
+                                    Responder
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           );
@@ -408,13 +501,15 @@ export function PostDetailModal() {
               <div className="space-y-2">
                 {replyingTo && (
                   <div className="flex items-center justify-between rounded-lg bg-zinc-100 px-3 py-1.5 text-xs text-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
-                    <span>Respondendo a @{replyingTo.username}</span>
+                    <span className="truncate">
+                      Respondendo na conversa com <strong>@{replyingTo.username}</strong>
+                    </span>
                     <button
                       type="button"
                       onClick={() => setReplyingTo(null)}
-                      className="font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                      className="shrink-0 font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
                     >
-                      Cancelar
+                      Sair da conversa
                     </button>
                   </div>
                 )}

@@ -66,6 +66,7 @@ import {
   subscribeToCallSignalsInCloud,
   subscribeToCloudState,
   syncSiteMetaToCloud,
+  toggleNotificationReadInCloud,
   updatePostInteractionInCloud,
   updateProfileFollowersInCloud,
   updateStoryInteractionInCloud,
@@ -106,9 +107,16 @@ import {
   extractGoogleOAuthTokenFromCredentialResult,
 } from '../lib/fcmDiagnostics';
 import {
+  isNotificationSoundEnabled,
+  playNotificationSound,
+  setNotificationSoundEnabled as persistNotificationSoundEnabled,
+  unlockNotificationAudio,
+} from '../lib/notificationSounds';
+import {
   ActiveCallSession,
   CallSignalPayload,
   CallType,
+  ContentModerationConfig,
   DirectThread,
   InviteRecord,
   NavSection,
@@ -123,6 +131,11 @@ import {
   VideoRulesConfig,
   WebPushPreferences,
 } from '../types';
+import {
+  DEFAULT_CONTENT_MODERATION,
+  moderateSubmission,
+  normalizeContentModeration,
+} from '../utils/contentModeration';
 import {
   compareSemver,
   LUMINA_260_ANNOUNCEMENT_BANNER,
@@ -163,11 +176,93 @@ const STORAGE_KEY = 'lumina_social_v1';
 const INVITES_KEY = 'lumina_invites_v1';
 const CREDENTIALS_KEY = 'lumina_user_credentials_v1';
 const ADMIN_USER_FLAGS_KEY = 'lumina_admin_user_flags_v1';
+const DELETED_USERS_TOMBSTONE_KEY = 'lumina_deleted_users_v1';
 const THREAD_READ_WATERMARK_KEY = 'lumina_thread_read_v1';
 const NOTIF_READ_IDS_KEY = 'lumina_notif_read_ids_v1';
+const NOTIF_UNREAD_OVERRIDE_KEY = 'lumina_notif_unread_override_v1';
 const CHAT_PREFS_KEY = 'lumina_chat_prefs_v1';
 const REALTIME_CHANNEL = 'lumina_realtime_sync_v1';
 const PRESENCE_STALE_MS = 120_000;
+
+interface DeletedUsersTombstone {
+  ids: string[];
+  handles: string[];
+}
+
+function loadDeletedUserTombstones(): DeletedUsersTombstone {
+  try {
+    const raw = localStorage.getItem(DELETED_USERS_TOMBSTONE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DeletedUsersTombstone>;
+      return {
+        ids: Array.isArray(parsed?.ids)
+          ? parsed.ids.filter((v): v is string => typeof v === 'string').slice(-500)
+          : [],
+        handles: Array.isArray(parsed?.handles)
+          ? parsed.handles
+              .filter((v): v is string => typeof v === 'string')
+              .map((h) => h.trim().toLowerCase().replace(/^@/, ''))
+              .filter(Boolean)
+              .slice(-500)
+          : [],
+      };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { ids: [], handles: [] };
+}
+
+function saveDeletedUserTombstones(tombstones: DeletedUsersTombstone): void {
+  try {
+    localStorage.setItem(
+      DELETED_USERS_TOMBSTONE_KEY,
+      JSON.stringify({
+        ids: Array.from(new Set(tombstones.ids)).slice(-500),
+        handles: Array.from(new Set(tombstones.handles)).slice(-500),
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function recordDeletedUserTombstones(
+  ids: string[],
+  handles: string[]
+): DeletedUsersTombstone {
+  const prev = loadDeletedUserTombstones();
+  const next: DeletedUsersTombstone = {
+    ids: Array.from(new Set([...prev.ids, ...ids.filter(Boolean)])).slice(-500),
+    handles: Array.from(
+      new Set([
+        ...prev.handles,
+        ...handles
+          .map((h) => h.trim().toLowerCase().replace(/^@/, ''))
+          .filter(Boolean),
+      ])
+    ).slice(-500),
+  };
+  saveDeletedUserTombstones(next);
+  return next;
+}
+
+function isUserTombstoned(
+  user: Partial<UserProfile>,
+  tombstones: DeletedUsersTombstone
+): boolean {
+  if (!user) return false;
+  if (user.id && tombstones.ids.includes(user.id)) return true;
+  if (user.uid && tombstones.ids.includes(user.uid)) return true;
+  const cleanHandle =
+    typeof user.username === 'string'
+      ? user.username.trim().toLowerCase().replace(/^@/, '')
+      : '';
+  if (cleanHandle && !user.isDemoSeed && tombstones.handles.includes(cleanHandle)) {
+    return true;
+  }
+  return false;
+}
 
 export function isUserEffectivelyOnline(
   user?: Partial<UserProfile> | null,
@@ -270,20 +365,51 @@ function saveReadNotifIds(ids: Set<string>): void {
   }
 }
 
+function loadUnreadOverrideNotifIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(NOTIF_UNREAD_OVERRIDE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((v): v is string => typeof v === 'string').slice(-400));
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return new Set();
+}
+
+function saveUnreadOverrideNotifIds(ids: Set<string>): void {
+  try {
+    localStorage.setItem(NOTIF_UNREAD_OVERRIDE_KEY, JSON.stringify(Array.from(ids).slice(-400)));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
 function mergeNotificationsSmart(
   localList: NotificationItem[],
   remoteList: NotificationItem[],
-  readIds: Set<string>
+  readIds: Set<string>,
+  unreadOverrideIds?: Set<string>
 ): NotificationItem[] {
   const map = new Map<string, NotificationItem>();
   for (const item of localList) {
     if (!item?.id) continue;
-    map.set(item.id, readIds.has(item.id) && !item.read ? { ...item, read: true } : item);
+    if (unreadOverrideIds?.has(item.id)) {
+      map.set(item.id, { ...item, read: false });
+    } else {
+      map.set(item.id, readIds.has(item.id) && !item.read ? { ...item, read: true } : item);
+    }
   }
   for (const item of remoteList) {
     if (!item?.id) continue;
     const prev = map.get(item.id);
-    const isRead = Boolean(prev?.read || item.read || readIds.has(item.id));
+    const forcedUnread = Boolean(unreadOverrideIds?.has(item.id));
+    const isRead = forcedUnread
+      ? false
+      : Boolean(prev?.read || item.read || readIds.has(item.id));
     map.set(item.id, prev ? { ...prev, ...item, read: isRead } : { ...item, read: isRead });
   }
   return Array.from(map.values())
@@ -487,6 +613,7 @@ const DEFAULT_SITE_META: SiteMeta = {
   realUsersOnly: true,
   videoRules: DEFAULT_VIDEO_RULES,
   features: DEFAULT_SITE_FEATURES,
+  contentModeration: { ...DEFAULT_CONTENT_MODERATION },
   fcmVapidKey: '',
 };
 
@@ -577,25 +704,31 @@ async function readFeedCacheSnapshot(): Promise<{
 }
 
 function loadInitialState(): PersistedState {
-  const cachedRealUsers = readCachedProfilesSync();
+  const tombstones = loadDeletedUserTombstones();
+  const deletedIdSet = new Set(tombstones.ids);
+  const cachedRealUsers = readCachedProfilesSync().filter(
+    (u) => !isUserTombstoned(u, tombstones)
+  );
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as PersistedState;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.posts)) {
-        const mappedUsers = parsed.users.map((u) => {
-          const seedMatch = SEED_USERS.find((s) => s.id === u.id);
-          return {
-            ...u,
-            isOnline: u.isOnline !== undefined ? u.isOnline : seedMatch?.isOnline ?? false,
-            coverUrl: u.coverUrl || seedMatch?.coverUrl,
-            isDemoSeed: seedMatch
-              ? seedMatch.isDemoSeed
-              : u.isDemoSeed !== undefined
-              ? u.isDemoSeed
-              : false,
-          };
-        });
+        const mappedUsers = parsed.users
+          .map((u) => {
+            const seedMatch = SEED_USERS.find((s) => s.id === u.id);
+            return {
+              ...u,
+              isOnline: u.isOnline !== undefined ? u.isOnline : seedMatch?.isOnline ?? false,
+              coverUrl: u.coverUrl || seedMatch?.coverUrl,
+              isDemoSeed: seedMatch
+                ? seedMatch.isDemoSeed
+                : u.isDemoSeed !== undefined
+                ? u.isDemoSeed
+                : false,
+            };
+          })
+          .filter((u) => !isUserTombstoned(u, tombstones));
         const mergedUsers =
           cachedRealUsers.length > 0
             ? mergeUsersSmart(mappedUsers, cachedRealUsers)
@@ -607,6 +740,18 @@ function loadInitialState(): PersistedState {
           ...parsed,
           isAuthenticated: canRestoreAuth,
           users: mergedUsers,
+          posts: parsed.posts.filter(
+            (p) =>
+              !deletedIdSet.has(p.authorId) &&
+              !(p.authorUid && deletedIdSet.has(p.authorUid))
+          ),
+          stories: Array.isArray(parsed.stories)
+            ? parsed.stories.filter(
+                (s) =>
+                  !deletedIdSet.has(s.authorId) &&
+                  !(s.authorUid && deletedIdSet.has(s.authorUid))
+              )
+            : SEED_STORIES,
         };
       }
     }
@@ -785,7 +930,12 @@ interface SocialContextValue {
   toggleLikePost: (postId: string) => void;
   pendingLikePostIds: string[];
   toggleSavePost: (postId: string) => void;
-  addComment: (postId: string, text: string, parentCommentId?: string) => void;
+  addComment: (
+    postId: string,
+    text: string,
+    parentCommentId?: string,
+    replyTarget?: { userId?: string; username?: string }
+  ) => boolean;
   toggleLikeComment: (postId: string, commentId: string) => void;
   deletePost: (postId: string) => void;
 
@@ -805,7 +955,8 @@ interface SocialContextValue {
     aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
     isReel?: boolean;
     audioTrack?: string;
-  }) => void;
+    sensitiveContent?: boolean;
+  }) => boolean;
 
   publishStory: (payload: {
     mediaUrl: string;
@@ -817,7 +968,8 @@ interface SocialContextValue {
     templateTextColor?: string;
     musicUrl?: string;
     musicTitle?: string;
-  }) => void;
+    sensitiveContent?: boolean;
+  }) => boolean;
   markStoryViewed: (storyId: string) => void;
   reactToStory: (storyId: string, emoji: string) => void;
 
@@ -879,6 +1031,10 @@ interface SocialContextValue {
   toggleMinimizeCall: () => void;
 
   markNotificationsRead: () => void;
+  toggleNotificationRead: (notifId: string, forceRead?: boolean) => void;
+  notificationSoundEnabled: boolean;
+  toggleNotificationSound: () => void;
+  testNotificationSound: () => void;
   addRecentSearch: (term: string) => void;
   clearRecentSearches: () => void;
   resetDemoData: () => void;
@@ -970,21 +1126,25 @@ function mergeUsersSmart(
   remoteList: UserProfile[],
   flagOverrides?: AdminUserFlagOverrideMap
 ): UserProfile[] {
-  const result: UserProfile[] = localList.map((u) => {
-    const ov = resolveFlagOverrideForUser(u, flagOverrides);
-    return {
-      ...u,
-      avatarUrl: u.avatarUrl || '/og-preview.jpg',
-      followers: Array.isArray(u.followers) ? u.followers : [],
-      following: Array.isArray(u.following) ? u.following : [],
-      ...(ov && typeof ov.verified === 'boolean' ? { verified: ov.verified } : {}),
-      ...(ov && typeof ov.boosted === 'boolean' ? { boosted: ov.boosted } : {}),
-      ...(ov && typeof ov.restricted === 'boolean' ? { restricted: ov.restricted } : {}),
-    };
-  });
+  const tombstones = loadDeletedUserTombstones();
+  const result: UserProfile[] = localList
+    .filter((u) => !isUserTombstoned(u, tombstones))
+    .map((u) => {
+      const ov = resolveFlagOverrideForUser(u, flagOverrides);
+      return {
+        ...u,
+        avatarUrl: u.avatarUrl || '/og-preview.jpg',
+        followers: Array.isArray(u.followers) ? u.followers : [],
+        following: Array.isArray(u.following) ? u.following : [],
+        ...(ov && typeof ov.verified === 'boolean' ? { verified: ov.verified } : {}),
+        ...(ov && typeof ov.boosted === 'boolean' ? { boosted: ov.boosted } : {}),
+        ...(ov && typeof ov.restricted === 'boolean' ? { restricted: ov.restricted } : {}),
+      };
+    });
 
   for (const rawRemote of remoteList) {
     if (!rawRemote || !rawRemote.id || !rawRemote.username) continue;
+    if (isUserTombstoned(rawRemote, tombstones)) continue;
     const remote: UserProfile = {
       ...rawRemote,
       avatarUrl: rawRemote.avatarUrl || '/og-preview.jpg',
@@ -1300,10 +1460,22 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     checking: boolean;
     setupRequired: boolean;
     serverAvailable: boolean;
-  }>({
-    checking: true,
-    setupRequired: false,
-    serverAvailable: false,
+  }>(() => {
+    let hasLocalState = false;
+    try {
+      hasLocalState = Boolean(localStorage.getItem(STORAGE_KEY));
+    } catch {
+      hasLocalState = false;
+    }
+    const hasLocalEvidence =
+      hasStaticAdminPasscode() ||
+      hasCompletedStaticSetup() ||
+      hasLocalState;
+    return {
+      checking: !hasLocalEvidence,
+      setupRequired: false,
+      serverAvailable: false,
+    };
   });
 
   const openAuthModal = (mode: 'register' | 'login') => {
@@ -1317,10 +1489,26 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const skipNextInvitesBroadcastRef = useRef(false);
   const skipNextServerPushRef = useRef(false);
   const lastServerUpdatedAtRef = useRef(0);
+  const pullServerStateInFlightRef = useRef(false);
   const serverAdminFlagsRef = useRef<AdminUserFlagOverrideMap>({});
   const pendingAdminFlagsRef = useRef<AdminUserFlagOverrideMap>({});
   const threadReadWatermarkRef = useRef<Record<string, number>>(loadThreadReadWatermarks());
   const readNotifIdsRef = useRef<Set<string>>(loadReadNotifIds());
+  const unreadOverrideNotifIdsRef = useRef<Set<string>>(loadUnreadOverrideNotifIds());
+  const [notificationSoundEnabled, setNotificationSoundEnabledState] = useState<boolean>(() =>
+    isNotificationSoundEnabled()
+  );
+  const notificationSoundEnabledRef = useRef(notificationSoundEnabled);
+  notificationSoundEnabledRef.current = notificationSoundEnabled;
+  const notifSoundBaselineRef = useRef<{
+    ready: boolean;
+    seenIds: Set<string>;
+    mountedAt: number;
+  }>({
+    ready: false,
+    seenIds: new Set(state.notifications.map((n) => n.id)),
+    mountedAt: Date.now(),
+  });
   const [typingByUserId, setTypingByUserId] = useState<Record<string, number>>({});
   const lastTypingEmitRef = useRef<Record<string, number>>({});
   const [pendingLikePostIds, setPendingLikePostIds] = useState<string[]>([]);
@@ -1356,6 +1544,50 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   currentUserIdRef.current = state.currentUserId;
   const siteMetaRef = useRef(siteMeta);
   siteMetaRef.current = siteMeta;
+
+  useEffect(() => {
+    notifSoundBaselineRef.current.ready = true;
+    const onFirstGesture = () => {
+      unlockNotificationAudio();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
+    window.addEventListener('keydown', onFirstGesture, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture);
+      window.removeEventListener('keydown', onFirstGesture);
+    };
+  }, []);
+
+  const notifySoundForFreshItems = (incoming: NotificationItem[]) => {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const baseline = notifSoundBaselineRef.current;
+    if (!baseline.ready || !notificationSoundEnabledRef.current) {
+      for (const n of incoming) {
+        if (n?.id) baseline.seenIds.add(n.id);
+      }
+      return;
+    }
+    const me = usersRef.current.find((u) => u.id === currentUserIdRef.current);
+    const myIds = new Set([currentUserIdRef.current, me?.uid || ''].filter(Boolean));
+    const now = Date.now();
+    const freshForMe: NotificationItem[] = [];
+    for (const item of incoming) {
+      if (!item?.id) continue;
+      const alreadySeen = baseline.seenIds.has(item.id);
+      baseline.seenIds.add(item.id);
+      if (alreadySeen) continue;
+      if (!myIds.has(item.recipientId)) continue;
+      if (myIds.has(item.actorId)) continue;
+      if (item.read) continue;
+      if (now - item.createdAt < 60_000 && item.createdAt >= baseline.mountedAt - 5_000) {
+        freshForMe.push(item);
+      }
+    }
+    if (freshForMe.length > 0) {
+      const latest = freshForMe.sort((a, b) => b.createdAt - a.createdAt)[0];
+      playNotificationSound(latest.type);
+    }
+  };
 
   const getActiveAdminFlagOverrides = (): AdminUserFlagOverrideMap => {
     const now = Date.now();
@@ -1433,6 +1665,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 updatedAt: nextMeta.updatedAt,
                 videoRules: nextMeta.videoRules,
                 features: nextMeta.features,
+                contentModeration: nextMeta.contentModeration,
               },
             })
           );
@@ -1447,7 +1680,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const refreshSiteMeta = async () => {
     let loadedFromServer = false;
     try {
-      const res = await fetch('/api/site/meta', { cache: 'no-store' });
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      const res = await fetch('/api/site/meta', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
         setServerSyncAvailable(true);
@@ -1470,6 +1709,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             realUsersOnly: Boolean(data.realUsersOnly),
             videoRules: normalizeVideoRules(data.videoRules),
             features: normalizeSiteFeatures(data.features),
+            contentModeration: normalizeContentModeration(data.contentModeration),
             fcmVapidKey: typeof data.fcmVapidKey === 'string' ? data.fcmVapidKey : '',
           };
           loadedFromServer = true;
@@ -1528,6 +1768,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 features: parsed.site.features
                   ? normalizeSiteFeatures(parsed.site.features)
                   : cur.features,
+                contentModeration: parsed.site.contentModeration
+                  ? normalizeContentModeration(parsed.site.contentModeration)
+                  : cur.contentModeration,
                 fcmVapidKey: localVapid || cur.fcmVapidKey || '',
               };
               applySiteMetaIfFresher(candidate, { mirrorLocal: false });
@@ -1545,7 +1788,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const refreshSetupStatus = async () => {
     try {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 1500);
       const res = await fetch('/api/admin/auth/status', {
         cache: 'no-store',
         signal: controller.signal,
@@ -1577,9 +1820,16 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       // Static hosting or unreachable API fallback
     }
 
+    let hasStoredSocial = false;
+    try {
+      hasStoredSocial = Boolean(localStorage.getItem(STORAGE_KEY));
+    } catch {
+      hasStoredSocial = false;
+    }
     const staticReady =
       hasStaticAdminPasscode() ||
       hasCompletedStaticSetup() ||
+      hasStoredSocial ||
       isExclusiveAdminUser(auth.currentUser);
     setConfiguredAdminEmail(getConfiguredStaticAdminEmail());
     setSetupState({
@@ -2015,6 +2265,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         },
         onNotifications: (cloudNotifs) => {
           if (cloudNotifs.length === 0) return;
+          notifySoundForFreshItems(cloudNotifs);
           skipNextStateBroadcastRef.current = true;
           skipNextServerPushRef.current = true;
           setState((prev) => ({
@@ -2022,7 +2273,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             notifications: mergeNotificationsSmart(
               prev.notifications,
               cloudNotifs,
-              readNotifIdsRef.current
+              readNotifIdsRef.current,
+              unreadOverrideNotifIdsRef.current
             ),
           }));
         },
@@ -2075,7 +2327,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     const qs = activeIds.length > 0 ? `?userIds=${encodeURIComponent(activeIds.join(','))}` : '';
 
     try {
-      const res = await fetch(`/api/social/state${qs}`);
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(`/api/social/state${qs}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
         setServerSyncAvailable(true);
@@ -2089,13 +2347,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             threads?: DirectThread[];
             notifications?: NotificationItem[];
             userFlagOverrides?: AdminUserFlagOverrideMap;
+            deletedUserIds?: string[];
+            deletedUserHandles?: string[];
           } | null;
         };
         const remote = data.state;
+        if (remote?.deletedUserIds || remote?.deletedUserHandles) {
+          recordDeletedUserTombstones(
+            Array.isArray(remote.deletedUserIds) ? remote.deletedUserIds : [],
+            Array.isArray(remote.deletedUserHandles) ? remote.deletedUserHandles : []
+          );
+        }
         if (remote?.userFlagOverrides && typeof remote.userFlagOverrides === 'object') {
           serverAdminFlagsRef.current = remote.userFlagOverrides;
         }
         if (remote && Array.isArray(remote.users) && Array.isArray(remote.posts)) {
+          const tombstones = loadDeletedUserTombstones();
+          const deletedIdSet = new Set(tombstones.ids);
           const activeFlags = getActiveAdminFlagOverrides();
           collected = mergeUsersSmart([], remote.users, activeFlags);
           void upsertCachedProfiles(collected.filter((u) => !u.isDemoSeed));
@@ -2111,9 +2379,21 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             return {
               ...prev,
               users: mergeUsersSmart(prev.users, remote.users!, activeFlags),
-              posts: mergeRecordsById(prev.posts, remote.posts!).sort((a, b) => b.createdAt - a.createdAt),
+              posts: mergeRecordsById(prev.posts, remote.posts!)
+                .filter(
+                  (p) =>
+                    !deletedIdSet.has(p.authorId) &&
+                    !(p.authorUid && deletedIdSet.has(p.authorUid))
+                )
+                .sort((a, b) => b.createdAt - a.createdAt),
               stories: Array.isArray(remote.stories)
-                ? mergeRecordsById(prev.stories, remote.stories).sort((a, b) => b.createdAt - a.createdAt)
+                ? mergeRecordsById(prev.stories, remote.stories)
+                    .filter(
+                      (s) =>
+                        !deletedIdSet.has(s.authorId) &&
+                        !(s.authorUid && deletedIdSet.has(s.authorUid))
+                    )
+                    .sort((a, b) => b.createdAt - a.createdAt)
                 : prev.stories,
               threads: Array.isArray(remote.threads)
                 ? mergeThreadsSmart(
@@ -2127,7 +2407,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 ? mergeNotificationsSmart(
                     prev.notifications,
                     remote.notifications,
-                    readNotifIdsRef.current
+                    readNotifIdsRef.current,
+                    unreadOverrideNotifIdsRef.current
                   )
                 : prev.notifications,
             };
@@ -2536,171 +2817,224 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     const pullServerState = async () => {
-      const activeUser = usersRef.current.find((u) => u.id === currentUserIdRef.current);
-      const activeIds =
-        isAuthenticatedRef.current && activeUser && !activeUser.isDemoSeed
-          ? [activeUser.id, activeUser.uid || ''].filter(Boolean)
-          : [];
-      const qs = activeIds.length > 0 ? `?userIds=${encodeURIComponent(activeIds.join(','))}` : '';
-      const sbConfig = getBrowserSupabaseConfig();
+      if (pullServerStateInFlightRef.current) return;
+      pullServerStateInFlightRef.current = true;
+      try {
+        const activeUser = usersRef.current.find((u) => u.id === currentUserIdRef.current);
+        const activeIds =
+          isAuthenticatedRef.current && activeUser && !activeUser.isDemoSeed
+            ? [activeUser.id, activeUser.uid || ''].filter(Boolean)
+            : [];
+        const qs = activeIds.length > 0 ? `?userIds=${encodeURIComponent(activeIds.join(','))}` : '';
+        const sbConfig = getBrowserSupabaseConfig();
 
-      const nodePromise = (async () => {
-        try {
-          const res = await fetch(`/api/social/state${qs}`, { cache: 'no-store' });
-          const ct = res.headers.get('content-type') || '';
-          if (!res.ok || !ct.includes('application/json')) return;
-          const nodeData = (await res.json()) as {
-            ok?: boolean;
-            state?: {
-              updatedAt?: number;
-              users?: UserProfile[];
-              posts?: Post[];
-              stories?: StoryItem[];
-              threads?: DirectThread[];
-              notifications?: NotificationItem[];
-              userFlagOverrides?: AdminUserFlagOverrideMap;
-            } | null;
-          };
-          if (!active || !nodeData?.ok) return;
-          setServerSyncAvailable(true);
-          const remote = nodeData.state;
-          if (remote?.userFlagOverrides && typeof remote.userFlagOverrides === 'object') {
-            serverAdminFlagsRef.current = remote.userFlagOverrides;
-          }
-          if (remote && Array.isArray(remote.users) && Array.isArray(remote.posts)) {
-            const isNewerTimestamp =
-              !remote.updatedAt || remote.updatedAt > lastServerUpdatedAtRef.current;
-            const hasUnseenUsers = remote.users.some(
-              (ru) =>
-                !usersRef.current.some(
-                  (lu) =>
-                    lu.id === ru.id ||
-                    (!ru.isDemoSeed &&
-                      !lu.isDemoSeed &&
-                      lu.username.toLowerCase() === ru.username.toLowerCase())
-                )
-            );
-            const hasUnseenPosts = remote.posts.some(
-              (rp) => !postsRef.current.some((lp) => lp.id === rp.id)
-            );
-            const hasUnseenNotifications =
-              Array.isArray(remote.notifications) &&
-              remote.notifications.some(
-                (rn) => rn?.id && !notificationsRef.current.some((ln) => ln.id === rn.id)
+        const nodePromise = (async () => {
+          try {
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+            const res = await fetch(`/api/social/state${qs}`, {
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            window.clearTimeout(timeoutId);
+            const ct = res.headers.get('content-type') || '';
+            if (!res.ok || !ct.includes('application/json')) return;
+            const nodeData = (await res.json()) as {
+              ok?: boolean;
+              state?: {
+                updatedAt?: number;
+                users?: UserProfile[];
+                posts?: Post[];
+                stories?: StoryItem[];
+                threads?: DirectThread[];
+                notifications?: NotificationItem[];
+                userFlagOverrides?: AdminUserFlagOverrideMap;
+                deletedUserIds?: string[];
+                deletedUserHandles?: string[];
+              } | null;
+            };
+            if (!active || !nodeData?.ok) return;
+            setServerSyncAvailable(true);
+            const remote = nodeData.state;
+            if (remote?.deletedUserIds || remote?.deletedUserHandles) {
+              recordDeletedUserTombstones(
+                Array.isArray(remote.deletedUserIds) ? remote.deletedUserIds : [],
+                Array.isArray(remote.deletedUserHandles) ? remote.deletedUserHandles : []
               );
-            if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts || hasUnseenNotifications) {
-              if (remote.updatedAt) {
-                lastServerUpdatedAtRef.current = Math.max(
-                  lastServerUpdatedAtRef.current,
-                  remote.updatedAt
-                );
-              }
-              const activeFlags = getActiveAdminFlagOverrides();
-              void upsertCachedProfiles(remote.users.filter((u) => !u.isDemoSeed));
-              skipNextServerPushRef.current = true;
-              skipNextStateBroadcastRef.current = true;
-              setState((prev) => {
-                const me = prev.users.find((u) => u.id === prev.currentUserId);
-                const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
-                return {
-                  ...prev,
-                  users: mergeUsersSmart(prev.users, remote.users!, activeFlags),
-                  posts: mergeRecordsById(prev.posts, remote.posts!).sort(
-                    (a, b) => b.createdAt - a.createdAt
-                  ),
-                  stories: Array.isArray(remote.stories)
-                    ? mergeRecordsById(prev.stories, remote.stories).sort(
-                        (a, b) => b.createdAt - a.createdAt
-                      )
-                    : prev.stories,
-                  threads: Array.isArray(remote.threads)
-                    ? mergeThreadsSmart(
-                        prev.threads,
-                        remote.threads,
-                        myIds,
-                        threadReadWatermarkRef.current
-                      )
-                    : prev.threads,
-                  notifications: Array.isArray(remote.notifications)
-                    ? mergeNotificationsSmart(
-                        prev.notifications,
-                        remote.notifications,
-                        readNotifIdsRef.current
-                      )
-                    : prev.notifications,
-                };
-              });
             }
-          }
-        } catch {
-          // Non-fatal Node poll error
-        }
-      })();
-
-      const sbPromise =
-        sbConfig.autoSyncUsers && sbConfig.anonKey
-          ? Promise.all([
-              fetchPublicUsersFromSupabaseBrowser(sbConfig).catch(() => [] as UserProfile[]),
-              fetchPublicPostsFromSupabaseBrowser(sbConfig).catch(() => [] as Post[]),
-              fetchPublicStoriesFromSupabaseBrowser(sbConfig).catch(() => [] as StoryItem[]),
-              activeIds.length > 0
-                ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds).catch(
-                    () => [] as DirectThread[]
+            if (remote?.userFlagOverrides && typeof remote.userFlagOverrides === 'object') {
+              serverAdminFlagsRef.current = remote.userFlagOverrides;
+            }
+            if (remote && Array.isArray(remote.users) && Array.isArray(remote.posts)) {
+              const tombstones = loadDeletedUserTombstones();
+              const deletedIdSet = new Set(tombstones.ids);
+              const isNewerTimestamp =
+                !remote.updatedAt || remote.updatedAt > lastServerUpdatedAtRef.current;
+              const hasUnseenUsers = remote.users.some(
+                (ru) =>
+                  !isUserTombstoned(ru, tombstones) &&
+                  !usersRef.current.some(
+                    (lu) =>
+                      lu.id === ru.id ||
+                      (!ru.isDemoSeed &&
+                        !lu.isDemoSeed &&
+                        lu.username.toLowerCase() === ru.username.toLowerCase())
                   )
-                : Promise.resolve([] as DirectThread[]),
-            ])
-              .then(([sbUsers, sbPosts, sbStories, sbThreads]) => {
-                if (!active) return;
-                if (
-                  sbUsers.length > 0 ||
-                  sbPosts.length > 0 ||
-                  sbStories.length > 0 ||
-                  sbThreads.length > 0
-                ) {
-                  const activeFlags = getActiveAdminFlagOverrides();
-                  if (sbUsers.length > 0) {
-                    void upsertCachedProfiles(sbUsers.filter((u) => !u.isDemoSeed));
-                  }
-                  skipNextServerPushRef.current = true;
-                  skipNextStateBroadcastRef.current = true;
-                  setState((prev) => {
-                    const me = prev.users.find((u) => u.id === prev.currentUserId);
-                    const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
-                    return {
-                      ...prev,
-                      users:
-                        sbUsers.length > 0
-                          ? mergeUsersSmart(prev.users, sbUsers, activeFlags)
-                          : prev.users,
-                      posts:
-                        sbPosts.length > 0
-                          ? mergeRecordsById(prev.posts, sbPosts).sort(
-                              (a, b) => b.createdAt - a.createdAt
-                            )
-                          : prev.posts,
-                      stories:
-                        sbStories.length > 0
-                          ? mergeRecordsById(prev.stories, sbStories).sort(
-                              (a, b) => b.createdAt - a.createdAt
-                            )
-                          : prev.stories,
-                      threads:
-                        sbThreads.length > 0
-                          ? mergeThreadsSmart(
-                              prev.threads,
-                              sbThreads,
-                              myIds,
-                              threadReadWatermarkRef.current
-                            )
-                          : prev.threads,
-                    };
-                  });
+              );
+              const hasUnseenPosts = remote.posts.some(
+                (rp) =>
+                  !deletedIdSet.has(rp.authorId) &&
+                  !(rp.authorUid && deletedIdSet.has(rp.authorUid)) &&
+                  !postsRef.current.some((lp) => lp.id === rp.id)
+              );
+              const hasUnseenNotifications =
+                Array.isArray(remote.notifications) &&
+                remote.notifications.some(
+                  (rn) => rn?.id && !notificationsRef.current.some((ln) => ln.id === rn.id)
+                );
+              if (Array.isArray(remote.notifications)) {
+                notifySoundForFreshItems(remote.notifications);
+              }
+              if (isNewerTimestamp || hasUnseenUsers || hasUnseenPosts || hasUnseenNotifications) {
+                if (remote.updatedAt) {
+                  lastServerUpdatedAtRef.current = Math.max(
+                    lastServerUpdatedAtRef.current,
+                    remote.updatedAt
+                  );
                 }
-              })
-              .catch(() => {})
-          : Promise.resolve();
+                const activeFlags = getActiveAdminFlagOverrides();
+                void upsertCachedProfiles(
+                  remote.users.filter((u) => !u.isDemoSeed && !isUserTombstoned(u, tombstones))
+                );
+                skipNextServerPushRef.current = true;
+                skipNextStateBroadcastRef.current = true;
+                setState((prev) => {
+                  const me = prev.users.find((u) => u.id === prev.currentUserId);
+                  const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
+                  return {
+                    ...prev,
+                    users: mergeUsersSmart(prev.users, remote.users!, activeFlags),
+                    posts: mergeRecordsById(prev.posts, remote.posts!)
+                      .filter(
+                        (p) =>
+                          !deletedIdSet.has(p.authorId) &&
+                          !(p.authorUid && deletedIdSet.has(p.authorUid))
+                      )
+                      .sort((a, b) => b.createdAt - a.createdAt),
+                    stories: Array.isArray(remote.stories)
+                      ? mergeRecordsById(prev.stories, remote.stories)
+                          .filter(
+                            (s) =>
+                              !deletedIdSet.has(s.authorId) &&
+                              !(s.authorUid && deletedIdSet.has(s.authorUid))
+                          )
+                          .sort((a, b) => b.createdAt - a.createdAt)
+                      : prev.stories,
+                    threads: Array.isArray(remote.threads)
+                      ? mergeThreadsSmart(
+                          prev.threads,
+                          remote.threads,
+                          myIds,
+                          threadReadWatermarkRef.current
+                        )
+                      : prev.threads,
+                    notifications: Array.isArray(remote.notifications)
+                      ? mergeNotificationsSmart(
+                          prev.notifications,
+                          remote.notifications,
+                          readNotifIdsRef.current,
+                          unreadOverrideNotifIdsRef.current
+                        )
+                      : prev.notifications,
+                  };
+                });
+              }
+            }
+          } catch {
+            // Non-fatal Node poll error
+          }
+        })();
 
-      await Promise.allSettled([nodePromise, sbPromise]);
+        const sbPromise =
+          sbConfig.autoSyncUsers && sbConfig.anonKey
+            ? Promise.all([
+                fetchPublicUsersFromSupabaseBrowser(sbConfig).catch(() => [] as UserProfile[]),
+                fetchPublicPostsFromSupabaseBrowser(sbConfig).catch(() => [] as Post[]),
+                fetchPublicStoriesFromSupabaseBrowser(sbConfig).catch(() => [] as StoryItem[]),
+                activeIds.length > 0
+                  ? fetchDirectThreadsForUserFromSupabaseBrowser(sbConfig, activeIds).catch(
+                      () => [] as DirectThread[]
+                    )
+                  : Promise.resolve([] as DirectThread[]),
+              ])
+                .then(([sbUsers, sbPosts, sbStories, sbThreads]) => {
+                  if (!active) return;
+                  const tombstones = loadDeletedUserTombstones();
+                  const deletedIdSet = new Set(tombstones.ids);
+                  const filteredSbUsers = sbUsers.filter((u) => !isUserTombstoned(u, tombstones));
+                  const filteredSbPosts = sbPosts.filter(
+                    (p) =>
+                      !deletedIdSet.has(p.authorId) &&
+                      !(p.authorUid && deletedIdSet.has(p.authorUid))
+                  );
+                  const filteredSbStories = sbStories.filter(
+                    (s) =>
+                      !deletedIdSet.has(s.authorId) &&
+                      !(s.authorUid && deletedIdSet.has(s.authorUid))
+                  );
+                  if (
+                    filteredSbUsers.length > 0 ||
+                    filteredSbPosts.length > 0 ||
+                    filteredSbStories.length > 0 ||
+                    sbThreads.length > 0
+                  ) {
+                    const activeFlags = getActiveAdminFlagOverrides();
+                    if (filteredSbUsers.length > 0) {
+                      void upsertCachedProfiles(filteredSbUsers.filter((u) => !u.isDemoSeed));
+                    }
+                    skipNextServerPushRef.current = true;
+                    skipNextStateBroadcastRef.current = true;
+                    setState((prev) => {
+                      const me = prev.users.find((u) => u.id === prev.currentUserId);
+                      const myIds = [prev.currentUserId, me?.uid || ''].filter(Boolean);
+                      return {
+                        ...prev,
+                        users:
+                          filteredSbUsers.length > 0
+                            ? mergeUsersSmart(prev.users, filteredSbUsers, activeFlags)
+                            : prev.users,
+                        posts:
+                          filteredSbPosts.length > 0
+                            ? mergeRecordsById(prev.posts, filteredSbPosts).sort(
+                                (a, b) => b.createdAt - a.createdAt
+                              )
+                            : prev.posts,
+                        stories:
+                          filteredSbStories.length > 0
+                            ? mergeRecordsById(prev.stories, filteredSbStories).sort(
+                                (a, b) => b.createdAt - a.createdAt
+                              )
+                            : prev.stories,
+                        threads:
+                          sbThreads.length > 0
+                            ? mergeThreadsSmart(
+                                prev.threads,
+                                sbThreads,
+                                myIds,
+                                threadReadWatermarkRef.current
+                              )
+                            : prev.threads,
+                      };
+                    });
+                  }
+                })
+                .catch(() => {})
+            : Promise.resolve();
+
+        await Promise.allSettled([nodePromise, sbPromise]);
+      } finally {
+        pullServerStateInFlightRef.current = false;
+      }
     };
     pullServerStateNowRef.current = pullServerState;
     void pullServerState();
@@ -2928,6 +3262,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           void pullMessagesNowRef.current?.();
         } else if (event.type === 'notification_new' && Array.isArray(event.notifications)) {
           if (event.notifications.length > 0) {
+            notifySoundForFreshItems(event.notifications);
             skipNextServerPushRef.current = true;
             skipNextStateBroadcastRef.current = true;
             setState((prev) => ({
@@ -2935,7 +3270,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
               notifications: mergeNotificationsSmart(
                 prev.notifications,
                 event.notifications,
-                readNotifIdsRef.current
+                readNotifIdsRef.current,
+                unreadOverrideNotifIdsRef.current
               ),
             }));
           }
@@ -3231,7 +3567,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 ? mergeNotificationsSmart(
                     prev.notifications,
                     payload.notifications,
-                    readNotifIdsRef.current
+                    readNotifIdsRef.current,
+                    unreadOverrideNotifIdsRef.current
                   )
                 : prev.notifications,
             };
@@ -3268,7 +3605,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 notifications: mergeNotificationsSmart(
                   prev.notifications,
                   parsed.notifications || [],
-                  readNotifIdsRef.current
+                  readNotifIdsRef.current,
+                  unreadOverrideNotifIdsRef.current
                 ),
               };
             });
@@ -5451,12 +5789,37 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const addComment = (postId: string, text: string, parentCommentId?: string) => {
-    if (!requireAuthForAction()) return;
+  const addComment = (
+    postId: string,
+    text: string,
+    parentCommentId?: string,
+    replyTarget?: { userId?: string; username?: string }
+  ): boolean => {
+    if (!requireAuthForAction()) return false;
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
+
+    const modCheck = moderateSubmission({
+      kind: 'comment',
+      text: trimmed,
+      config: siteMetaRef.current.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      showToast(modCheck.reason || 'Comentário bloqueado pelas regras de moderação.');
+      return false;
+    }
+
     const targetPost = state.posts.find((p) => p.id === postId);
     const now = Date.now();
+    const replyTargetUser = replyTarget?.userId
+      ? getUserById(replyTarget.userId)
+      : replyTarget?.username
+      ? getUserById(replyTarget.username)
+      : undefined;
+    const resolvedReplyTargetHandle =
+      replyTarget?.username?.trim().replace(/^@/, '') || replyTargetUser?.username;
+    const resolvedReplyTargetId = replyTargetUser?.id || replyTarget?.userId;
+
     const nextComments = targetPost
       ? parentCommentId
         ? targetPost.comments.map((c) =>
@@ -5471,6 +5834,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                       text: trimmed,
                       createdAt: now,
                       likes: [],
+                      ...(resolvedReplyTargetId
+                        ? { replyToUserId: resolvedReplyTargetId }
+                        : {}),
+                      ...(resolvedReplyTargetHandle
+                        ? { replyToUsername: resolvedReplyTargetHandle }
+                        : {}),
                     },
                   ],
                 }
@@ -5513,6 +5882,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       });
     }
 
+    let parentAuthorIdNotified = '';
     if (targetPost && parentCommentId) {
       const parentComment = targetPost.comments.find((c) => c.id === parentCommentId);
       if (parentComment) {
@@ -5522,6 +5892,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           parentAuthorId === currentUser.id ||
           (Boolean(currentUser.uid) && parentAuthorId === currentUser.uid);
         if (!isSelfParent && parentAuthorId !== postAuthorId) {
+          parentAuthorIdNotified = parentAuthorId;
           newNotifications.push({
             notif: {
               id: `notif_rep_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -5537,6 +5908,30 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           });
         }
       }
+    }
+
+    if (
+      targetPost &&
+      parentCommentId &&
+      resolvedReplyTargetId &&
+      resolvedReplyTargetId !== currentUser.id &&
+      resolvedReplyTargetId !== currentUser.uid &&
+      resolvedReplyTargetId !== postAuthorId &&
+      resolvedReplyTargetId !== parentAuthorIdNotified
+    ) {
+      newNotifications.push({
+        notif: {
+          id: `notif_repto_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          recipientId: resolvedReplyTargetId,
+          actorId: currentUser.id,
+          type: 'comment',
+          postId,
+          text: trimmed.slice(0, 200),
+          createdAt: now,
+          read: false,
+        },
+        user: replyTargetUser,
+      });
     }
 
     const mentionedUsers = extractMentionedUsers(trimmed, state.users, [
@@ -5606,6 +6001,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       }
       persistPostRemote(updatedPost);
     }
+    return true;
   };
 
   const toggleLikeComment = (postId: string, commentId: string) => {
@@ -5666,17 +6062,30 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
     isReel?: boolean;
     audioTrack?: string;
-  }) => {
-    if (!requireAuthForAction()) return;
+    sensitiveContent?: boolean;
+  }): boolean => {
+    if (!requireAuthForAction()) return false;
     if (currentUser.restricted) {
       showToast('Conta restrita pela administração — publicação bloqueada');
-      return;
+      return false;
     }
     const isTextPost = payload.postType === 'text';
     if (isTextPost && !payload.caption.trim()) {
       showToast('Escreva um texto antes de publicar no feed.');
-      return;
+      return false;
     }
+    const modCheck = moderateSubmission({
+      kind: payload.isReel ? 'reel' : 'post',
+      text: [payload.caption, payload.location, payload.audioTrack].filter(Boolean).join(' '),
+      mediaHints: payload.mediaUrls,
+      manualSensitive: payload.sensitiveContent,
+      config: siteMetaRef.current.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      showToast(modCheck.reason || 'Publicação bloqueada pela política de moderação da Lumina.');
+      return false;
+    }
+
     const assets: {
       url: string;
       mediaType?: 'image' | 'video';
@@ -5689,6 +6098,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       : payload.mediaUrls.map((url) => ({ url, mediaType: 'image' as const }));
 
     const now = Date.now();
+    const isCovered = Boolean(modCheck.covered || payload.sensitiveContent);
     const newPost: Post = {
       id: `post_${now}_${Math.random().toString(36).slice(2, 6)}`,
       authorId: currentUser.id,
@@ -5709,6 +6119,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       aspectRatio: isTextPost ? '1:1' : payload.aspectRatio,
       isReel: isTextPost ? false : payload.isReel,
       audioTrack: payload.audioTrack,
+      ...(isCovered
+        ? {
+            sensitiveContent: true,
+            sensitiveReason: modCheck.matchedCategory === 'violence' ? 'violence' : 'manual',
+          }
+        : {}),
       likes: [],
       savedBy: [],
       comments: [],
@@ -5770,16 +6186,19 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       void createPostInCloud(newPost, currentUser, auth.currentUser).catch(() => {});
     }
     if (!currentUser.isDemoSeed) {
-      persistPostRemote(newPost);
+      void persistPostRemote(newPost);
     }
     setActiveNav(!isTextPost && payload.isReel ? 'reels' : 'feed');
     showToast(
-      isTextPost
+      isCovered
+        ? 'Publicação enviada com cobertura de conteúdo sensível'
+        : isTextPost
         ? 'Texto publicado no feed'
         : payload.isReel
         ? 'Reel publicado no feed'
         : 'Publicação compartilhada'
     );
+    return true;
   };
 
   const publishStory = (payload: {
@@ -5792,9 +6211,27 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     templateTextColor?: string;
     musicUrl?: string;
     musicTitle?: string;
-  }) => {
-    if (!requireAuthForAction()) return;
+    sensitiveContent?: boolean;
+  }): boolean => {
+    if (!requireAuthForAction()) return false;
+    if (currentUser.restricted) {
+      showToast('Conta restrita pela administração — Story bloqueado');
+      return false;
+    }
+    const modCheck = moderateSubmission({
+      kind: 'story',
+      text: [payload.caption, payload.location, payload.musicTitle].filter(Boolean).join(' '),
+      mediaHints: payload.mediaUrl ? [payload.mediaUrl] : [],
+      manualSensitive: payload.sensitiveContent,
+      config: siteMetaRef.current.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      showToast(modCheck.reason || 'Story bloqueado pela política de moderação da Lumina.');
+      return false;
+    }
+
     const isTextStory = payload.storyType === 'text' || !payload.mediaUrl;
+    const isCovered = Boolean(modCheck.covered || payload.sensitiveContent);
     const newStory: StoryItem = {
       id: `story_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       authorId: currentUser.id,
@@ -5808,6 +6245,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       mediaUrl: isTextStory ? '' : payload.mediaUrl,
       caption: payload.caption?.trim() || undefined,
       location: payload.location?.trim() || undefined,
+      ...(isCovered
+        ? {
+            sensitiveContent: true,
+            sensitiveReason: modCheck.matchedCategory === 'violence' ? 'violence' : 'manual',
+          }
+        : {}),
       createdAt: Date.now(),
       viewedBy: [],
       reactions: [],
@@ -5823,7 +6266,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       persistStoryRemote(newStory);
     }
     setActiveNav('feed');
-    showToast('Story publicado por 24 horas');
+    showToast(
+      isCovered
+        ? 'Story publicado com cobertura de conteúdo sensível'
+        : 'Story publicado por 24 horas'
+    );
+    return true;
   };
 
   const markStoryViewed = (storyId: string) => {
@@ -7355,8 +7803,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
     for (const id of unreadIds) {
       readNotifIdsRef.current.add(id);
+      unreadOverrideNotifIdsRef.current.delete(id);
     }
     saveReadNotifIds(readNotifIdsRef.current);
+    saveUnreadOverrideNotifIds(unreadOverrideNotifIdsRef.current);
 
     setState((prev) => ({
       ...prev,
@@ -7371,8 +7821,61 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     void fetch('/api/social/notifications/read', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: unreadIds }),
+      body: JSON.stringify({ ids: unreadIds, read: true }),
     }).catch(() => {});
+  };
+
+  const toggleNotificationRead = (notifId: string, forceRead?: boolean) => {
+    const target = state.notifications.find((n) => n.id === notifId);
+    if (!target) return;
+    const nextRead = typeof forceRead === 'boolean' ? forceRead : !target.read;
+
+    if (nextRead) {
+      readNotifIdsRef.current.add(notifId);
+      unreadOverrideNotifIdsRef.current.delete(notifId);
+    } else {
+      readNotifIdsRef.current.delete(notifId);
+      unreadOverrideNotifIdsRef.current.add(notifId);
+    }
+    saveReadNotifIds(readNotifIdsRef.current);
+    saveUnreadOverrideNotifIds(unreadOverrideNotifIdsRef.current);
+
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) =>
+        n.id === notifId ? { ...n, read: nextRead } : n
+      ),
+    }));
+
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void toggleNotificationReadInCloud(notifId, nextRead, auth.currentUser).catch(() => {});
+    }
+    void fetch('/api/social/notifications/read', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [notifId], read: nextRead }),
+    }).catch(() => {});
+  };
+
+  const toggleNotificationSound = () => {
+    unlockNotificationAudio();
+    setNotificationSoundEnabledState((prev) => {
+      const next = !prev;
+      persistNotificationSoundEnabled(next);
+      notificationSoundEnabledRef.current = next;
+      if (next) {
+        playNotificationSound('mention');
+      }
+      showToast(
+        next ? 'Sons de notificação ativados' : 'Sons de notificação silenciados'
+      );
+      return next;
+    });
+  };
+
+  const testNotificationSound = () => {
+    unlockNotificationAudio();
+    playNotificationSound('mention');
   };
 
   const addRecentSearch = (term: string) => {
@@ -7682,13 +8185,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     const idsToRemove = new Set<string>([userId, canonicalId]);
     if (target?.uid) idsToRemove.add(target.uid);
 
+    recordDeletedUserTombstones(
+      Array.from(idsToRemove),
+      targetHandle ? [targetHandle] : []
+    );
+
     setState((prev) => {
       const nextUsers = prev.users
         .filter(
           (u) =>
             !idsToRemove.has(u.id) &&
             !(u.uid && idsToRemove.has(u.uid)) &&
-            !(targetHandle && !target?.isDemoSeed && !u.isDemoSeed && u.username.toLowerCase() === targetHandle)
+            !(
+              targetHandle &&
+              !target?.isDemoSeed &&
+              !u.isDemoSeed &&
+              u.username.toLowerCase() === targetHandle
+            )
         )
         .map((u) => ({
           ...u,
@@ -7701,17 +8214,23 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       const nextStories = prev.stories.filter(
         (s) => !idsToRemove.has(s.authorId) && !(s.authorUid && idsToRemove.has(s.authorUid))
       );
+      const nextNotifications = prev.notifications.filter(
+        (n) => !idsToRemove.has(n.actorId) && !idsToRemove.has(n.recipientId)
+      );
       return {
         ...prev,
         users: nextUsers,
         posts: nextPosts,
         stories: nextStories,
+        notifications: nextNotifications,
       };
     });
 
     if (viewingProfileId && idsToRemove.has(viewingProfileId)) {
       setViewingProfileId(null);
-      setActiveNav('feed');
+      if (activeNav === 'profile') {
+        setActiveNav('feed');
+      }
     }
 
     const localMap = loadLocalAdminUserFlags();
@@ -7727,24 +8246,25 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
     saveLocalAdminUserFlags(localMap);
 
-    void removeCachedProfile(canonicalId, target?.uid, targetHandle || undefined);
+    await removeCachedProfile(canonicalId, target?.uid, targetHandle || undefined).catch(() => {});
 
-    if (isExclusiveAdminUser(auth.currentUser)) {
-      void adminDeleteUserInCloud(
-        { id: canonicalId, uid: target?.uid, username: targetHandle || '' },
-        auth.currentUser!
-      ).catch(() => {});
-    }
+    const cloudDeletePromise = isExclusiveAdminUser(auth.currentUser)
+      ? adminDeleteUserInCloud(
+          { id: canonicalId, uid: target?.uid, username: targetHandle || '' },
+          auth.currentUser!
+        ).catch(() => {})
+      : Promise.resolve();
 
     const sbConfig = getBrowserSupabaseConfig();
-    if (sbConfig.anonKey) {
-      void deleteUserFromSupabaseBrowser(sbConfig, {
-        userId: canonicalId,
-        uid: target?.uid,
-        username: targetHandle || undefined,
-      }).catch(() => {});
-    }
+    const supabaseDeletePromise = sbConfig.anonKey
+      ? deleteUserFromSupabaseBrowser(sbConfig, {
+          userId: canonicalId,
+          uid: target?.uid,
+          username: targetHandle || undefined,
+        }).catch(() => {})
+      : Promise.resolve();
 
+    let serverError: string | null = null;
     if (serverSyncAvailable) {
       const exchangeFirebaseAdminToken = async (): Promise<string | null> => {
         if (!isExclusiveAdminUser(auth.currentUser)) return null;
@@ -7795,19 +8315,25 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             const refreshed = await exchangeFirebaseAdminToken();
             if (refreshed) res = await sendDelete(refreshed);
           }
-          if (!res.ok) {
+          const ct = res.headers.get('content-type') || '';
+          if (!res.ok && ct.includes('application/json')) {
             const errData = (await res.json().catch(() => ({}))) as { error?: string };
-            showToast(errData.error || 'Não foi possível concluir a exclusão no servidor.');
-            return false;
+            serverError = errData.error || 'Não foi possível concluir a exclusão no servidor.';
           }
         } catch {
-          showToast('Erro de rede ao excluir usuário no servidor.');
-          return false;
+          serverError = 'Excluído localmente; falha de rede ao remover no servidor.';
         }
       }
     }
 
-    showToast(`Usuário ${target ? `@${target.username}` : canonicalId} excluído`);
+    await Promise.allSettled([cloudDeletePromise, supabaseDeletePromise]);
+
+    if (serverError) {
+      showToast(serverError);
+      return false;
+    }
+
+    showToast(`Perfil ${target ? `@${target.username}` : canonicalId} excluído permanentemente`);
     return true;
   };
 
@@ -7868,6 +8394,17 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
     void subscribeForegroundFcmMessages((payload) => {
       if (!active) return;
+      if (notificationSoundEnabledRef.current) {
+        const rawType = payload.type;
+        const soundType =
+          rawType === 'like' ||
+          rawType === 'comment' ||
+          rawType === 'mention' ||
+          rawType === 'follow'
+            ? rawType
+            : 'mention';
+        playNotificationSound(soundType);
+      }
       const label = [payload.title, payload.body].filter(Boolean).join(': ');
       if (label) {
         showToast(label);
@@ -8234,6 +8771,10 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         switchCallCamera,
         toggleMinimizeCall,
         markNotificationsRead,
+        toggleNotificationRead,
+        notificationSoundEnabled,
+        toggleNotificationSound,
+        testNotificationSound,
         addRecentSearch,
         clearRecentSearches,
         resetDemoData,

@@ -69,7 +69,17 @@ import {
   testSupabaseFromBrowser,
   upsertStoryToSupabaseBrowser,
 } from '../lib/supabaseClient';
-import { InviteRecord, SiteFeaturesConfig, VideoRulesConfig } from '../types';
+import {
+  ContentModerationConfig,
+  InviteRecord,
+  SiteFeaturesConfig,
+  VideoRulesConfig,
+  ViolentContentMode,
+} from '../types';
+import {
+  DEFAULT_CONTENT_MODERATION,
+  normalizeContentModeration,
+} from '../utils/contentModeration';
 import {
   fetchMediaDeliveryStatus,
   getConfiguredS3ApiBaseUrl,
@@ -156,6 +166,7 @@ interface ServerOverview {
       updatedAt?: number;
       videoRules: VideoRulesConfig;
       features?: SiteFeaturesConfig;
+      contentModeration?: ContentModerationConfig;
       updateHistory: {
         id: string;
         version: string;
@@ -311,6 +322,7 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
     updatedAt: 0,
     videoRules: DEFAULT_VIDEO_RULES,
     features: DEFAULT_SITE_FEATURES,
+    contentModeration: { ...DEFAULT_CONTENT_MODERATION },
     updateHistory: [
       {
         id: 'upd_2_6_0',
@@ -392,6 +404,7 @@ function loadLocalAdminState(): ServerOverview['state'] {
               ...DEFAULT_SITE_FEATURES,
               ...(parsedSite?.features || {}),
             },
+            contentModeration: normalizeContentModeration(parsedSite?.contentModeration),
           };
           const storedVersion =
             typeof parsedSite?.version === 'string' ? parsedSite.version.trim() : '';
@@ -563,6 +576,7 @@ export function AdminPanelView() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [downloadingCode, setDownloadingCode] = useState(false);
+  const [customTermsDraft, setCustomTermsDraft] = useState<string | null>(null);
   const updateFileRef = useRef<HTMLInputElement | null>(null);
 
   const probeServerAuth = async (): Promise<{
@@ -688,6 +702,7 @@ export function AdminPanelView() {
         ...DEFAULT_SITE_FEATURES,
         ...(site.features || {}),
       },
+      contentModeration: normalizeContentModeration(site.contentModeration),
       fcmVapidKey: options?.fcmVapidKey ?? siteMeta.fcmVapidKey ?? '',
     };
     setSiteMeta(nextMeta);
@@ -698,6 +713,7 @@ export function AdminPanelView() {
         site: {
           ...site,
           features: nextMeta.features,
+          contentModeration: nextMeta.contentModeration,
           updatedAt: nextMeta.updatedAt,
         },
       });
@@ -1187,6 +1203,10 @@ export function AdminPanelView() {
       ...(overview.state.site.features || {}),
       ...(nextSitePatch.features || {}),
     };
+    const mergedModeration = normalizeContentModeration({
+      ...(overview.state.site.contentModeration || DEFAULT_CONTENT_MODERATION),
+      ...(nextSitePatch.contentModeration || {}),
+    });
     const mergedSite: ServerOverview['state']['site'] = {
       ...overview.state.site,
       ...nextSitePatch,
@@ -1199,6 +1219,7 @@ export function AdminPanelView() {
         ...(nextSitePatch.videoRules || {}),
       },
       features: mergedFeatures,
+      contentModeration: mergedModeration,
     };
     const nextState: ServerOverview['state'] = {
       ...overview.state,
@@ -1221,6 +1242,7 @@ export function AdminPanelView() {
           releaseNotes: mergedSite.updateHistory?.[0]?.notes || [],
           videoRules: mergedSite.videoRules,
           features: mergedSite.features,
+          contentModeration: mergedSite.contentModeration,
         },
         auth.currentUser!
       ).catch(() => {});
@@ -1239,6 +1261,7 @@ export function AdminPanelView() {
         realUsersOnly: mergedSite.realUsersOnly,
         videoRules: mergedSite.videoRules,
         features: mergedSite.features,
+        contentModeration: mergedSite.contentModeration,
       }),
     });
     if (res.ok) {
@@ -2357,6 +2380,7 @@ export function AdminPanelView() {
       realUsersOnly?: boolean;
       videoRules?: Partial<VideoRulesConfig>;
       features?: Partial<SiteFeaturesConfig>;
+      contentModeration?: Partial<ContentModerationConfig>;
       fcm?: { enabled?: boolean; vapidKey?: string };
       clearCaches?: boolean;
     };
@@ -2451,6 +2475,10 @@ export function AdminPanelView() {
       updatedAt: appliedAt,
       videoRules: nextVideoRules,
       features: nextFeatures,
+      contentModeration: normalizeContentModeration({
+        ...(baseState.site.contentModeration || DEFAULT_CONTENT_MODERATION),
+        ...(pkg.configPatch?.contentModeration || {}),
+      }),
       updateHistory: nextHistory,
     };
     const nextFcm = {
@@ -3973,35 +4001,58 @@ ${itemsXml}
               if (!targetUser) return null;
               const isBusy = deletingUserId === targetUser.id;
               return (
-                <div className="flex flex-col gap-3 border-b border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/35 dark:text-rose-100 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
-                    <span>
-                      Excluir permanentemente <strong>@{targetUser.username}</strong> e todo o seu conteúdo? Esta ação não pode ser desfeita.
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setConfirmDeleteUserId(null)}
-                      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={async () => {
-                        setDeletingUserId(targetUser.id);
-                        await deleteUserByAdmin(targetUser.id, adminToken);
-                        setDeletingUserId(null);
-                        setConfirmDeleteUserId(null);
-                      }}
-                      className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                    >
-                      {isBusy ? 'Excluindo...' : 'Confirmar exclusão'}
-                    </button>
+                <div
+                  className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Confirmar exclusão de perfil"
+                  onClick={() => {
+                    if (!isBusy) setConfirmDeleteUserId(null);
+                  }}
+                >
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md space-y-4 rounded-2xl border border-rose-200 bg-white p-5 shadow-2xl dark:border-rose-900/50 dark:bg-zinc-950"
+                  >
+                    <div className="flex items-start gap-3">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400">
+                        <AlertTriangle className="h-5 w-5" />
+                      </span>
+                      <div className="space-y-1">
+                        <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                          Excluir perfil permanentemente?
+                        </h3>
+                        <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                          Você está prestes a excluir <strong>@{targetUser.username}</strong> ({targetUser.displayName}) junto com publicações, stories, comentários e registros associados. Esta ação não pode ser desfeita.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmDeleteUserId(null)}
+                        className="h-9 rounded-xl border border-zinc-300 bg-white px-4 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setDeletingUserId(targetUser.id);
+                          try {
+                            await deleteUserByAdmin(targetUser.id, adminToken);
+                          } finally {
+                            setDeletingUserId(null);
+                            setConfirmDeleteUserId(null);
+                          }
+                        }}
+                        className="h-9 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        {isBusy ? 'Excluindo...' : 'Confirmar exclusão'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -5997,6 +6048,164 @@ ${itemsXml}
                 Aplicar no site
               </button>
             </section>
+
+            {/* Content Moderation Controls */}
+            {(() => {
+              const activeModeration = normalizeContentModeration(state.site.contentModeration);
+              const updateModerationState = (patch: Partial<ContentModerationConfig>) => {
+                setOverview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        state: {
+                          ...prev.state,
+                          site: {
+                            ...prev.state.site,
+                            contentModeration: normalizeContentModeration({
+                              ...(prev.state.site.contentModeration || DEFAULT_CONTENT_MODERATION),
+                              ...patch,
+                            }),
+                          },
+                        },
+                      }
+                    : prev
+                );
+              };
+
+              return (
+                <section className="space-y-3.5 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
+                  <div className="flex items-start gap-2.5">
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400">
+                      <Shield className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <h2 className="text-sm font-bold text-zinc-950 dark:text-white">
+                        Controle de Conteúdo & Moderação
+                      </h2>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Bloqueios automáticos aplicados em publicações, stories e comentários.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Permanent Zero-Tolerance CSAM Lock */}
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/80 px-3 py-2.5 dark:border-rose-900/50 dark:bg-rose-950/30">
+                    <div>
+                      <p className="text-xs font-semibold text-rose-900 dark:text-rose-200">
+                        Pornografia infantil (CSAM)
+                      </p>
+                      <p className="text-[11px] text-rose-700 dark:text-rose-300">
+                        Bloqueio permanente e obrigatório sem exceções.
+                      </p>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[11px] font-semibold text-white">
+                      <Lock className="h-3 w-3" />
+                      Sempre ativo
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {[
+                      {
+                        key: 'blockPornography' as const,
+                        label: 'Bloquear pornografia e conteúdo adulto',
+                      },
+                      {
+                        key: 'blockProfanityComments' as const,
+                        label: 'Bloquear comentários com palavrões',
+                      },
+                      {
+                        key: 'blockPornComments' as const,
+                        label: 'Bloquear comentários com temática pornográfica',
+                      },
+                    ].map((item) => (
+                      <label
+                        key={item.key}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200"
+                      >
+                        <span>{item.label}</span>
+                        <input
+                          type="checkbox"
+                          checked={activeModeration[item.key]}
+                          onChange={(e) =>
+                            updateModerationState({ [item.key]: e.target.checked })
+                          }
+                          className="h-4 w-4 accent-sky-600"
+                        />
+                      </label>
+                    ))}
+                  </div>
+
+                  <div>
+                    <p className="mb-1.5 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Conteúdo violento / gráfico
+                    </p>
+                    <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
+                      {(
+                        [
+                          { id: 'cover' as ViolentContentMode, label: 'Cobrir aviso' },
+                          { id: 'block' as ViolentContentMode, label: 'Bloquear' },
+                          { id: 'allow' as ViolentContentMode, label: 'Permitir' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            updateModerationState({ violentContentMode: opt.id })
+                          }
+                          className={`rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                            activeModeration.violentContentMode === opt.id
+                              ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                              : 'text-zinc-600 dark:text-zinc-400'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Termos extras bloqueados (vírgula ou linha)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={
+                        customTermsDraft ??
+                        (activeModeration.customBlockedTerms || []).join(', ')
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCustomTermsDraft(raw);
+                        const terms = raw
+                          .split(/[,;\n]+/)
+                          .map((t) => t.trim().toLowerCase())
+                          .filter((t) => t.length >= 2 && t.length <= 64);
+                        updateModerationState({ customBlockedTerms: terms });
+                      }}
+                      onBlur={() => setCustomTermsDraft(null)}
+                      placeholder="Ex: palavra1, palavra2..."
+                      className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-2.5 text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomTermsDraft(null);
+                      void persistSiteRulesAndFlags({
+                        contentModeration: activeModeration,
+                      });
+                    }}
+                    className="h-10 w-full rounded-xl bg-rose-600 text-xs font-semibold text-white hover:bg-rose-700"
+                  >
+                    Salvar moderação
+                  </button>
+                </section>
+              );
+            })()}
 
             {!authStatus.envConfigured && (
               <section className="space-y-3 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">

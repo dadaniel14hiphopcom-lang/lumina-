@@ -1,5 +1,5 @@
-import { AlertTriangle, Shield, Sparkles, Type, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, RefreshCw, Shield, Sparkles, Type, X } from 'lucide-react';
+import { Component, ErrorInfo, ReactNode, useEffect, useMemo, useState } from 'react';
 import { AdminPanelView } from './components/AdminPanelView';
 import { AuthView } from './components/AuthView';
 import { CallOverlay } from './components/CallOverlay';
@@ -147,9 +147,6 @@ function LuminaShell() {
     guestBrowsing,
     isExclusiveAdmin,
     setupState,
-    currentUser,
-    notifications,
-    markNotificationsRead,
     handlePushNavigationUrl,
   } = useSocial();
   const canSeeAdminEntry = isExclusiveAdmin;
@@ -169,15 +166,6 @@ function LuminaShell() {
       navigator.serviceWorker.removeEventListener('message', onSwMessage);
     };
   }, [handlePushNavigationUrl]);
-
-  useEffect(() => {
-    if (activeNav !== 'notifications') return;
-    const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
-    const hasUnread = notifications.some((n) => !n.read && myIds.has(n.recipientId));
-    if (hasUnread) {
-      markNotificationsRead();
-    }
-  }, [activeNav, notifications, currentUser.id, currentUser.uid, markNotificationsRead]);
 
   const openCreateWithMode = (mode: 'post' | 'text' | 'story' | 'reel') => {
     setCreateMode(mode);
@@ -390,10 +378,62 @@ function LuminaShell() {
   );
 }
 
+class LuminaErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return {
+      hasError: true,
+      message: error?.message || 'Erro inesperado na renderização.',
+    };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[Lumina ErrorBoundary]', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-zinc-50 px-4 text-zinc-950 dark:bg-[#050505] dark:text-zinc-100">
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 text-center shadow-lg dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="h-5 w-5" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-base font-bold">Algo inesperado aconteceu na Lumina</h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Recarregue a página para restaurar a sessão com segurança.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-zinc-950 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Recarregar página</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <SocialProvider>
-      <LuminaShell />
-    </SocialProvider>
+    <LuminaErrorBoundary>
+      <SocialProvider>
+        <LuminaShell />
+      </SocialProvider>
+    </LuminaErrorBoundary>
   );
 }

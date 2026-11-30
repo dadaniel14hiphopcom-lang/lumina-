@@ -13,11 +13,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { PostCategory } from '../types';
 import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { shouldCoverPost } from '../utils/contentModeration';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
+import { SensitiveContentCover } from './SensitiveContentCover';
 
 const FILTER_TABS: ('Tudo' | PostCategory)[] = [
   'Tudo',
@@ -44,6 +46,7 @@ export function ExploreView() {
     clearRecentSearches,
     setSelectedPostId,
     openProfile,
+    siteMeta,
   } = useSocial();
 
   const [category, setCategory] = useState<'Tudo' | PostCategory>('Tudo');
@@ -247,6 +250,7 @@ export function ExploreView() {
 
             const isTextPost = post.postType === 'text' || post.media.length === 0;
             const textTheme = isTextPost ? getTextPostTheme(post.textStyle) : null;
+            const isCovered = shouldCoverPost(post, siteMeta.contentModeration).cover;
 
             return (
               <button
@@ -257,35 +261,42 @@ export function ExploreView() {
                   isFeatured ? 'row-span-2' : ''
                 }`}
               >
-                {isTextPost && textTheme ? (
-                  <div
-                    className={`flex h-full w-full flex-col justify-between p-3 text-left sm:p-4 ${textTheme.cardClass}`}
-                  >
-                    <span className={`text-[10px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
-                      {post.category}
-                    </span>
-                    <p
-                      className={`line-clamp-4 font-serif text-xs leading-relaxed sm:text-sm ${textTheme.textClass}`}
+                <SensitiveContentCover
+                  covered={isCovered}
+                  revealed={false}
+                  compact
+                  onReveal={() => setSelectedPostId(post.id)}
+                >
+                  {isTextPost && textTheme ? (
+                    <div
+                      className={`flex h-full w-full flex-col justify-between p-3 text-left sm:p-4 ${textTheme.cardClass}`}
                     >
-                      {post.caption}
-                    </p>
-                    <span className={`text-[10px] ${textTheme.mutedClass}`}>Texto</span>
-                  </div>
-                ) : isVideoAsset(post.media[0]) ? (
-                  <video
-                    src={resolvePlayableMediaUrl(post.media[0]?.url)}
-                    muted
-                    playsInline
-                    preload="metadata"
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                ) : (
-                  <MediaImage
-                    src={post.media[0]?.url}
-                    alt={post.media[0]?.alt || post.caption}
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                )}
+                      <span className={`text-[10px] font-semibold uppercase tracking-wider ${textTheme.mutedClass}`}>
+                        {post.category}
+                      </span>
+                      <p
+                        className={`line-clamp-4 font-serif text-xs leading-relaxed sm:text-sm ${textTheme.textClass}`}
+                      >
+                        {post.caption}
+                      </p>
+                      <span className={`text-[10px] ${textTheme.mutedClass}`}>Texto</span>
+                    </div>
+                  ) : isVideoAsset(post.media[0]) ? (
+                    <video
+                      src={resolvePlayableMediaUrl(post.media[0]?.url)}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                  ) : (
+                    <MediaImage
+                      src={post.media[0]?.url}
+                      alt={post.media[0]?.alt || post.caption}
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                  )}
+                </SensitiveContentCover>
 
                 {/* Type indicator */}
                 {(isTextPost || post.isReel || post.media.length > 1) && (

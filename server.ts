@@ -18,6 +18,12 @@ import {
   LUMINA_CURRENT_RELEASE_VERSION,
 } from './src/utils/siteVersion.ts';
 import {
+  DEFAULT_CONTENT_MODERATION,
+  moderateSubmission,
+  normalizeContentModeration,
+} from './src/utils/contentModeration.ts';
+import type { ContentModerationConfig } from './src/types.ts';
+import {
   buildReelObjectKey,
   getAwsCredentialsFromEnv,
   getSignedReelDownloadUrl,
@@ -544,6 +550,7 @@ interface IntegrationState {
       enableCalls: boolean;
       showVersionBadge: boolean;
     };
+    contentModeration?: ContentModerationConfig;
     updateHistory: {
       id: string;
       version: string;
@@ -574,6 +581,8 @@ interface IntegrationState {
       updatedAt: number;
     }
   >;
+  deletedUserIds?: string[];
+  deletedUserHandles?: string[];
 }
 
 const DEFAULT_ADMIN_STATE: IntegrationState = {
@@ -660,6 +669,7 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
       enableCalls: true,
       showVersionBadge: true,
     },
+    contentModeration: { ...DEFAULT_CONTENT_MODERATION },
     updateHistory: [
       {
         id: 'upd_2_6_0',
@@ -683,6 +693,8 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
   },
   invites: [],
   userFlags: {},
+  deletedUserIds: [],
+  deletedUserHandles: [],
 };
 
 function readAdminState(): IntegrationState {
@@ -748,6 +760,7 @@ function readAdminState(): IntegrationState {
               ...DEFAULT_ADMIN_STATE.site.features!,
               ...(parsedSite?.features || {}),
             },
+            contentModeration: normalizeContentModeration(parsedSite?.contentModeration),
           };
           const storedVersion =
             typeof parsedSite?.version === 'string' ? parsedSite.version.trim() : '';
@@ -790,7 +803,19 @@ function readAdminState(): IntegrationState {
           parsed.userFlags && typeof parsed.userFlags === 'object' && !Array.isArray(parsed.userFlags)
             ? parsed.userFlags
             : {},
+        deletedUserIds: Array.isArray(parsed.deletedUserIds)
+          ? parsed.deletedUserIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(-500)
+          : [],
+        deletedUserHandles: Array.isArray(parsed.deletedUserHandles)
+          ? parsed.deletedUserHandles.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(-500)
+          : [],
       };
+      for (const id of resolvedState.deletedUserIds || []) {
+        deletedUserIds.add(id);
+      }
+      for (const handle of resolvedState.deletedUserHandles || []) {
+        deletedUserHandles.add(handle.toLowerCase().replace(/^@/, ''));
+      }
       if (!storedRawVersion || compareSemver(storedRawVersion, LUMINA_CURRENT_RELEASE_VERSION) < 0) {
         writeAdminState(resolvedState);
       } else {
@@ -3370,6 +3395,7 @@ async function startServer() {
         ...DEFAULT_ADMIN_STATE.site.features!,
         ...(state.site.features || {}),
       },
+      contentModeration: normalizeContentModeration(state.site.contentModeration),
       fcmVapidKey: effectiveVapidKey,
       supabase: {
         projectUrl: state.supabase.projectUrl || DEFAULT_SUPABASE_URL,
@@ -4410,6 +4436,11 @@ async function startServer() {
           state.fcm.vapidKey = fcmPatch.vapidKey.trim();
         }
       }
+      if (patch.contentModeration && typeof patch.contentModeration === 'object') {
+        state.site.contentModeration = normalizeContentModeration(
+          patch.contentModeration as Partial<ContentModerationConfig>
+        );
+      }
     }
 
     const now = Date.now();
@@ -4437,7 +4468,7 @@ async function startServer() {
     res.json({ ok: true, site: state.site, fcm: state.fcm, clearCaches });
   });
 
-  // Update site banner / maintenance mode / realUsersOnly / video rules / feature flags directly
+  // Update site banner / maintenance mode / realUsersOnly / video rules / feature flags / content moderation
   app.patch('/api/admin/updates/site-flags', requireAdminAuth, (req, res) => {
     const state = readAdminState();
     if (typeof req.body?.announcementBanner === 'string') {
@@ -4480,6 +4511,12 @@ async function startServer() {
           state.site.features[k] = ft[k] as boolean;
         }
       }
+    }
+    if (req.body?.contentModeration && typeof req.body.contentModeration === 'object') {
+      state.site.contentModeration = normalizeContentModeration({
+        ...(state.site.contentModeration || DEFAULT_CONTENT_MODERATION),
+        ...(req.body.contentModeration as Partial<ContentModerationConfig>),
+      });
     }
     const now = Date.now();
     state.site.updatedAt = now;
@@ -5326,6 +5363,8 @@ async function startServer() {
         stories: mergedStories,
         threads: mergedThreads,
         userFlagOverrides: adminState.userFlags || {},
+        deletedUserIds: Array.from(deletedUserIds),
+        deletedUserHandles: Array.from(deletedUserHandles),
       },
     });
   });
@@ -5534,6 +5573,8 @@ async function startServer() {
       delete nextUserFlags[`handle:${resolvedUsername}`];
     }
     adminState.userFlags = nextUserFlags;
+    adminState.deletedUserIds = Array.from(deletedUserIds).slice(-500);
+    adminState.deletedUserHandles = Array.from(deletedUserHandles).slice(-500);
     writeAdminState(adminState);
 
     const pushStore = readPushTokensStore();
@@ -5600,6 +5641,11 @@ async function startServer() {
           !idsToDelete.has(String(s.authorId || '')) &&
           !(typeof s.authorUid === 'string' && idsToDelete.has(s.authorUid))
       );
+      const nextNotifications = social.notifications.filter(
+        (n) =>
+          !idsToDelete.has(String(n.recipientId || '')) &&
+          !idsToDelete.has(String(n.actorId || ''))
+      );
 
       writeSharedSocialState({
         ...social,
@@ -5608,6 +5654,7 @@ async function startServer() {
         users: nextUsers,
         posts: nextPosts,
         stories: nextStories,
+        notifications: nextNotifications,
       });
     }
 
@@ -5800,6 +5847,33 @@ async function startServer() {
       res.status(400).json({ error: 'Publicação inválida.' });
       return;
     }
+    const adminState = readAdminState();
+    const mediaArrRaw = Array.isArray(post.media)
+      ? (post.media as Array<Record<string, unknown>>)
+      : [];
+    const modCheck = moderateSubmission({
+      kind: post.isReel ? 'reel' : 'post',
+      text: [
+        typeof post.caption === 'string' ? post.caption : '',
+        typeof post.location === 'string' ? post.location : '',
+        typeof post.audioTrack === 'string' ? post.audioTrack : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      mediaHints: mediaArrRaw
+        .map((m) => (typeof m.alt === 'string' ? m.alt : ''))
+        .filter(Boolean),
+      manualSensitive: Boolean(post.sensitiveContent),
+      config: adminState.site.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      res.status(400).json({ error: modCheck.reason || 'Conteúdo bloqueado pela moderação.' });
+      return;
+    }
+    const moderatedPost: Record<string, unknown> = modCheck.covered
+      ? { ...post, sensitiveContent: true, sensitiveReason: post.sensitiveReason || 'violence' }
+      : post;
+
     deletedPostIds.delete(post.id);
     const current = readSharedSocialState() || {
       version: 0,
@@ -5810,7 +5884,7 @@ async function startServer() {
       threads: [],
       notifications: [],
     };
-    const nextPosts = mergeByIdRecords(current.posts, [post], 220, 'createdAt');
+    const nextPosts = mergeByIdRecords(current.posts, [moderatedPost], 220, 'createdAt');
     const now = Date.now();
     writeSharedSocialState({
       ...current,
@@ -5821,7 +5895,6 @@ async function startServer() {
     supabaseContentCache = null;
 
     broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: now });
-    const adminState = readAdminState();
     const shouldSyncSupabase = Boolean(
       adminState.supabase.autoSyncPosts && hasServerSupabaseWriteKey(adminState.supabase)
     );
@@ -5907,6 +5980,27 @@ async function startServer() {
       res.status(400).json({ error: 'Story inválido.' });
       return;
     }
+    const adminState = readAdminState();
+    const modCheck = moderateSubmission({
+      kind: 'story',
+      text: [
+        typeof story.caption === 'string' ? story.caption : '',
+        typeof story.location === 'string' ? story.location : '',
+        typeof story.musicTitle === 'string' ? story.musicTitle : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      manualSensitive: Boolean(story.sensitiveContent),
+      config: adminState.site.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      res.status(400).json({ error: modCheck.reason || 'Story bloqueado pela moderação.' });
+      return;
+    }
+    const moderatedStory: Record<string, unknown> = modCheck.covered
+      ? { ...story, sensitiveContent: true, sensitiveReason: story.sensitiveReason || 'violence' }
+      : story;
+
     const current = readSharedSocialState() || {
       version: 0,
       updatedAt: Date.now(),
@@ -5916,7 +6010,7 @@ async function startServer() {
       threads: [],
       notifications: [],
     };
-    const nextStories = mergeByIdRecords(current.stories, [story], 120, 'createdAt');
+    const nextStories = mergeByIdRecords(current.stories, [moderatedStory], 120, 'createdAt');
     const now = Date.now();
     writeSharedSocialState({
       ...current,
@@ -5927,7 +6021,6 @@ async function startServer() {
     supabaseContentCache = null;
 
     broadcastRealtimeEvent({ type: 'social_update', scope: 'stories', updatedAt: now });
-    const adminState = readAdminState();
     const shouldSyncSupabase = hasServerSupabaseWriteKey(adminState.supabase);
     res.json({ ok: true, supabaseHandled: shouldSyncSupabase, supabaseSynced: shouldSyncSupabase });
 
@@ -6039,6 +6132,7 @@ async function startServer() {
 
   app.patch('/api/social/notifications/read', express.json({ limit: '64kb' }), (req, res) => {
     const rawIds = Array.isArray(req.body?.ids) ? (req.body.ids as unknown[]) : [];
+    const targetRead = req.body?.read !== false;
     const idSet = new Set(
       rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 200)
     );
@@ -6049,7 +6143,7 @@ async function startServer() {
     const current = readSharedSocialState();
     if (current) {
       const nextNotifs = current.notifications.map((n) =>
-        idSet.has(String(n.id || '')) ? { ...n, read: true } : n
+        idSet.has(String(n.id || '')) ? { ...n, read: targetRead } : n
       );
       writeSharedSocialState({
         ...current,

@@ -1,4 +1,5 @@
 import type { SiteFeaturesConfig, SiteMeta, VideoRulesConfig } from '../types';
+import { normalizeContentModeration } from './contentModeration';
 
 export const LUMINA_CURRENT_RELEASE_VERSION = '2.6.0';
 
@@ -77,7 +78,11 @@ export function shouldAcceptSiteMeta(
   ) {
     return true;
   }
-  return Boolean(incoming.features || incoming.announcementBanner !== undefined);
+  return Boolean(
+    incoming.features ||
+      incoming.contentModeration ||
+      incoming.announcementBanner !== undefined
+  );
 }
 
 export function mergeSiteMetaPreservingFields(
@@ -109,6 +114,12 @@ export function mergeSiteMetaPreservingFields(
     ...(incoming.features || {}),
   };
 
+  const nextContentModeration = normalizeContentModeration(
+    incoming.contentModeration
+      ? { ...(current.contentModeration || {}), ...incoming.contentModeration }
+      : current.contentModeration
+  );
+
   return {
     version: typeof incoming.version === 'string' ? incoming.version.trim() : current.version,
     channel:
@@ -137,6 +148,7 @@ export function mergeSiteMetaPreservingFields(
         : current.realUsersOnly,
     videoRules: nextVideo,
     features: nextFeatures,
+    contentModeration: nextContentModeration,
     fcmVapidKey:
       typeof incoming.fcmVapidKey === 'string' && incoming.fcmVapidKey.trim()
         ? incoming.fcmVapidKey.trim()

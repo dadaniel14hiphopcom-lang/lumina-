@@ -98,6 +98,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const [storyTemplateId, setStoryTemplateId] = useState<string>(STORY_COLOR_TEMPLATES[0].id);
   const [storyMusicUrl, setStoryMusicUrl] = useState('');
   const [storyMusicTitle, setStoryMusicTitle] = useState('');
+  const [sensitiveContent, setSensitiveContent] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
   const [mediaDeliveryStatus, setMediaDeliveryStatus] = useState<MediaStatusInfo | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -228,6 +229,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     setStoryTemplateId(STORY_COLOR_TEMPLATES[0].id);
     setStoryMusicUrl('');
     setStoryMusicTitle('');
+    setSensitiveContent(false);
     setMediaError(null);
     setPreviewVideoError(false);
     setIsCreateOpen(false);
@@ -506,7 +508,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     if (isPublishing || !caption.trim()) return;
     setIsPublishing(true);
     try {
-      publishPost({
+      const ok = publishPost({
         mediaUrls: [],
         mediaAssets: [],
         postType: 'text',
@@ -516,8 +518,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         category,
         aspectRatio: '1:1',
         isReel: false,
+        sensitiveContent,
       });
-      resetAndClose();
+      if (ok) {
+        resetAndClose();
+      }
     } finally {
       setIsPublishing(false);
     }
@@ -528,7 +533,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     const tpl = getStoryTemplateById(storyTemplateId);
     setIsPublishing(true);
     try {
-      publishStory({
+      const ok = publishStory({
         mediaUrl: '',
         storyType: 'text',
         templateId: tpl.id,
@@ -538,8 +543,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         location,
         musicUrl: storyMusicUrl || undefined,
         musicTitle: storyMusicUrl ? storyMusicTitle.trim() || 'Música MP3' : undefined,
+        sensitiveContent,
       });
-      resetAndClose();
+      if (ok) {
+        resetAndClose();
+      }
     } finally {
       setIsPublishing(false);
     }
@@ -568,17 +576,19 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         })
       );
 
+      let ok = true;
       if (mode === 'story') {
-        publishStory({
+        ok = publishStory({
           mediaUrl: renderedAssets[0].url,
           storyType: 'media',
           caption,
           location,
           musicUrl: storyMusicUrl || undefined,
           musicTitle: storyMusicUrl ? storyMusicTitle.trim() || 'Música MP3' : undefined,
+          sensitiveContent,
         });
       } else {
-        publishPost({
+        ok = publishPost({
           mediaUrls: renderedAssets.map((a) => a.url),
           mediaAssets: renderedAssets,
           postType: 'media',
@@ -588,9 +598,12 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
           aspectRatio: targetRatio,
           isReel: mode === 'reel',
           audioTrack: mode === 'reel' ? audioTrack : undefined,
+          sensitiveContent,
         });
       }
-      resetAndClose();
+      if (ok) {
+        resetAndClose();
+      }
     } catch {
       showToast('Não foi possível processar a mídia');
     } finally {
@@ -962,6 +975,20 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                       </select>
                     </div>
                   </div>
+
+                  {siteMeta.contentModeration?.violentContentMode === 'cover' && (
+                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+                      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                        Marcar como conteúdo sensível / violento (aplicar cobertura no feed)
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={sensitiveContent}
+                        onChange={(e) => setSensitiveContent(e.target.checked)}
+                        className="h-4 w-4 accent-amber-600"
+                      />
+                    </label>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1148,6 +1175,20 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                             </div>
                           )}
                         </div>
+                      )}
+
+                      {siteMeta.contentModeration?.violentContentMode === 'cover' && (
+                        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+                          <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                            Marcar como conteúdo sensível / violento (cobrir com aviso)
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={sensitiveContent}
+                            onChange={(e) => setSensitiveContent(e.target.checked)}
+                            className="h-4 w-4 accent-amber-600"
+                          />
+                        </label>
                       )}
                     </div>
                   </div>
@@ -1697,6 +1738,20 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                         className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                       />
                     </div>
+                  )}
+
+                  {siteMeta.contentModeration?.violentContentMode === 'cover' && (
+                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+                      <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                        Marcar como conteúdo sensível / violento (cobrir com aviso)
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={sensitiveContent}
+                        onChange={(e) => setSensitiveContent(e.target.checked)}
+                        className="h-4 w-4 accent-amber-600"
+                      />
+                    </label>
                   )}
                 </div>
               )}

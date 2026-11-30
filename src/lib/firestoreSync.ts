@@ -22,6 +22,7 @@ import {
 } from './firebase';
 import {
   CallSignalPayload,
+  ContentModerationConfig,
   DirectThread,
   InviteRecord,
   NotificationItem,
@@ -30,6 +31,7 @@ import {
   StoryItem,
   UserProfile,
 } from '../types';
+import { normalizeContentModeration } from '../utils/contentModeration';
 
 function toValidFirestoreId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -302,6 +304,23 @@ export async function adminDeleteUserInCloud(
     }
   }
 
+  const cleanHandle = target.username ? toSafeUsername(target.username) : '';
+  if (cleanHandle) {
+    try {
+      const byHandle = await getDocs(
+        query(collection(db, 'profiles'), where('username', '==', cleanHandle), limit(5))
+      );
+      for (const d of byHandle.docs) {
+        const dData = d.data() as Record<string, unknown>;
+        if (dData.isDemoSeed !== true && dData.uid !== fbUser.uid) {
+          await deleteDoc(doc(db, 'profiles', d.id)).catch(() => {});
+        }
+      }
+    } catch {
+      // Non-fatal extra handle lookup cleanup
+    }
+  }
+
   if (target.uid) {
     const uidId = toValidFirestoreId(target.uid);
     try {
@@ -491,6 +510,8 @@ function mapDocToPost(idFallback: string, data: Record<string, unknown>): Post {
     aspectRatio: (data.aspectRatio as Post['aspectRatio']) || '4:5',
     isReel: Boolean(data.isReel),
     audioTrack: typeof data.audioTrack === 'string' ? data.audioTrack : undefined,
+    sensitiveContent: Boolean(data.sensitiveContent),
+    sensitiveReason: typeof data.sensitiveReason === 'string' ? data.sensitiveReason : undefined,
     likes: Array.isArray(data.likes) ? (data.likes as string[]) : [],
     savedBy: Array.isArray(data.savedBy) ? (data.savedBy as string[]) : [],
     comments: Array.isArray(data.comments) ? (data.comments as Post['comments']) : [],
@@ -516,6 +537,8 @@ function mapDocToStory(idFallback: string, data: Record<string, unknown>): Story
     musicTitle: typeof data.musicTitle === 'string' ? data.musicTitle : undefined,
     caption: typeof data.caption === 'string' ? data.caption : undefined,
     location: typeof data.location === 'string' ? data.location : undefined,
+    sensitiveContent: Boolean(data.sensitiveContent),
+    sensitiveReason: typeof data.sensitiveReason === 'string' ? data.sensitiveReason : undefined,
     viewedBy: Array.isArray(data.viewedBy) ? (data.viewedBy as string[]) : [],
     reactions: Array.isArray(data.reactions)
       ? (data.reactions as StoryItem['reactions'])
@@ -871,6 +894,8 @@ export async function createPostInCloud(
     if (post.location) payload.location = post.location.slice(0, 120);
     if (typeof post.isReel === 'boolean') payload.isReel = post.isReel;
     if (post.audioTrack) payload.audioTrack = post.audioTrack.slice(0, 120);
+    if (typeof post.sensitiveContent === 'boolean') payload.sensitiveContent = post.sensitiveContent;
+    if (post.sensitiveReason) payload.sensitiveReason = post.sensitiveReason.slice(0, 64);
 
     await setDoc(doc(db, 'posts', postId), payload);
   } catch (error) {
@@ -945,6 +970,8 @@ export async function createStoryInCloud(
     if (story.musicTitle) payload.musicTitle = story.musicTitle.slice(0, 140);
     if (story.caption) payload.caption = story.caption.slice(0, 300);
     if (story.location) payload.location = story.location.slice(0, 120);
+    if (typeof story.sensitiveContent === 'boolean') payload.sensitiveContent = story.sensitiveContent;
+    if (story.sensitiveReason) payload.sensitiveReason = story.sensitiveReason.slice(0, 64);
 
     await setDoc(doc(db, 'stories', storyId), payload);
   } catch (error) {
@@ -1092,6 +1119,29 @@ export async function markNotificationsReadInCloud(
   );
 }
 
+export async function toggleNotificationReadInCloud(
+  rawId: string,
+  read: boolean,
+  fbUser: FirebaseUser | null
+): Promise<void> {
+  if (!fbUser || !fbUser.emailVerified || !rawId) return;
+  const notifId = toValidFirestoreId(rawId);
+  const ref = doc(db, 'notifications', notifId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data();
+    const isBootAdmin = fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+    if (data?.recipientUid !== fbUser.uid && !isBootAdmin) return;
+    await updateDoc(ref, {
+      read: Boolean(read),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal for local-only notification IDs
+  }
+}
+
 export async function createInviteInCloud(
   invite: InviteRecord,
   fbUser: FirebaseUser
@@ -1155,6 +1205,7 @@ export async function syncSiteMetaToCloud(
         enableCalls: meta.features?.enableCalls !== false,
         showVersionBadge: meta.features?.showVersionBadge !== false,
       },
+      contentModeration: normalizeContentModeration(meta.contentModeration),
       ...(meta.fcmVapidKey ? { fcmVapidKey: meta.fcmVapidKey.trim().slice(0, 200) } : {}),
       updatedByUid: fbUser.uid,
       updatedAt: serverTimestamp(),
@@ -1362,6 +1413,11 @@ export function subscribeToCloudState(
                 },
               }
             : {}),
+          contentModeration: normalizeContentModeration(
+            data.contentModeration && typeof data.contentModeration === 'object'
+              ? (data.contentModeration as Partial<ContentModerationConfig>)
+              : null
+          ),
           fcmVapidKey:
             typeof data.fcmVapidKey === 'string' && data.fcmVapidKey.trim()
               ? data.fcmVapidKey.trim()

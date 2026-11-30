@@ -96,7 +96,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'authorId', 'authorUid', 'visibility', 'postType', 'textStyle',
         'media', 'caption', 'location', 'category', 'aspectRatio', 'isReel',
-        'audioTrack', 'likes', 'savedBy', 'comments',
+        'audioTrack', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments',
         'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
@@ -116,6 +116,8 @@ service cloud.firestore {
       data.aspectRatio in ['1:1', '4:5', '16:9', '9:16'] &&
       (!('isReel' in data) || data.isReel is bool) &&
       (!('audioTrack' in data) || (data.audioTrack is string && data.audioTrack.size() <= 120)) &&
+      (!('sensitiveContent' in data) || data.sensitiveContent is bool) &&
+      (!('sensitiveReason' in data) || (data.sensitiveReason is string && data.sensitiveReason.size() <= 64)) &&
       data.likes is list && data.likes.size() <= 500 &&
       (data.likes.size() == 0 || data.likes[0] is string) &&
       data.savedBy is list && data.savedBy.size() <= 500 &&
@@ -135,7 +137,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'authorId', 'authorUid', 'active', 'storyType', 'mediaUrl',
         'templateId', 'templateBg', 'templateTextColor', 'musicUrl', 'musicTitle',
-        'caption', 'location', 'viewedBy', 'reactions',
+        'caption', 'location', 'sensitiveContent', 'sensitiveReason', 'viewedBy', 'reactions',
         'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
@@ -155,6 +157,8 @@ service cloud.firestore {
       (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 140)) &&
       (!('caption' in data) || (data.caption is string && data.caption.size() <= 300)) &&
       (!('location' in data) || (data.location is string && data.location.size() <= 120)) &&
+      (!('sensitiveContent' in data) || data.sensitiveContent is bool) &&
+      (!('sensitiveReason' in data) || (data.sensitiveReason is string && data.sensitiveReason.size() <= 64)) &&
       data.viewedBy is list && data.viewedBy.size() <= 500 &&
       (data.viewedBy.size() == 0 || data.viewedBy[0] is string) &&
       data.reactions is list && data.reactions.size() <= 200 &&
@@ -246,7 +250,7 @@ service cloud.firestore {
         'scope', 'version', 'channel', 'releaseNotes', 'updatedAtMs',
         'announcementBanner', 'maintenanceMode', 'realUsersOnly',
         'maxVideoSizeMB', 'maxReelDurationSec', 'allowVideoReels',
-        'features', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
+        'features', 'contentModeration', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.scope == 'public' &&
       data.version is string && data.version.size() <= 32 &&
@@ -271,6 +275,23 @@ service cloud.firestore {
         (!('enableStoryTemplates' in data.features) || data.features.enableStoryTemplates is bool) &&
         (!('enableCalls' in data.features) || data.features.enableCalls is bool) &&
         (!('showVersionBadge' in data.features) || data.features.showVersionBadge is bool)
+      )) &&
+      (!('contentModeration' in data) || (
+        data.contentModeration is map &&
+        data.contentModeration.keys().hasOnly([
+          'blockChildExploitation', 'blockPornography', 'violentContentMode',
+          'blockProfanityComments', 'blockPornComments', 'customBlockedTerms'
+        ]) &&
+        (!('blockChildExploitation' in data.contentModeration) || data.contentModeration.blockChildExploitation == true) &&
+        (!('blockPornography' in data.contentModeration) || data.contentModeration.blockPornography is bool) &&
+        (!('violentContentMode' in data.contentModeration) || data.contentModeration.violentContentMode in ['allow', 'cover', 'block']) &&
+        (!('blockProfanityComments' in data.contentModeration) || data.contentModeration.blockProfanityComments is bool) &&
+        (!('blockPornComments' in data.contentModeration) || data.contentModeration.blockPornComments is bool) &&
+        (!('customBlockedTerms' in data.contentModeration) || (
+          data.contentModeration.customBlockedTerms is list &&
+          data.contentModeration.customBlockedTerms.size() <= 50 &&
+          (data.contentModeration.customBlockedTerms.size() == 0 || data.contentModeration.customBlockedTerms[0] is string)
+        ))
       )) &&
       (!('fcmVapidKey' in data) || (data.fcmVapidKey is string && data.fcmVapidKey.size() <= 200)) &&
       isValidId(data.updatedByUid) &&
@@ -451,7 +472,7 @@ service cloud.firestore {
           (
             isOwner(existing().authorUid) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'caption', 'location', 'category', 'textStyle', 'likes', 'savedBy', 'comments', 'updatedAt'
+              'caption', 'location', 'category', 'textStyle', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments', 'updatedAt'
             ])
           ) ||
           (

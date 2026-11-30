@@ -2,10 +2,12 @@ import { ChevronLeft, ChevronRight, Music, Pause, Play, Send, Volume2, VolumeX, 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
 import { resolvePlayableMediaUrl } from '../utils/media';
+import { shouldCoverStory } from '../utils/contentModeration';
 import { getStoryTemplateById, parseStoryTemplateMarker } from '../utils/storyTemplates';
 import { formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
+import { SensitiveContentCover } from './SensitiveContentCover';
 
 const STORY_DURATION_MS = 5500;
 const QUICK_EMOJIS = ['❤️', '🔥', '👏', '😍'];
@@ -22,6 +24,7 @@ export function StoryViewer() {
     sendMessage,
     showToast,
     openProfile,
+    siteMeta,
   } = useSocial();
 
   const activeStories = useMemo(() => {
@@ -49,6 +52,7 @@ export function StoryViewer() {
   const [replyText, setReplyText] = useState('');
   const [storyMuted, setStoryMuted] = useState(false);
   const [musicBlocked, setMusicBlocked] = useState(false);
+  const [revealedStories, setRevealedStories] = useState<Record<string, boolean>>({});
   const storyMusicRef = useRef<HTMLAudioElement | null>(null);
 
   const author = activeStoryAuthorId ? getUserById(activeStoryAuthorId) : undefined;
@@ -70,6 +74,12 @@ export function StoryViewer() {
   );
 
   const currentStory = authorStories[slideIndex];
+  const storyCoverCheck = currentStory
+    ? shouldCoverStory(currentStory, siteMeta.contentModeration)
+    : { cover: false, reason: '' };
+  const isStoryCovered = storyCoverCheck.cover;
+  const isStoryRevealed = currentStory ? Boolean(revealedStories[currentStory.id]) : false;
+  const effectivePaused = paused || (isStoryCovered && !isStoryRevealed);
 
   useEffect(() => {
     setSlideIndex(0);
@@ -106,7 +116,7 @@ export function StoryViewer() {
     }
     audio.muted = storyMuted;
 
-    if (paused) {
+    if (effectivePaused) {
       audio.pause();
       return;
     }
@@ -121,7 +131,7 @@ export function StoryViewer() {
           setMusicBlocked(true);
         });
     }
-  }, [activeStoryAuthorId, currentStory?.id, currentStory?.musicUrl, paused, storyMuted]);
+  }, [activeStoryAuthorId, currentStory?.id, currentStory?.musicUrl, effectivePaused, storyMuted]);
 
   const goNext = () => {
     if (slideIndex < authorStories.length - 1) {
@@ -152,7 +162,7 @@ export function StoryViewer() {
   };
 
   useEffect(() => {
-    if (!activeStoryAuthorId || !currentStory || paused) return;
+    if (!activeStoryAuthorId || !currentStory || effectivePaused) return;
     let last = performance.now();
     let frameId = 0;
 
@@ -172,7 +182,7 @@ export function StoryViewer() {
 
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [activeStoryAuthorId, currentStory?.id, paused, slideIndex]);
+  }, [activeStoryAuthorId, currentStory?.id, effectivePaused, slideIndex]);
 
   useEffect(() => {
     if (!activeStoryAuthorId) return;
@@ -321,25 +331,39 @@ export function StoryViewer() {
 
         {/* Media / Template Canvas + Tap Zones */}
         <div className="relative flex-1 bg-black">
-          {isTextTemplateStory ? (
-            <div
-              className="flex h-full w-full items-center justify-center px-8 py-24 text-center"
-              style={{
-                background: resolvedBg,
-                color: resolvedTextColor,
-              }}
-            >
-              <p className="whitespace-pre-wrap break-words font-serif text-xl font-semibold leading-relaxed sm:text-2xl">
-                {currentStory.caption || 'Story de texto'}
-              </p>
-            </div>
-          ) : (
-            <MediaImage
-              src={currentStory.mediaUrl}
-              alt={currentStory.caption || `Story de ${author.username}`}
-              className="h-full w-full object-cover"
-            />
-          )}
+          <SensitiveContentCover
+            covered={isStoryCovered}
+            revealed={isStoryRevealed}
+            onReveal={(e) => {
+              e.stopPropagation();
+              setRevealedStories((prev) => ({ ...prev, [currentStory.id]: true }));
+            }}
+            onHide={(e) => {
+              e.stopPropagation();
+              setRevealedStories((prev) => ({ ...prev, [currentStory.id]: false }));
+            }}
+            reason={storyCoverCheck.reason || currentStory.sensitiveReason}
+          >
+            {isTextTemplateStory ? (
+              <div
+                className="flex h-full w-full items-center justify-center px-8 py-24 text-center"
+                style={{
+                  background: resolvedBg,
+                  color: resolvedTextColor,
+                }}
+              >
+                <p className="whitespace-pre-wrap break-words font-serif text-xl font-semibold leading-relaxed sm:text-2xl">
+                  {currentStory.caption || 'Story de texto'}
+                </p>
+              </div>
+            ) : (
+              <MediaImage
+                src={currentStory.mediaUrl}
+                alt={currentStory.caption || `Story de ${author.username}`}
+                className="h-full w-full object-cover"
+              />
+            )}
+          </SensitiveContentCover>
 
           <button
             type="button"

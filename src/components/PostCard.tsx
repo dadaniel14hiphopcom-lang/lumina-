@@ -21,12 +21,14 @@ import {
   isVideoAsset,
   resolvePlayableMediaUrl,
 } from '../utils/media';
+import { shouldCoverPost } from '../utils/contentModeration';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { RichCaption } from './RichCaption';
+import { SensitiveContentCover } from './SensitiveContentCover';
 
 function AutoPlayFeedVideo({
   src,
@@ -160,6 +162,7 @@ export function PostCard({ post }: PostCardProps) {
     setActiveStoryAuthorId,
     setSharePostId,
     showToast,
+    siteMeta,
   } = useSocial();
 
   const author = getUserById(post.authorId);
@@ -168,6 +171,7 @@ export function PostCard({ post }: PostCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [expandedCaption, setExpandedCaption] = useState(false);
   const [commentText, setCommentText] = useState('');
+  const [revealedSensitive, setRevealedSensitive] = useState(false);
 
   if (!author) return null;
 
@@ -176,6 +180,8 @@ export function PostCard({ post }: PostCardProps) {
   const isSaved = post.savedBy.includes(currentUser.id);
   const isFollowing = currentUser.following.includes(author.id);
   const isOwn = author.id === currentUser.id;
+  const coverCheck = shouldCoverPost(post, siteMeta.contentModeration);
+  const isCovered = coverCheck.cover;
 
   const authorStories = stories.filter((s) => s.authorId === author.id);
   const hasStory = authorStories.length > 0;
@@ -186,6 +192,7 @@ export function PostCard({ post }: PostCardProps) {
     .find((u) => u && u.id !== currentUser.id);
 
   const handleDoubleTap = () => {
+    if (isCovered && !revealedSensitive) return;
     if (!isLiked) {
       toggleLikePost(post.id);
     }
@@ -196,8 +203,8 @@ export function PostCard({ post }: PostCardProps) {
   const handleSubmitComment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentText.trim()) return;
-    addComment(post.id, commentText);
-    setCommentText('');
+    const ok = addComment(post.id, commentText);
+    if (ok) setCommentText('');
   };
 
   const isTextPost = post.postType === 'text' || post.media.length === 0;
@@ -350,33 +357,49 @@ export function PostCard({ post }: PostCardProps) {
           onDoubleClick={handleDoubleTap}
           className="relative px-3 pt-1 pb-2 sm:px-4"
         >
-          <div
-            className={`relative flex min-h-[210px] select-none flex-col justify-between rounded-2xl p-6 transition-colors ${textTheme.cardClass}`}
-          >
-            <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
-              <span className={textTheme.mutedClass}>{post.category}</span>
-            </div>
-            <div
-              className={`my-4 whitespace-pre-wrap break-words font-serif text-lg leading-relaxed sm:text-xl ${textTheme.textClass}`}
+          <div className="overflow-hidden rounded-2xl">
+            <SensitiveContentCover
+              covered={isCovered}
+              revealed={revealedSensitive}
+              onReveal={(e) => {
+                e.stopPropagation();
+                setRevealedSensitive(true);
+              }}
+              onHide={(e) => {
+                e.stopPropagation();
+                setRevealedSensitive(false);
+              }}
+              reason={coverCheck.reason || post.sensitiveReason}
             >
-              <RichCaption text={post.caption} />
-            </div>
-            <div className={`text-[11px] ${textTheme.mutedClass}`}>
-              @{author.username}
-            </div>
-            <AnimatePresence>
-              {showBurst && (
-                <motion.div
-                  initial={{ scale: 0.3, opacity: 0 }}
-                  animate={{ scale: 1.15, opacity: 1 }}
-                  exit={{ scale: 1.4, opacity: 0 }}
-                  transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-                  className="pointer-events-none absolute inset-0 flex items-center justify-center"
+              <div
+                className={`relative flex min-h-[210px] select-none flex-col justify-between rounded-2xl p-6 transition-colors ${textTheme.cardClass}`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
+                  <span className={textTheme.mutedClass}>{post.category}</span>
+                </div>
+                <div
+                  className={`my-4 whitespace-pre-wrap break-words font-serif text-lg leading-relaxed sm:text-xl ${textTheme.textClass}`}
                 >
-                  <Heart className="h-24 w-24 fill-rose-500 text-rose-500 drop-shadow-xl" />
-                </motion.div>
-              )}
-            </AnimatePresence>
+                  <RichCaption text={post.caption} />
+                </div>
+                <div className={`text-[11px] ${textTheme.mutedClass}`}>
+                  @{author.username}
+                </div>
+                <AnimatePresence>
+                  {showBurst && (
+                    <motion.div
+                      initial={{ scale: 0.3, opacity: 0 }}
+                      animate={{ scale: 1.15, opacity: 1 }}
+                      exit={{ scale: 1.4, opacity: 0 }}
+                      transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                      className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                    >
+                      <Heart className="h-24 w-24 fill-rose-500 text-rose-500 drop-shadow-xl" />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </SensitiveContentCover>
           </div>
         </div>
       ) : (
@@ -384,85 +407,101 @@ export function PostCard({ post }: PostCardProps) {
           onDoubleClick={handleDoubleTap}
           className={`relative w-full select-none overflow-hidden bg-zinc-100 dark:bg-zinc-900 ${aspectClass}`}
         >
-          {isVideoAsset(post.media[slide]) ? (
-            <AutoPlayFeedVideo
-              src={post.media[slide]?.url}
-              filterCss={post.media[slide]?.filterCss}
-            />
-          ) : (
-            <MediaImage
-              src={post.media[slide]?.url}
-              alt={post.media[slide]?.alt || post.caption}
-              className="h-full w-full object-cover"
-              fallbackLabel={post.location || author.username}
-            />
-          )}
-
-        {/* Double-tap Heart Burst */}
-        <AnimatePresence>
-          {showBurst && (
-            <motion.div
-              initial={{ scale: 0.3, opacity: 0 }}
-              animate={{ scale: 1.15, opacity: 1 }}
-              exit={{ scale: 1.4, opacity: 0 }}
-              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="pointer-events-none absolute inset-0 flex items-center justify-center"
-            >
-              <Heart className="h-24 w-24 fill-white text-white drop-shadow-xl" />
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {/* Carousel Controls */}
-        {post.media.length > 1 && (
-          <>
-            {slide > 0 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSlide((s) => s - 1);
-                }}
-                aria-label="Imagem anterior"
-                className="absolute top-1/2 left-3 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-transform hover:scale-105"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-            )}
-            {slide < post.media.length - 1 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSlide((s) => s + 1);
-                }}
-                aria-label="Próxima imagem"
-                className="absolute top-1/2 right-3 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-transform hover:scale-105"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            )}
-
-            <div className="absolute right-3 top-3 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white tabular-nums backdrop-blur-sm">
-              {slide + 1}/{post.media.length}
-            </div>
-
-            <div className="absolute right-0 bottom-3 left-0 flex justify-center gap-1.5">
-              {post.media.map((m, idx) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  aria-label={`Ir para imagem ${idx + 1}`}
-                  onClick={() => setSlide(idx)}
-                  className={`h-1.5 rounded-full transition-all ${
-                    idx === slide ? 'w-4 bg-white' : 'w-1.5 bg-white/50'
-                  }`}
+          <SensitiveContentCover
+            covered={isCovered}
+            revealed={revealedSensitive}
+            onReveal={(e) => {
+              e.stopPropagation();
+              setRevealedSensitive(true);
+            }}
+            onHide={(e) => {
+              e.stopPropagation();
+              setRevealedSensitive(false);
+            }}
+            reason={coverCheck.reason || post.sensitiveReason}
+          >
+            <div className="relative h-full w-full">
+              {isVideoAsset(post.media[slide]) ? (
+                <AutoPlayFeedVideo
+                  src={post.media[slide]?.url}
+                  filterCss={post.media[slide]?.filterCss}
                 />
-              ))}
+              ) : (
+                <MediaImage
+                  src={post.media[slide]?.url}
+                  alt={post.media[slide]?.alt || post.caption}
+                  className="h-full w-full object-cover"
+                  fallbackLabel={post.location || author.username}
+                />
+              )}
+
+              {/* Double-tap Heart Burst */}
+              <AnimatePresence>
+                {showBurst && (
+                  <motion.div
+                    initial={{ scale: 0.3, opacity: 0 }}
+                    animate={{ scale: 1.15, opacity: 1 }}
+                    exit={{ scale: 1.4, opacity: 0 }}
+                    transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                  >
+                    <Heart className="h-24 w-24 fill-white text-white drop-shadow-xl" />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Carousel Controls */}
+              {post.media.length > 1 && (
+                <>
+                  {slide > 0 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSlide((s) => s - 1);
+                      }}
+                      aria-label="Imagem anterior"
+                      className="absolute top-1/2 left-3 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-transform hover:scale-105"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+                  )}
+                  {slide < post.media.length - 1 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSlide((s) => s + 1);
+                      }}
+                      aria-label="Próxima imagem"
+                      className="absolute top-1/2 right-3 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-transform hover:scale-105"
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  )}
+
+                  <div className="absolute right-3 top-3 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white tabular-nums backdrop-blur-sm">
+                    {slide + 1}/{post.media.length}
+                  </div>
+
+                  <div className="absolute right-0 bottom-3 left-0 flex justify-center gap-1.5">
+                    {post.media.map((m, idx) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        aria-label={`Ir para imagem ${idx + 1}`}
+                        onClick={() => setSlide(idx)}
+                        className={`h-1.5 rounded-full transition-all ${
+                          idx === slide ? 'w-4 bg-white' : 'w-1.5 bg-white/50'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
-          </>
-        )}
-      </div>
+          </SensitiveContentCover>
+        </div>
       )}
 
       {/* Action Bar */}

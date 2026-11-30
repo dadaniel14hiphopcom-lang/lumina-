@@ -20,11 +20,13 @@ import {
   isVideoAsset,
   resolvePlayableMediaUrl,
 } from '../utils/media';
+import { shouldCoverPost } from '../utils/contentModeration';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { RichCaption } from './RichCaption';
+import { SensitiveContentCover } from './SensitiveContentCover';
 
 function ReelVideoFrame({
   src,
@@ -179,9 +181,11 @@ function ReelCommentsSheet({
 
   const [composerOpen, setComposerOpen] = useState(false);
   const [commentText, setCommentText] = useState('');
-  const [replyingTo, setReplyingTo] = useState<{ id: string; username: string } | null>(
-    null
-  );
+  const [replyingTo, setReplyingTo] = useState<{
+    id: string;
+    username: string;
+    userId?: string;
+  } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const author = getUserById(reel.authorId);
@@ -206,10 +210,20 @@ function ReelCommentsSheet({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentText.trim()) return;
-    addComment(reel.id, commentText, replyingTo?.id);
+    const ok = addComment(
+      reel.id,
+      commentText,
+      replyingTo?.id,
+      replyingTo ? { userId: replyingTo.userId, username: replyingTo.username } : undefined
+    );
+    if (!ok) return;
     setCommentText('');
-    setReplyingTo(null);
-    setComposerOpen(false);
+    if (replyingTo) {
+      setComposerOpen(true);
+      window.setTimeout(() => inputRef.current?.focus(), 30);
+    } else {
+      setComposerOpen(false);
+    }
   };
 
   return (
@@ -324,7 +338,11 @@ function ReelCommentsSheet({
                         <button
                           type="button"
                           onClick={() => {
-                            setReplyingTo({ id: comment.id, username: cUser.username });
+                            setReplyingTo({
+                              id: comment.id,
+                              username: cUser.username,
+                              userId: cUser.id,
+                            });
                             setComposerOpen(true);
                           }}
                           className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
@@ -365,6 +383,11 @@ function ReelCommentsSheet({
                               }}
                             />
                             <div className="min-w-0 flex-1">
+                              {rep.replyToUsername && (
+                                <p className="mb-0.5 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                                  em resposta a @{rep.replyToUsername}
+                                </p>
+                              )}
                               <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
                                 <button
                                   type="button"
@@ -378,9 +401,23 @@ function ReelCommentsSheet({
                                 </button>
                                 <RichCaption text={rep.text} />
                               </p>
-                              <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                                {formatRelativeTime(rep.createdAt)}
-                              </span>
+                              <div className="mt-0.5 flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                                <span>{formatRelativeTime(rep.createdAt)}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyingTo({
+                                      id: comment.id,
+                                      username: rUser.username,
+                                      userId: rUser.id,
+                                    });
+                                    setComposerOpen(true);
+                                  }}
+                                  className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                                >
+                                  Responder
+                                </button>
+                              </div>
                             </div>
                           </div>
                         );
@@ -399,13 +436,15 @@ function ReelCommentsSheet({
             <div className="space-y-2">
               {replyingTo && (
                 <div className="flex items-center justify-between rounded-lg bg-zinc-200/70 px-3 py-1 text-xs text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                  <span>Respondendo a @{replyingTo.username}</span>
+                  <span className="truncate">
+                    Respondendo na conversa com <strong>@{replyingTo.username}</strong>
+                  </span>
                   <button
                     type="button"
                     onClick={() => setReplyingTo(null)}
-                    className="font-semibold hover:underline"
+                    className="shrink-0 font-semibold hover:underline"
                   >
-                    Limpar
+                    Sair da conversa
                   </button>
                 </div>
               )}
@@ -472,6 +511,7 @@ export function ReelsView() {
     deletePost,
     setSharePostId,
     openProfile,
+    siteMeta,
   } = useSocial();
 
   const reels = useMemo(
@@ -487,6 +527,7 @@ export function ReelsView() {
 
   const [muted, setMuted] = useState(true);
   const [pausedMap, setPausedMap] = useState<Record<string, boolean>>({});
+  const [revealedReels, setRevealedReels] = useState<Record<string, boolean>>({});
   const [activeReelId, setActiveReelId] = useState<string | null>(
     () => reels[0]?.id || null
   );
@@ -566,6 +607,9 @@ export function ReelsView() {
             const isManuallyPaused = Boolean(pausedMap[reel.id]);
             const isInView = activeReelId === reel.id;
             const isVideo = isVideoAsset(reel.media[0]);
+            const coverCheck = shouldCoverPost(reel, siteMeta.contentModeration);
+            const isCovered = coverCheck.cover;
+            const isRevealed = Boolean(revealedReels[reel.id]);
 
             const totalComments =
               reel.comments.length +
@@ -582,6 +626,19 @@ export function ReelsView() {
                 className="relative aspect-[9/15] max-h-[82vh] w-full snap-center overflow-hidden rounded-2xl bg-zinc-950 shadow-lg"
               >
                 {/* Video or Animated Motion Frame */}
+                <SensitiveContentCover
+                  covered={isCovered}
+                  revealed={isRevealed}
+                  onReveal={(e) => {
+                    e.stopPropagation();
+                    setRevealedReels((prev) => ({ ...prev, [reel.id]: true }));
+                  }}
+                  onHide={(e) => {
+                    e.stopPropagation();
+                    setRevealedReels((prev) => ({ ...prev, [reel.id]: false }));
+                  }}
+                  reason={coverCheck.reason || reel.sensitiveReason}
+                >
                 <div
                   onClick={() =>
                     setPausedMap((prev) => ({ ...prev, [reel.id]: !prev[reel.id] }))
@@ -592,7 +649,7 @@ export function ReelsView() {
                     <ReelVideoFrame
                       src={reel.media[0].url}
                       muted={muted}
-                      active={isInView}
+                      active={isInView && (!isCovered || isRevealed)}
                       paused={isManuallyPaused}
                       filterCss={reel.media[0].filterCss}
                       onFallbackMute={() => setMuted(true)}
@@ -649,6 +706,7 @@ export function ReelsView() {
                   {/* Bottom Overlay Metadata */}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
                 </div>
+                </SensitiveContentCover>
 
                 {/* Right Action Rail */}
                 <div className="absolute right-3 bottom-5 z-10 flex flex-col items-center gap-4">

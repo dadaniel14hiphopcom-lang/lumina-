@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   BadgeCheck,
   Bookmark,
   CheckCircle2,
@@ -22,12 +23,14 @@ import {
   Share2,
   Shield,
   Sun,
+  Trash2,
   Type,
   Upload,
   X,
 } from 'lucide-react';
 import React, { useMemo, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
+import { ADMIN_EMAIL } from '../lib/firebase';
 import { lookupCachedProfileInstant } from '../lib/userProfileCache';
 import { ASSETS, STUDIO_SAMPLE_IMAGES } from '../data/seed';
 import {
@@ -73,8 +76,12 @@ export function ProfileView() {
     setPendingProfileSlug,
     refreshPublicUsersFromSupabase,
     mergeExternalUsers,
+    deleteUserByAdmin,
+    adminMemoryToken,
   } = useSocial();
   const [retryingLookup, setRetryingLookup] = useState(false);
+  const [confirmAdminDelete, setConfirmAdminDelete] = useState(false);
+  const [deletingProfile, setDeletingProfile] = useState(false);
 
   const userPool = allUsers.filter(
     (u) => !u.restricted || u.id === viewingProfileId || u.uid === viewingProfileId
@@ -591,9 +598,67 @@ export function ProfileView() {
                   <Share2 className="h-3.5 w-3.5" />
                   <span>Compartilhar</span>
                 </button>
+                {isExclusiveAdmin && (() => {
+                  const cleanHandle = targetUser.username.trim().toLowerCase().replace(/^@/, '');
+                  const cleanEmail = (targetUser.email || '').trim().toLowerCase();
+                  const isProtected =
+                    targetUser.id === currentUser.id ||
+                    targetUser.id === 'admin_daniel' ||
+                    (targetUser.uid && targetUser.uid === currentUser.uid) ||
+                    cleanHandle === 'dadaniel14hiphop' ||
+                    cleanEmail === ADMIN_EMAIL.toLowerCase();
+                  if (isProtected) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmAdminDelete((v) => !v)}
+                      className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/50 dark:bg-rose-950/35 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Excluir perfil</span>
+                    </button>
+                  );
+                })()}
               </div>
             )}
           </div>
+
+          {confirmAdminDelete && !isOwnProfile && isExclusiveAdmin && (
+            <div className="flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900 dark:border-rose-900/50 dark:bg-rose-950/35 dark:text-rose-100 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span>
+                  Excluir permanentemente <strong>@{targetUser.username}</strong> e todo o seu conteúdo?
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deletingProfile}
+                  onClick={() => setConfirmAdminDelete(false)}
+                  className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingProfile}
+                  onClick={async () => {
+                    setDeletingProfile(true);
+                    const ok = await deleteUserByAdmin(targetUser.id, adminMemoryToken);
+                    setDeletingProfile(false);
+                    if (ok) {
+                      setConfirmAdminDelete(false);
+                      setActiveNav('admin');
+                    }
+                  }}
+                  className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {deletingProfile ? 'Excluindo...' : 'Confirmar exclusão'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {(targetUser.boosted || targetUser.restricted) && (
             <div className="flex flex-wrap items-center gap-2 text-xs">

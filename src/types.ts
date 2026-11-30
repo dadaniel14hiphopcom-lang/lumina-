@@ -62,6 +62,17 @@ export interface SiteFeaturesConfig {
   showVersionBadge: boolean;
 }
 
+export type ViolentContentMode = 'allow' | 'cover' | 'block';
+
+export interface ContentModerationConfig {
+  blockChildExploitation: boolean;
+  blockPornography: boolean;
+  violentContentMode: ViolentContentMode;
+  blockProfanityComments: boolean;
+  blockPornComments: boolean;
+  customBlockedTerms?: string[];
+}
+
 export interface SiteMeta {
   version: string;
   channel?: 'stable' | 'beta';
@@ -72,12 +83,15 @@ export interface SiteMeta {
   realUsersOnly: boolean;
   videoRules: VideoRulesConfig;
   features?: SiteFeaturesConfig;
+  contentModeration?: ContentModerationConfig;
   fcmVapidKey?: string;
 }
 
 export interface CommentReply {
   id: string;
   userId: string;
+  replyToUserId?: string;
+  replyToUsername?: string;
   text: string;
   createdAt: number;
   likes: string[];
@@ -122,6 +136,8 @@ export interface Post {
   aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
   isReel?: boolean;
   audioTrack?: string;
+  sensitiveContent?: boolean;
+  sensitiveReason?: string;
   likes: string[];
   savedBy: string[];
   comments: PostComment[];
@@ -141,6 +157,8 @@ export interface StoryItem {
   musicTitle?: string;
   caption?: string;
   location?: string;
+  sensitiveContent?: boolean;
+  sensitiveReason?: string;
   createdAt: number;
   viewedBy: string[];
   reactions: { userId: string; emoji: string }[];
