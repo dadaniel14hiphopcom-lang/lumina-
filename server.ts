@@ -32,9 +32,11 @@ import {
   uploadReelToS3,
 } from './server/s3Service.ts';
 import {
+  auditFcmServerOAuth2Scopes,
   detectGoogleCloudRuntime,
   getGcpServiceAccountFromEnv,
   getSignedGcsDownloadUrl,
+  inspectOAuth2AccessTokenScopesServer,
   isSafeGcsObjectKey,
   probeGcsBucket,
   readFirebaseAppletConfig,
@@ -6680,6 +6682,46 @@ async function startServer() {
       vapidKey,
       serverSenderReady: Boolean(gcpCreds && projectId),
       projectId,
+    });
+  });
+
+  app.get('/api/push/diagnose', async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária para diagnóstico FCM.' });
+      return;
+    }
+    const gcpCreds = getGcpServiceAccountFromEnv();
+    const serverOAuthAudit = await auditFcmServerOAuth2Scopes(gcpCreds);
+    const state = readAdminState();
+    const projectId = state.gcp.projectId || FIREBASE_PROJECT_ID || '';
+    res.json({
+      ok: true,
+      projectId,
+      serverOAuthAudit,
+    });
+  });
+
+  app.post('/api/push/diagnose-oauth', express.json({ limit: '16kb' }), async (req, res) => {
+    const caller = await authenticatePushRequest(req);
+    if (!caller.authenticated) {
+      res.status(401).json({ error: 'Autenticação necessária para auditar escopos OAuth 2.' });
+      return;
+    }
+    const clientAccessToken =
+      typeof req.body?.oauthAccessToken === 'string'
+        ? req.body.oauthAccessToken.trim()
+        : '';
+    const [serverOAuthAudit, clientTokenAudit] = await Promise.all([
+      auditFcmServerOAuth2Scopes(getGcpServiceAccountFromEnv()),
+      clientAccessToken
+        ? inspectOAuth2AccessTokenScopesServer(clientAccessToken, 'oauth2_access_token')
+        : Promise.resolve(null),
+    ]);
+    res.json({
+      ok: true,
+      serverOAuthAudit,
+      clientTokenAudit,
     });
   });
 

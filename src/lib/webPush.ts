@@ -1,6 +1,14 @@
 import { deleteToken, getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { auth, db } from './firebase';
+import { auth, db, FIREBASE_PROJECT_ID } from './firebase';
+import {
+  auditClientCredentialAndOAuth2Scopes,
+  auditFirebaseInstallationAuth,
+  captureFcmTokenSubscribeError,
+  fetchServerFcmOAuthDiagnostics,
+  inspectVapidKeyFormat,
+  logFcmSubscriptionStep,
+} from './fcmDiagnostics';
 import { deletePushTokenFromCloud, savePushTokenToCloud } from './firestoreSync';
 import type { WebPushPreferences } from '../types';
 
@@ -222,19 +230,36 @@ export async function registerFcmWebPush(params: {
   preferences: WebPushPreferences;
   userSessionToken?: string | null;
   fbUser?: FirebaseUser | null;
+  oauthAccessToken?: string | null;
   requestPermission?: boolean;
 }): Promise<{
   ok: boolean;
   token?: string;
   permission: WebPushPermission;
   error?: string;
+  diagnosticCode?: string;
+  diagnosticDetails?: string;
 }> {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const platform = detectPlatformLabel();
+
+  logFcmSubscriptionStep('start', 'info', 'Iniciando fluxo de inscrição Web Push (FCM)', {
+    projectId: FIREBASE_PROJECT_ID,
+    origin,
+    platform,
+    userId: params.userId,
+    hasFbUser: Boolean(params.fbUser || auth.currentUser),
+  });
+
   const supported = await isFcmMessagingSupported();
   if (!supported) {
+    const errMsg = 'Este navegador ou contexto não suporta Web Push em segundo plano.';
+    logFcmSubscriptionStep('support-check', 'warn', errMsg, { origin });
     return {
       ok: false,
       permission: 'unsupported',
-      error: 'Este navegador ou contexto não suporta Web Push em segundo plano.',
+      error: errMsg,
+      diagnosticCode: 'UNSUPPORTED_BROWSER_CONTEXT',
     };
   }
 
@@ -242,6 +267,7 @@ export async function registerFcmWebPush(params: {
   if (permission === 'default' && params.requestPermission !== false) {
     permission = await Notification.requestPermission();
   }
+  logFcmSubscriptionStep('permission', permission === 'granted' ? 'info' : 'warn', `Permissão de notificação: ${permission}`);
   if (permission !== 'granted') {
     return {
       ok: false,
@@ -250,38 +276,155 @@ export async function registerFcmWebPush(params: {
         permission === 'denied'
           ? 'Permissão de notificações bloqueada no navegador. Libere no ícone de cadeado da barra de endereços.'
           : 'Permissão de notificações não concedida.',
+      diagnosticCode: permission === 'denied' ? 'PERMISSION_DENIED' : 'PERMISSION_DISMISSED',
     };
   }
 
   const serverCfg = await fetchServerPushConfig();
   const effectiveVapidKey = (params.vapidKey || '').trim() || serverCfg.vapidKey;
+  const vapidAudit = inspectVapidKeyFormat(effectiveVapidKey);
+  logFcmSubscriptionStep(
+    'vapid-audit',
+    vapidAudit.isValidP256PublicKey ? 'info' : 'error',
+    vapidAudit.isValidP256PublicKey
+      ? 'Chave pública VAPID validada (ECDSA P-256 65 bytes).'
+      : vapidAudit.issue || 'Chave pública VAPID inválida ou ausente.',
+    { ...vapidAudit }
+  );
+
   if (!effectiveVapidKey) {
     return {
       ok: false,
       permission,
       error:
         'Chave pública Web Push (VAPID) do Firebase Cloud Messaging ainda não configurada no Painel ADM ou .env.',
+      diagnosticCode: 'MISSING_VAPID_KEY',
     };
   }
 
+  if (!vapidAudit.isValidP256PublicKey) {
+    return {
+      ok: false,
+      permission,
+      error: vapidAudit.issue || 'A chave pública VAPID configurada é inválida.',
+      diagnosticCode: 'INVALID_VAPID_KEY',
+      diagnosticDetails: `VAPID Audit: ${JSON.stringify(vapidAudit, null, 2)}`,
+    };
+  }
+
+  let swReg: ServiceWorkerRegistration | undefined;
+  let fisAudit = await auditFirebaseInstallationAuth(db.app, {
+    forceRefresh: false,
+    attemptResetOnFailure: false,
+  });
+
+  const activeFbUser = params.fbUser || auth.currentUser;
+  let clientOAuthAudit = await auditClientCredentialAndOAuth2Scopes({
+    fbUser: activeFbUser,
+    oauthAccessToken: params.oauthAccessToken,
+    fisAudit,
+  });
+
   try {
-    const swReg = await getPushRegistration();
-    const messaging = getMessaging(db.app);
-    const token = await getToken(messaging, {
-      vapidKey: effectiveVapidKey,
-      serviceWorkerRegistration: swReg,
+    swReg = await getPushRegistration();
+    const swState = swReg.active?.state || swReg.waiting?.state || swReg.installing?.state || 'unknown';
+    logFcmSubscriptionStep('service-worker', 'info', `Service Worker FCM pronto (${swReg.scope})`, {
+      scope: swReg.scope,
+      state: swState,
     });
 
+    // Pré-auditoria FIS (x-goog-firebase-installations-auth) antes de invocar getToken
+    if (!fisAudit.ok || !fisAudit.hasAuthToken || !fisAudit.isJwtStructureValid) {
+      logFcmSubscriptionStep(
+        'fis-audit-retry',
+        'warn',
+        'Credencial FIS ausente ou inválida na verificação prévia; tentando atualização forçada e reset local.',
+        { ...fisAudit }
+      );
+      fisAudit = await auditFirebaseInstallationAuth(db.app, {
+        forceRefresh: true,
+        attemptResetOnFailure: true,
+      });
+    } else {
+      logFcmSubscriptionStep('fis-audit', 'info', 'Credencial FIS (x-goog-firebase-installations-auth) verificada.', {
+        ...fisAudit,
+      });
+    }
+
+    clientOAuthAudit = await auditClientCredentialAndOAuth2Scopes({
+      fbUser: activeFbUser,
+      oauthAccessToken: params.oauthAccessToken,
+      fisAudit,
+    });
+    logFcmSubscriptionStep(
+      'oauth2-scope-audit',
+      clientOAuthAudit.credentialSource === 'oauth2_access_token' &&
+        !clientOAuthAudit.hasSufficientMessagingScope
+        ? 'warn'
+        : 'info',
+      clientOAuthAudit.note,
+      { ...clientOAuthAudit }
+    );
+
+    const messaging = getMessaging(db.app);
+    let token = '';
+
+    try {
+      token = await getToken(messaging, {
+        vapidKey: effectiveVapidKey,
+        serviceWorkerRegistration: swReg,
+      });
+    } catch (firstErr) {
+      const msgLower = String(
+        (firstErr as { code?: string; message?: string })?.code ||
+          (firstErr as { message?: string })?.message ||
+          ''
+      ).toLowerCase();
+
+      // Se falhar com messaging/token-subscribe-failed / 401, força renovação do FIS token uma única vez antes de reportar erro
+      if (
+        msgLower.includes('messaging/token-subscribe-failed') ||
+        msgLower.includes('unauthenticated') ||
+        msgLower.includes('401')
+      ) {
+        logFcmSubscriptionStep(
+          'token-subscribe-retry',
+          'warn',
+          'Erro messaging/token-subscribe-failed detectado na 1ª tentativa; renovando instalação Firebase (FIS) e tentando novamente...',
+          {
+            code: (firstErr as { code?: string })?.code,
+            message: firstErr instanceof Error ? firstErr.message : String(firstErr),
+          }
+        );
+        fisAudit = await auditFirebaseInstallationAuth(db.app, {
+          forceRefresh: true,
+          attemptResetOnFailure: true,
+        });
+        token = await getToken(messaging, {
+          vapidKey: effectiveVapidKey,
+          serviceWorkerRegistration: swReg,
+        });
+      } else {
+        throw firstErr;
+      }
+    }
+
     if (!token) {
+      logFcmSubscriptionStep('token-empty', 'error', 'getToken retornou string vazia.');
       return {
         ok: false,
         permission,
         error: 'Não foi possível gerar o token FCM neste navegador.',
+        diagnosticCode: 'EMPTY_FCM_TOKEN',
       };
     }
 
+    logFcmSubscriptionStep('token-success', 'info', 'Token FCM emitido com sucesso.', {
+      tokenLength: token.length,
+      tokenPreview: `${token.slice(0, 8)}...${token.slice(-6)}`,
+    });
+
     const tokenId = buildTokenDocId(params.uid || params.userId, token);
-    const platform = detectPlatformLabel();
 
     saveStoredWebPushMeta({
       enabled: true,
@@ -307,7 +450,6 @@ export async function registerFcmWebPush(params: {
       }),
     }).catch(() => {});
 
-    const activeFbUser = params.fbUser || auth.currentUser;
     if (activeFbUser && activeFbUser.emailVerified) {
       await savePushTokenToCloud(
         {
@@ -324,13 +466,38 @@ export async function registerFcmWebPush(params: {
 
     return { ok: true, token, permission };
   } catch (err) {
+    const authHeaders = await buildAuthHeaders(params.userSessionToken).catch(() => ({}));
+    const [latestFisAudit, serverOAuthAudit] = await Promise.all([
+      auditFirebaseInstallationAuth(db.app, {
+        forceRefresh: false,
+        attemptResetOnFailure: false,
+      }),
+      fetchServerFcmOAuthDiagnostics(authHeaders),
+    ]);
+
+    const latestClientAudit = await auditClientCredentialAndOAuth2Scopes({
+      fbUser: activeFbUser,
+      oauthAccessToken: params.oauthAccessToken,
+      fisAudit: latestFisAudit,
+    });
+
+    const diagnosis = captureFcmTokenSubscribeError({
+      err,
+      projectId: FIREBASE_PROJECT_ID,
+      swScope: swReg?.scope || FCM_SW_SCOPE,
+      swState: swReg?.active?.state || swReg?.waiting?.state || swReg?.installing?.state,
+      vapidAudit,
+      fisAudit: latestFisAudit,
+      clientOAuthAudit: latestClientAudit,
+      serverOAuthAudit,
+    });
+
     return {
       ok: false,
       permission,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Falha ao registrar dispositivo no Firebase Cloud Messaging.',
+      error: diagnosis.userMessagePtBr,
+      diagnosticCode: diagnosis.rootCauseCode,
+      diagnosticDetails: diagnosis.diagnosticSummary,
     };
   }
 }

@@ -195,9 +195,19 @@ export function NotificationsView() {
           </p>
         )}
         {webPushState.error && (
-          <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
-            {webPushState.error}
-          </p>
+          <div className="space-y-2 rounded-xl bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
+            <p className="font-medium leading-relaxed">{webPushState.error}</p>
+            {webPushState.diagnosticDetails && (
+              <details className="border-t border-rose-200/70 pt-2 dark:border-rose-900/60">
+                <summary className="cursor-pointer select-none font-semibold text-rose-800 hover:underline dark:text-rose-200">
+                  Ver diagnóstico técnico (OAuth 2 / FCM)
+                </summary>
+                <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-white/80 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-800 dark:bg-zinc-950/80 dark:text-zinc-200">
+                  {webPushState.diagnosticDetails}
+                </pre>
+              </details>
+            )}
+          </div>
         )}
       </section>
 

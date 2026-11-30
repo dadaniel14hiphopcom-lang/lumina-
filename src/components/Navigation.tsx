@@ -9,10 +9,13 @@ import {
   MessageCircle,
   Moon,
   PlusSquare,
+  RefreshCw,
   Shield,
   Sun,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
+import { subscribeNeedRefresh, triggerPWAAppUpdate } from '../lib/pwaUpdate';
 import { NavSection } from '../types';
 import { AvatarRing } from './AvatarRing';
 import { GlobalSearchBar } from './GlobalSearchBar';
@@ -35,7 +38,26 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
     isExclusiveAdmin,
     logout,
     openAuthModal,
+    showToast,
   } = useSocial();
+
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
+
+  useEffect(() => {
+    return subscribeNeedRefresh(setPwaUpdateAvailable);
+  }, []);
+
+  const handleUpdateApp = async () => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    showToast('Atualizando aplicativo e limpando cache...');
+    try {
+      await triggerPWAAppUpdate();
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
 
   const canSeeAdminNav = isExclusiveAdmin;
 
@@ -191,6 +213,25 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
 
           <PWAInstallButton />
 
+          <button
+            type="button"
+            disabled={updatingApp}
+            onClick={() => void handleUpdateApp()}
+            aria-label="Atualizar App"
+            title="Atualizar App"
+            className="flex h-11 w-full items-center justify-center gap-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300 dark:hover:bg-zinc-900 xl:justify-start"
+          >
+            <span className="relative flex shrink-0 items-center justify-center">
+              <RefreshCw className={`h-4 w-4 ${updatingApp ? 'animate-spin' : ''}`} />
+              {pwaUpdateAvailable && !updatingApp && (
+                <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-sky-500" />
+              )}
+            </span>
+            <span className="hidden truncate xl:inline">
+              {updatingApp ? 'Atualizando...' : 'Atualizar App'}
+            </span>
+          </button>
+
           <div
             role="group"
             aria-label="Seletor de tema"
@@ -276,6 +317,20 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
               <span className="hidden sm:inline">Admin</span>
             </button>
           )}
+
+          <button
+            type="button"
+            disabled={updatingApp}
+            onClick={() => void handleUpdateApp()}
+            aria-label="Atualizar App"
+            title="Atualizar App"
+            className="relative flex h-11 w-11 items-center justify-center rounded-full text-zinc-800 hover:bg-zinc-100 disabled:opacity-60 dark:text-zinc-200 dark:hover:bg-zinc-900"
+          >
+            <RefreshCw className={`h-5 w-5 ${updatingApp ? 'animate-spin' : ''}`} />
+            {pwaUpdateAvailable && !updatingApp && (
+              <span className="absolute top-2.5 right-2.5 h-2 w-2 rounded-full bg-sky-500" />
+            )}
+          </button>
 
           <button
             type="button"

@@ -622,3 +622,153 @@ export async function sendFcmWebPushMessage(params: {
     };
   }
 }
+
+export const REQUIRED_FCM_OAUTH_SCOPES = [
+  'https://www.googleapis.com/auth/firebase.messaging',
+  'https://www.googleapis.com/auth/cloud-platform',
+] as const;
+
+export interface ServerOAuth2ScopeAudit {
+  credentialSource: 'server_service_account' | 'oauth2_access_token' | 'none';
+  hasCredential: boolean;
+  tokenMasked: string;
+  grantedScopes: string[];
+  requiredScopes: string[];
+  matchedMessagingScopes: string[];
+  missingMessagingScopes: string[];
+  hasSufficientMessagingScope: boolean;
+  expiresInSec?: number;
+  tokenInfoError?: string;
+  note: string;
+}
+
+function maskTokenPreview(token?: string | null): string {
+  const clean = typeof token === 'string' ? token.trim() : '';
+  if (!clean) return '(ausente)';
+  if (clean.length <= 12) return `${clean.slice(0, 3)}***(${clean.length}ch)`;
+  return `${clean.slice(0, 6)}...${clean.slice(-4)} (${clean.length}ch)`;
+}
+
+export async function inspectOAuth2AccessTokenScopesServer(
+  accessToken: string,
+  source: 'server_service_account' | 'oauth2_access_token' = 'oauth2_access_token'
+): Promise<ServerOAuth2ScopeAudit> {
+  const clean = accessToken.trim();
+  if (!clean) {
+    return {
+      credentialSource: 'none',
+      hasCredential: false,
+      tokenMasked: '(ausente)',
+      grantedScopes: [],
+      requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      matchedMessagingScopes: [],
+      missingMessagingScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      hasSufficientMessagingScope: false,
+      note: 'Token OAuth 2 ausente.',
+    };
+  }
+
+  try {
+    const resp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(clean)}`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    const data = (await resp.json().catch(() => ({}))) as {
+      scope?: string;
+      expires_in?: string | number;
+      error?: string;
+      error_description?: string;
+    };
+
+    if (!resp.ok) {
+      return {
+        credentialSource: source,
+        hasCredential: true,
+        tokenMasked: maskTokenPreview(clean),
+        grantedScopes: [],
+        requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+        matchedMessagingScopes: [],
+        missingMessagingScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+        hasSufficientMessagingScope: false,
+        tokenInfoError:
+          data.error_description || data.error || `HTTP ${resp.status} em tokeninfo`,
+        note: 'O token OAuth 2 foi rejeitado pelo endpoint tokeninfo do Google.',
+      };
+    }
+
+    const grantedScopes =
+      typeof data.scope === 'string'
+        ? data.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean)
+        : [];
+    const scopeSet = new Set(grantedScopes);
+    const matched = REQUIRED_FCM_OAUTH_SCOPES.filter((s) => scopeSet.has(s));
+    const missing = matched.length > 0 ? [] : [...REQUIRED_FCM_OAUTH_SCOPES];
+    const hasSufficient = matched.length > 0;
+    const expiresInSec = data.expires_in ? Number(data.expires_in) : undefined;
+
+    return {
+      credentialSource: source,
+      hasCredential: true,
+      tokenMasked: maskTokenPreview(clean),
+      grantedScopes,
+      requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      matchedMessagingScopes: matched,
+      missingMessagingScopes: missing,
+      hasSufficientMessagingScope: hasSufficient,
+      ...(Number.isFinite(expiresInSec) ? { expiresInSec } : {}),
+      note: hasSufficient
+        ? 'Credencial OAuth 2 validada com escopo suficiente para o serviço FCM.'
+        : 'Credencial OAuth 2 não inclui o escopo firebase.messaging nem cloud-platform.',
+    };
+  } catch (err) {
+    return {
+      credentialSource: source,
+      hasCredential: true,
+      tokenMasked: maskTokenPreview(clean),
+      grantedScopes: [],
+      requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      matchedMessagingScopes: [],
+      missingMessagingScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      hasSufficientMessagingScope: false,
+      tokenInfoError: err instanceof Error ? err.message : 'Erro ao consultar tokeninfo',
+      note: 'Não foi possível consultar oauth2.googleapis.com/tokeninfo a partir do servidor.',
+    };
+  }
+}
+
+export async function auditFcmServerOAuth2Scopes(
+  creds: GcpServiceAccountCredentials | null
+): Promise<ServerOAuth2ScopeAudit> {
+  if (!creds) {
+    return {
+      credentialSource: 'none',
+      hasCredential: false,
+      tokenMasked: '(ausente)',
+      grantedScopes: [],
+      requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      matchedMessagingScopes: [],
+      missingMessagingScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      hasSufficientMessagingScope: false,
+      note: 'Conta de serviço GCP não configurada no servidor (necessária para envio FCM v1 com o app fechado).',
+    };
+  }
+
+  const token = await getFcmAccessToken(creds);
+  if (!token) {
+    return {
+      credentialSource: 'server_service_account',
+      hasCredential: false,
+      tokenMasked: '(falha ao emitir)',
+      grantedScopes: [],
+      requiredScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      matchedMessagingScopes: [],
+      missingMessagingScopes: [...REQUIRED_FCM_OAUTH_SCOPES],
+      hasSufficientMessagingScope: false,
+      tokenInfoError: 'Falha ao trocar JWT da conta de serviço por token OAuth 2.',
+      note: 'Não foi possível obter access_token OAuth 2 com escopo firebase.messaging para a conta de serviço.',
+    };
+  }
+
+  return inspectOAuth2AccessTokenScopesServer(token, 'server_service_account');
+}
+

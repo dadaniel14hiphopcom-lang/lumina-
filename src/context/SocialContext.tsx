@@ -102,6 +102,10 @@ import {
   type WebPushPermission,
 } from '../lib/webPush';
 import {
+  clearCapturedGoogleOAuthAccessToken,
+  extractGoogleOAuthTokenFromCredentialResult,
+} from '../lib/fcmDiagnostics';
+import {
   ActiveCallSession,
   CallSignalPayload,
   CallType,
@@ -893,6 +897,8 @@ interface SocialContextValue {
     serverSenderReady: boolean;
     preferences: WebPushPreferences;
     error: string | null;
+    diagnosticCode?: string | null;
+    diagnosticDetails?: string | null;
   };
   enableWebPush: () => Promise<{ ok: boolean; error?: string }>;
   disableWebPush: () => Promise<void>;
@@ -1262,6 +1268,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     serverSenderReady: boolean;
     preferences: WebPushPreferences;
     error: string | null;
+    diagnosticCode?: string | null;
+    diagnosticDetails?: string | null;
   }>(() => {
     const storedMeta = loadStoredWebPushMeta();
     const perm = getWebPushPermission();
@@ -1278,6 +1286,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       serverSenderReady: false,
       preferences: storedMeta?.preferences || loadWebPushPreferences(),
       error: null,
+      diagnosticCode: null,
+      diagnosticDetails: null,
     };
   });
   const [serverSyncAvailable, setServerSyncAvailable] = useState(false);
@@ -1890,6 +1900,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
     getRedirectResult(auth)
       .then((result) => {
+        if (result) {
+          extractGoogleOAuthTokenFromCredentialResult(result);
+        }
         const fbUser = result?.user;
         if (fbUser && fbUser.emailVerified) {
           let openAdmin = false;
@@ -3641,6 +3654,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle = async (): Promise<{ ok: boolean; error?: string }> => {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
+      extractGoogleOAuthTokenFromCredentialResult(cred);
       const fbUser = cred.user;
       if (!fbUser || !fbUser.emailVerified) {
         return { ok: false, error: 'Use uma conta Google com e-mail verificado.' };
@@ -3958,6 +3972,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       }
     }
     clearBrowserSupabaseSession();
+    clearCapturedGoogleOAuthAccessToken();
     setSelectedPostId(null);
     setActiveStoryAuthorId(null);
     setIsCreateOpen(false);
@@ -7884,7 +7899,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           enabled: res.ok,
           permission: res.permission,
-          error: res.ok ? null : prev.error,
+          error: res.ok ? null : res.error || prev.error,
+          diagnosticCode: res.ok ? null : res.diagnosticCode || prev.diagnosticCode,
+          diagnosticDetails: res.ok ? null : res.diagnosticDetails || prev.diagnosticDetails,
         }));
       });
     }
@@ -7906,10 +7923,21 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const enableWebPush = async (): Promise<{ ok: boolean; error?: string }> => {
     if (!isAuthenticated || currentUser.isDemoSeed) {
       const msg = 'Entre em sua conta real para ativar notificações Web Push.';
-      setWebPushState((prev) => ({ ...prev, error: msg }));
+      setWebPushState((prev) => ({
+        ...prev,
+        error: msg,
+        diagnosticCode: null,
+        diagnosticDetails: null,
+      }));
       return { ok: false, error: msg };
     }
-    setWebPushState((prev) => ({ ...prev, loading: true, error: null }));
+    setWebPushState((prev) => ({
+      ...prev,
+      loading: true,
+      error: null,
+      diagnosticCode: null,
+      diagnosticDetails: null,
+    }));
     const result = await registerFcmWebPush({
       userId: currentUser.id,
       uid: currentUser.uid || auth.currentUser?.uid,
@@ -7929,6 +7957,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       vapidConfigured: prev.vapidConfigured || Boolean(serverCfg.vapidKey || siteMeta.fcmVapidKey),
       serverSenderReady: serverCfg.serverSenderReady,
       error: result.ok ? null : result.error || 'Não foi possível ativar as notificações.',
+      diagnosticCode: result.ok ? null : result.diagnosticCode || null,
+      diagnosticDetails: result.ok ? null : result.diagnosticDetails || null,
     }));
     if (result.ok) {
       showToast('Notificações Web Push ativadas com sucesso!');
@@ -7939,7 +7969,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   };
 
   const disableWebPush = async (): Promise<void> => {
-    setWebPushState((prev) => ({ ...prev, loading: true, error: null }));
+    setWebPushState((prev) => ({
+      ...prev,
+      loading: true,
+      error: null,
+      diagnosticCode: null,
+      diagnosticDetails: null,
+    }));
     await unregisterFcmWebPush({
       userId: currentUser.id,
       userSessionToken: userSessionTokenRef.current || adminMemoryToken,
@@ -7951,6 +7987,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       enabled: false,
       permission: getWebPushPermission(),
       error: null,
+      diagnosticCode: null,
+      diagnosticDetails: null,
     }));
     showToast('Notificações Web Push desativadas neste navegador.');
   };
