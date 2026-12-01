@@ -20,6 +20,7 @@ export interface UseS3UploadOptions {
   apiBaseUrl?: string;
   fallbackToChunkedServer?: boolean;
   fallbackToInlineMaxBytes?: number;
+  onError?: (message: string) => void;
 }
 
 export interface UseS3UploadReturn {
@@ -115,6 +116,8 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
 
   const fallbackToChunkedServer = options?.fallbackToChunkedServer ?? true;
   const fallbackToInlineMaxBytes = options?.fallbackToInlineMaxBytes ?? 0;
+  const onErrorRef = useRef(options?.onError);
+  onErrorRef.current = options?.onError;
 
   const cancelUpload = useCallback(() => {
     if (abortControllerRef.current) {
@@ -163,6 +166,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
       ) {
         const msg = 'Selecione um arquivo de imagem, vídeo ou áudio válido.';
         setError(msg);
+        onErrorRef.current?.(msg);
         return null;
       }
 
@@ -340,6 +344,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             ? err.message
             : 'Não foi possível concluir o envio do arquivo para o S3.';
         setError(msg);
+        onErrorRef.current?.(msg);
         return null;
       } finally {
         abortControllerRef.current = null;

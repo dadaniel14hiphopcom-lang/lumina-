@@ -2155,6 +2155,16 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     next();
   });
+  app.use('/api/media', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Range');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   httpServer.on('upgrade', (req, socket, head) => {
     try {

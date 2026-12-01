@@ -29,7 +29,6 @@ import {
 } from '../utils/filters';
 import { useS3Upload } from '../hooks/useS3Upload';
 import {
-  compressImageFile,
   fetchMediaDeliveryStatus,
   getConfiguredS3ApiBaseUrl,
   MediaStatusInfo,
@@ -42,6 +41,7 @@ import {
   TEXT_POST_THEMES,
 } from '../utils/storyTemplates';
 import { MediaImage } from './MediaImage';
+import { S3ImageUploadField, UploadedS3ImageItem } from './S3ImageUploadField';
 
 interface CreateModalProps {
   initialMode?: 'post' | 'text' | 'story' | 'reel';
@@ -79,9 +79,9 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const { isCreateOpen, setIsCreateOpen, publishPost, publishStory, showToast, siteMeta } =
     useSocial();
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const hadS3ImagesRef = useRef(false);
   const [mode, setMode] = useState<'post' | 'text' | 'story' | 'reel'>(initialMode);
   const [step, setStep] = useState<'pick' | 'edit' | 'details'>('pick');
   const [mediaItems, setMediaItems] = useState<DraftMediaItem[]>([]);
@@ -218,6 +218,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     cancelAudioUpload();
     resetAudioUpload();
     stopCamera();
+    hadS3ImagesRef.current = false;
     setStep('pick');
     setMediaItems([]);
     setActiveIdx(0);
@@ -298,61 +299,41 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     setStep('edit');
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    setMediaError(null);
-    const files = Array.from(e.target.files || []).slice(0, 5);
-    e.target.value = '';
-    if (files.length === 0) return;
-
-    const firstVideo = files.find(
-      (f) =>
-        f.type.startsWith('video/') ||
-        /\.(mp4|webm|mov|m4v|ogv|ogg|3gp|3g2|mkv|mpg)$/i.test(f.name)
+  const handleS3ImagesUploaded = (items: UploadedS3ImageItem[]) => {
+    if (items.length === 0 && !hadS3ImagesRef.current) return;
+    hadS3ImagesRef.current = items.length > 0;
+    setMediaItems(
+      items.map((item) => ({
+        url: item.url,
+        mediaType: 'image' as const,
+      }))
     );
-    if (firstVideo) {
-      if (mode !== 'reel') {
-        setMediaError('Vídeos curtos devem ser publicados no modo Reel.');
-        showToast('Selecione o modo Reel para enviar vídeos curtos');
-        return;
-      }
-      await validateAndLoadVideoFile(firstVideo);
-      return;
-    }
+  };
 
-    const preferS3Images =
-      mediaDeliveryStatus?.storageProvider === 'aws-s3' || Boolean(getConfiguredS3ApiBaseUrl());
-
-    const urls: string[] = [];
-    for (const file of files) {
-      if (preferS3Images) {
-        const s3Res = await uploadMediaWithS3(file, file.name);
-        if (s3Res?.url) {
-          urls.push(s3Res.url);
-          continue;
-        }
-      }
-      const compressed = await compressImageFile(file, {
-        maxWidth: 1280,
-        maxHeight: 1600,
-        quality: 0.82,
-        maxChars: 340_000,
-      }).catch(() => '');
-      if (compressed) urls.push(compressed);
+  const handleS3ImagesContinue = (items: UploadedS3ImageItem[]) => {
+    if (items.length === 0) return;
+    setMediaError(null);
+    hadS3ImagesRef.current = true;
+    setMediaItems(
+      items.map((item) => ({
+        url: item.url,
+        mediaType: 'image' as const,
+      }))
+    );
+    setActiveIdx(0);
+    if (mode === 'story' || mode === 'reel') setAspectRatio('9:16');
+    if (
+      items.some(
+        (item) => item.storageProvider === 'aws-s3' || item.storageProvider === 'aws-cloudfront'
+      )
+    ) {
+      showToast(
+        items.length > 1
+          ? `${items.length} imagens hospedadas na Amazon S3`
+          : 'Imagem hospedada na Amazon S3'
+      );
     }
-
-    const valid = urls.filter(Boolean).map((url) => ({
-      url,
-      mediaType: 'image' as const,
-    }));
-    if (valid.length > 0) {
-      if (preferS3Images && valid.some((item) => !item.url.startsWith('data:'))) {
-        showToast('Imagem enviada para Amazon AWS S3');
-      }
-      setMediaItems(valid);
-      setActiveIdx(0);
-      if (mode === 'story' || mode === 'reel') setAspectRatio('9:16');
-      setStep('edit');
-    }
+    setStep('edit');
   };
 
   const handleVideoFileOnly = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -558,8 +539,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     setIsPublishing(true);
     try {
       const targetRatio = mode === 'story' || mode === 'reel' ? '9:16' : aspectRatio;
+      const s3Ready =
+        mediaDeliveryStatus?.storageProvider === 'aws-s3' || Boolean(getConfiguredS3ApiBaseUrl());
+
       const renderedAssets = await Promise.all(
-        mediaItems.map(async (item) => {
+        mediaItems.map(async (item, idx) => {
           if (item.mediaType === 'video') {
             return {
               url: item.url,
@@ -568,7 +552,34 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
               filterCss: filterCss || undefined,
             };
           }
-          const processed = await renderFilteredImage(item.url, filterCss, targetRatio);
+
+          const isRemoteHttp = /^https?:\/\//i.test(item.url);
+          if (!filterCss && isRemoteHttp) {
+            return {
+              url: item.url,
+              mediaType: 'image' as const,
+            };
+          }
+
+          let processed = item.url;
+          try {
+            processed = await renderFilteredImage(item.url, filterCss, targetRatio);
+          } catch {
+            processed = item.url;
+          }
+
+          if (s3Ready && processed.startsWith('data:image/')) {
+            try {
+              const blob = await fetch(processed).then((r) => r.blob());
+              const s3Uploaded = await uploadMediaWithS3(blob, `lumina-post-${idx + 1}.jpg`);
+              if (s3Uploaded?.url) {
+                processed = s3Uploaded.url;
+              }
+            } catch {
+              // Keep processed data URI if re-upload fails
+            }
+          }
+
           return {
             url: processed,
             mediaType: 'image' as const,
@@ -1241,48 +1252,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                         </div>
                       </div>
                     ) : (
-                      /* Device Upload Zone */
-                      <div className="mb-6 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 bg-zinc-50/70 px-6 py-8 text-center dark:border-zinc-700 dark:bg-zinc-900/40">
-                        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-zinc-200/80 text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
-                          {mode === 'reel' ? (
-                            <Video className="h-5 w-5" />
-                          ) : (
-                            <Upload className="h-5 w-5" />
-                          )}
-                        </div>
-                        <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          {mode === 'reel'
-                            ? 'Envie um vídeo curto ou foto para o seu Reel'
-                            : 'Envie fotos do seu dispositivo'}
-                        </p>
-                        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                          {mode === 'reel'
-                            ? allowVideoReels
-                              ? `Regras do site: vídeos até ${maxVideoSizeMB} MB e máximo de ${maxReelDurationSec}s (MP4, WebM, MOV)`
-                              : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
-                            : mode === 'post'
-                            ? 'Selecione até 5 imagens para criar um carrossel'
-                            : storyMusicEnabled
-                            ? 'Selecione uma imagem e adicione música MP3 opcional na próxima etapa'
-                            : 'Selecione uma imagem para publicar no seu Story'}
-                        </p>
-                        {mode === 'reel' && allowVideoReels && mediaDeliveryStatus && (
-                          <p className="mt-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                            {mediaDeliveryStatus.storageProvider === 'aws-s3'
-                              ? `Entrega na nuvem: Amazon S3 (${mediaDeliveryStatus.bucket})${
-                                  mediaDeliveryStatus.cloudFrontActive ? ' + CloudFront CDN' : ''
-                                }`
-                              : 'Entrega por streaming HTTP 206 no servidor (pronto para Amazon S3 nas integrações ADM)'}
-                          </p>
-                        )}
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          accept={mode === 'reel' && allowVideoReels ? 'video/*,image/*' : 'image/*'}
-                          multiple={mode === 'post'}
-                          onChange={handleFileChange}
-                          className="hidden"
-                        />
+                      <div className="mb-6">
                         <input
                           ref={videoInputRef}
                           type="file"
@@ -1291,43 +1261,61 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                           className="hidden"
                         />
 
-                        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                          {mode === 'reel' && allowVideoReels && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={uploadingMedia}
-                                onClick={() => videoInputRef.current?.click()}
-                                className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                              >
-                                <Film className="h-4 w-4" />
-                                <span>{uploadingMedia ? 'Enviando...' : 'Selecionar vídeo curto'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={uploadingMedia}
-                                onClick={openReelCamera}
-                                className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-                              >
-                                <Video className="h-4 w-4" />
-                                <span>Gravar agora</span>
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            disabled={uploadingMedia}
-                            onClick={() => fileInputRef.current?.click()}
-                            className={`inline-flex h-10 items-center gap-2 rounded-xl px-5 text-sm font-semibold disabled:opacity-50 ${
-                              mode === 'reel' && allowVideoReels
-                                ? 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
-                                : 'bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950'
-                            }`}
-                          >
-                            <ImagePlus className="h-4 w-4" />
-                            <span>{mode === 'reel' ? 'Selecionar foto' : 'Selecionar do computador'}</span>
-                          </button>
-                        </div>
+                        <S3ImageUploadField
+                          key={`${mode}-${isCreateOpen ? 'open' : 'closed'}`}
+                          multiple={mode === 'post'}
+                          maxFiles={mode === 'post' ? 5 : 1}
+                          maxImageSizeMB={15}
+                          disabled={uploadingMedia}
+                          mediaDeliveryStatus={mediaDeliveryStatus}
+                          title={
+                            mode === 'reel'
+                              ? 'Envie um vídeo curto ou foto para o seu Reel'
+                              : mode === 'story'
+                              ? 'Envie uma foto do dispositivo para o Amazon S3'
+                              : 'Envie fotos do dispositivo para o Amazon S3'
+                          }
+                          subtitle={
+                            mode === 'reel'
+                              ? allowVideoReels
+                                ? `Vídeos até ${maxVideoSizeMB} MB e máx. ${maxReelDurationSec}s (MP4, WebM, MOV) ou fotos até 15 MB`
+                                : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
+                              : mode === 'post'
+                              ? 'Arraste e solte ou escolha até 5 imagens (JPG, PNG, WebP até 15 MB) para criar um carrossel'
+                              : storyMusicEnabled
+                              ? 'Selecione uma imagem (até 15 MB) e adicione música MP3 opcional na próxima etapa'
+                              : 'Selecione uma imagem (até 15 MB) para publicar no seu Story'
+                          }
+                          buttonLabel={mode === 'reel' ? 'Selecionar foto' : 'Selecionar imagens'}
+                          continueLabel="Avançar para filtros"
+                          onImagesUploaded={handleS3ImagesUploaded}
+                          onContinue={handleS3ImagesContinue}
+                          onError={(msg) => setMediaError(msg)}
+                          extraActions={
+                            mode === 'reel' && allowVideoReels ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={uploadingMedia}
+                                  onClick={() => videoInputRef.current?.click()}
+                                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                                >
+                                  <Film className="h-4 w-4" />
+                                  <span>{uploadingMedia ? 'Enviando...' : 'Selecionar vídeo curto'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={uploadingMedia}
+                                  onClick={openReelCamera}
+                                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                                >
+                                  <Video className="h-4 w-4" />
+                                  <span>Gravar agora</span>
+                                </button>
+                              </>
+                            ) : undefined
+                          }
+                        />
                       </div>
                     )}
 
