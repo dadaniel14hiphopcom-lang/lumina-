@@ -41,6 +41,12 @@ export interface VideoRulesConfig {
   allowVideoReels: boolean;
 }
 
+export interface StoryVideoRulesConfig {
+  maxStoryVideoSizeMB: number;
+  maxStoryVideoDurationSec: number;
+  allowVideoStories: boolean;
+}
+
 export interface InviteRecord {
   id: string;
   code: string;
@@ -82,6 +88,7 @@ export interface SiteMeta {
   maintenanceMode: boolean;
   realUsersOnly: boolean;
   videoRules: VideoRulesConfig;
+  storyVideoRules?: StoryVideoRulesConfig;
   features?: SiteFeaturesConfig;
   contentModeration?: ContentModerationConfig;
   fcmVapidKey?: string;
@@ -94,6 +101,7 @@ export interface CommentReply {
   replyToUsername?: string;
   text: string;
   createdAt: number;
+  editedAt?: number;
   likes: string[];
 }
 
@@ -102,6 +110,7 @@ export interface PostComment {
   userId: string;
   text: string;
   createdAt: number;
+  editedAt?: number;
   likes: string[];
   replies: CommentReply[];
 }
@@ -121,7 +130,15 @@ export type TextPostStyle =
   | 'slate'
   | 'rose'
   | 'emerald'
-  | 'sky';
+  | 'sky'
+  | 'cobalt'
+  | 'sunset'
+  | 'violet'
+  | 'emerald_vivid'
+  | 'fuchsia'
+  | 'amber_vivid'
+  | 'crimson'
+  | 'teal_vivid';
 
 export interface Post {
   id: string;
@@ -141,6 +158,7 @@ export interface Post {
   likes: string[];
   savedBy: string[];
   comments: PostComment[];
+  views?: string[];
   createdAt: number;
 }
 
@@ -149,6 +167,8 @@ export interface StoryItem {
   authorId: string;
   authorUid?: string;
   mediaUrl: string;
+  mediaType?: 'image' | 'video';
+  durationSec?: number;
   storyType?: 'media' | 'text';
   templateId?: string;
   templateBg?: string;
@@ -235,6 +255,10 @@ export interface DirectMessage {
   callStatus?: 'completed' | 'missed' | 'rejected';
   callDurationSec?: number;
   deliveryStatus?: 'sending' | 'sent' | 'error';
+  deletedFor?: string[];
+  deletedForAll?: boolean;
+  deletedAt?: number;
+  deletedBy?: string;
   createdAt: number;
 }
 

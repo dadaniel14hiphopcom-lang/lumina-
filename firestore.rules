@@ -96,7 +96,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'authorId', 'authorUid', 'visibility', 'postType', 'textStyle',
         'media', 'caption', 'location', 'category', 'aspectRatio', 'isReel',
-        'audioTrack', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments',
+        'audioTrack', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments', 'views',
         'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
@@ -104,7 +104,10 @@ service cloud.firestore {
       isValidId(data.authorUid) &&
       data.visibility == 'public' &&
       (!('postType' in data) || data.postType in ['media', 'text']) &&
-      (!('textStyle' in data) || data.textStyle in ['clean', 'warm', 'slate', 'rose', 'emerald', 'sky']) &&
+      (!('textStyle' in data) || data.textStyle in [
+        'clean', 'warm', 'slate', 'rose', 'emerald', 'sky',
+        'cobalt', 'sunset', 'violet', 'emerald_vivid', 'fuchsia', 'amber_vivid', 'crimson', 'teal_vivid'
+      ]) &&
       data.media is list && data.media.size() <= 5 &&
       (
         (data.get('postType', 'media') == 'text' && data.media.size() == 0 && data.caption.size() >= 1) ||
@@ -124,6 +127,11 @@ service cloud.firestore {
       (data.savedBy.size() == 0 || data.savedBy[0] is string) &&
       data.comments is list && data.comments.size() <= 100 &&
       (data.comments.size() == 0 || data.comments[0] is map) &&
+      (!('views' in data) || (
+        data.views is list &&
+        data.views.size() <= 2000 &&
+        (data.views.size() == 0 || data.views[0] is string)
+      )) &&
       data.createdAtMs is number &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -135,7 +143,7 @@ service cloud.firestore {
         'viewedBy', 'reactions', 'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'authorId', 'authorUid', 'active', 'storyType', 'mediaUrl',
+        'id', 'authorId', 'authorUid', 'active', 'storyType', 'mediaUrl', 'mediaType', 'durationSec',
         'templateId', 'templateBg', 'templateTextColor', 'musicUrl', 'musicTitle',
         'caption', 'location', 'sensitiveContent', 'sensitiveReason', 'viewedBy', 'reactions',
         'createdAtMs', 'createdAt', 'updatedAt'
@@ -145,6 +153,8 @@ service cloud.firestore {
       isValidId(data.authorUid) &&
       data.active is bool &&
       (!('storyType' in data) || data.storyType in ['media', 'text']) &&
+      (!('mediaType' in data) || data.mediaType in ['image', 'video']) &&
+      (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 300)) &&
       data.mediaUrl is string && data.mediaUrl.size() <= 550000 &&
       (
         (data.get('storyType', 'media') == 'text' && 'caption' in data && data.caption is string && data.caption.size() >= 1) ||
@@ -250,6 +260,7 @@ service cloud.firestore {
         'scope', 'version', 'channel', 'releaseNotes', 'updatedAtMs',
         'announcementBanner', 'maintenanceMode', 'realUsersOnly',
         'maxVideoSizeMB', 'maxReelDurationSec', 'allowVideoReels',
+        'storyVideoRules', 'maxStoryVideoSizeMB', 'maxStoryVideoDurationSec', 'allowVideoStories',
         'features', 'contentModeration', 'fcmVapidKey', 'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.scope == 'public' &&
@@ -263,6 +274,18 @@ service cloud.firestore {
       data.maxVideoSizeMB is number && data.maxVideoSizeMB >= 1 && data.maxVideoSizeMB <= 250 &&
       data.maxReelDurationSec is number && data.maxReelDurationSec >= 5 && data.maxReelDurationSec <= 300 &&
       data.allowVideoReels is bool &&
+      (!('maxStoryVideoSizeMB' in data) || (data.maxStoryVideoSizeMB is number && data.maxStoryVideoSizeMB >= 1 && data.maxStoryVideoSizeMB <= 250)) &&
+      (!('maxStoryVideoDurationSec' in data) || (data.maxStoryVideoDurationSec is number && data.maxStoryVideoDurationSec >= 5 && data.maxStoryVideoDurationSec <= 180)) &&
+      (!('allowVideoStories' in data) || data.allowVideoStories is bool) &&
+      (!('storyVideoRules' in data) || (
+        data.storyVideoRules is map &&
+        data.storyVideoRules.keys().hasOnly([
+          'maxStoryVideoSizeMB', 'maxStoryVideoDurationSec', 'allowVideoStories'
+        ]) &&
+        (!('maxStoryVideoSizeMB' in data.storyVideoRules) || (data.storyVideoRules.maxStoryVideoSizeMB is number && data.storyVideoRules.maxStoryVideoSizeMB >= 1 && data.storyVideoRules.maxStoryVideoSizeMB <= 250)) &&
+        (!('maxStoryVideoDurationSec' in data.storyVideoRules) || (data.storyVideoRules.maxStoryVideoDurationSec is number && data.storyVideoRules.maxStoryVideoDurationSec >= 5 && data.storyVideoRules.maxStoryVideoDurationSec <= 180)) &&
+        (!('allowVideoStories' in data.storyVideoRules) || data.storyVideoRules.allowVideoStories is bool)
+      )) &&
       (!('features' in data) || (
         data.features is map &&
         data.features.keys().hasOnly([
@@ -472,11 +495,11 @@ service cloud.firestore {
           (
             isOwner(existing().authorUid) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'caption', 'location', 'category', 'textStyle', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments', 'updatedAt'
+              'caption', 'location', 'category', 'textStyle', 'sensitiveContent', 'sensitiveReason', 'likes', 'savedBy', 'comments', 'views', 'updatedAt'
             ])
           ) ||
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'savedBy', 'comments', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'savedBy', 'comments', 'views', 'updatedAt'])
           )
         );
       allow delete: if isValidId(postId) && (isOwner(existing().authorUid) || isAdmin());

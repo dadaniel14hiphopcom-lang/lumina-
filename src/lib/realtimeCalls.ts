@@ -21,6 +21,16 @@ export type RealtimeServerEvent =
     }
   | { type: 'chat_read'; threadId: string; readerIds: string[] }
   | {
+      type: 'chat_message_updated';
+      threadId: string;
+      messageId: string;
+      scope: 'me' | 'everyone';
+      deletedFor?: string[];
+      deletedForAll?: boolean;
+      deletedAt?: number;
+      deletedBy?: string;
+    }
+  | {
       type: 'notification_new';
       notifications: NotificationItem[];
     }

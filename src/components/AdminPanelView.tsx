@@ -13,6 +13,7 @@ import {
   EyeOff,
   FileCode2,
   Globe,
+  HardDrive,
   KeyRound,
   Lock,
   LogOut,
@@ -45,9 +46,11 @@ import { ADMIN_EMAIL, auth, db, FIREBASE_PROJECT_ID, isExclusiveAdminUser } from
 import { syncSiteMetaToCloud } from '../lib/firestoreSync';
 import {
   compareSemver,
+  DEFAULT_STORY_VIDEO_RULES_CONST,
   LUMINA_260_ANNOUNCEMENT_BANNER,
   LUMINA_260_RELEASE_NOTES,
   LUMINA_CURRENT_RELEASE_VERSION,
+  normalizeStoryVideoRules,
 } from '../utils/siteVersion';
 import {
   DEFAULT_SUPABASE_URL,
@@ -73,6 +76,7 @@ import {
   ContentModerationConfig,
   InviteRecord,
   SiteFeaturesConfig,
+  StoryVideoRulesConfig,
   VideoRulesConfig,
   ViolentContentMode,
 } from '../types';
@@ -85,6 +89,7 @@ import {
   getConfiguredS3ApiBaseUrl,
   normalizeApiBaseUrl,
   setConfiguredS3ApiBaseUrl,
+  type ShardCloudCdnStatusInfo,
 } from '../utils/media';
 import {
   claimOrUpdateStaticAdminPasscode,
@@ -125,6 +130,12 @@ interface ServerOverview {
       sesEnabled: boolean;
       rekognitionEnabled: boolean;
       lastVerifiedAt: number | null;
+    };
+    hostingCdn?: {
+      enabled: boolean;
+      fallbackOnS3Failure: boolean;
+      cdnBaseUrl: string;
+      maxStorageGB: number;
     };
     supabase: {
       projectUrl: string;
@@ -178,6 +189,7 @@ interface ServerOverview {
       realUsersOnly: boolean;
       updatedAt?: number;
       videoRules: VideoRulesConfig;
+      storyVideoRules?: StoryVideoRulesConfig;
       features?: SiteFeaturesConfig;
       contentModeration?: ContentModerationConfig;
       updateHistory: {
@@ -190,11 +202,13 @@ interface ServerOverview {
     };
     invites?: InviteRecord[];
   };
+  hostingCdnStats?: Omit<ShardCloudCdnStatusInfo, 'enabled' | 'fallbackOnS3Failure' | 'cdnBaseUrl'>;
   envStatus: {
     awsCredentialsConfigured: boolean;
     awsRegionEnv: boolean;
     awsEndpointEnv?: boolean;
     awsBucketEnv?: boolean;
+    shardCloudCdnUrlEnv?: boolean;
     supabaseUrlEnv: boolean;
     supabaseKeysEnv: boolean;
     wordpressEnv: boolean;
@@ -272,6 +286,12 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
     rekognitionEnabled: true,
     lastVerifiedAt: null,
   },
+  hostingCdn: {
+    enabled: true,
+    fallbackOnS3Failure: true,
+    cdnBaseUrl: '',
+    maxStorageGB: 10,
+  },
   supabase: {
     projectUrl: DEFAULT_SUPABASE_URL,
     schemaName: 'public',
@@ -331,6 +351,7 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
     realUsersOnly: true,
     updatedAt: 0,
     videoRules: DEFAULT_VIDEO_RULES,
+    storyVideoRules: { ...DEFAULT_STORY_VIDEO_RULES_CONST },
     features: DEFAULT_SITE_FEATURES,
     contentModeration: { ...DEFAULT_CONTENT_MODERATION },
     updateHistory: [
@@ -364,6 +385,18 @@ function loadLocalAdminState(): ServerOverview['state'] {
       const parsed = JSON.parse(raw) as Partial<ServerOverview['state']>;
       return {
         aws: { ...DEFAULT_LOCAL_STATE.aws, ...(parsed.aws || {}) },
+        hostingCdn: {
+          enabled: parsed.hostingCdn?.enabled !== false,
+          fallbackOnS3Failure: parsed.hostingCdn?.fallbackOnS3Failure !== false,
+          cdnBaseUrl:
+            typeof parsed.hostingCdn?.cdnBaseUrl === 'string'
+              ? parsed.hostingCdn.cdnBaseUrl.trim().replace(/\/+$/, '')
+              : '',
+          maxStorageGB: Math.min(
+            100,
+            Math.max(1, Math.round(Number(parsed.hostingCdn?.maxStorageGB) || 10))
+          ),
+        },
         supabase: (() => {
           const rawSchema = (parsed.supabase?.schemaName || '').trim();
           const cleanSchema = sanitizeSupabaseSchemaName(rawSchema);
@@ -410,6 +443,7 @@ function loadLocalAdminState(): ServerOverview['state'] {
               ...DEFAULT_VIDEO_RULES,
               ...(parsedSite?.videoRules || {}),
             },
+            storyVideoRules: normalizeStoryVideoRules(parsedSite?.storyVideoRules),
             features: {
               ...DEFAULT_SITE_FEATURES,
               ...(parsedSite?.features || {}),
@@ -569,6 +603,9 @@ export function AdminPanelView() {
 
   // Integrations test feedback
   const [awsTestStatus, setAwsTestStatus] = useState<string | null>(null);
+  const [hostingCdnStatusMsg, setHostingCdnStatusMsg] = useState<string | null>(null);
+  const [cleaningHostingCdn, setCleaningHostingCdn] = useState(false);
+  const [refreshingHostingCdn, setRefreshingHostingCdn] = useState(false);
   const [gcpTestStatus, setGcpTestStatus] = useState<string | null>(null);
   const [s3ApiUrlInput, setS3ApiUrlInput] = useState<string>(() => getConfiguredS3ApiBaseUrl());
   const [supabaseTestStatus, setSupabaseTestStatus] = useState<string | null>(null);
@@ -727,6 +764,7 @@ export function AdminPanelView() {
         ? site.updateHistory[0].notes
         : LUMINA_260_RELEASE_NOTES,
       videoRules: site.videoRules || DEFAULT_VIDEO_RULES,
+      storyVideoRules: normalizeStoryVideoRules(site.storyVideoRules),
       features: {
         ...DEFAULT_SITE_FEATURES,
         ...(site.features || {}),
@@ -741,6 +779,7 @@ export function AdminPanelView() {
         ...currentLocal,
         site: {
           ...site,
+          storyVideoRules: nextMeta.storyVideoRules,
           features: nextMeta.features,
           contentModeration: nextMeta.contentModeration,
           updatedAt: nextMeta.updatedAt,
@@ -1247,6 +1286,10 @@ export function AdminPanelView() {
         ...overview.state.site.videoRules,
         ...(nextSitePatch.videoRules || {}),
       },
+      storyVideoRules: normalizeStoryVideoRules({
+        ...(overview.state.site.storyVideoRules || DEFAULT_STORY_VIDEO_RULES_CONST),
+        ...(nextSitePatch.storyVideoRules || {}),
+      }),
       features: mergedFeatures,
       contentModeration: mergedModeration,
     };
@@ -1270,6 +1313,7 @@ export function AdminPanelView() {
           updatedAt: mergedSite.updatedAt,
           releaseNotes: mergedSite.updateHistory?.[0]?.notes || [],
           videoRules: mergedSite.videoRules,
+          storyVideoRules: mergedSite.storyVideoRules,
           features: mergedSite.features,
           contentModeration: mergedSite.contentModeration,
         },
@@ -1292,6 +1336,7 @@ export function AdminPanelView() {
         maintenanceMode: mergedSite.maintenanceMode,
         realUsersOnly: mergedSite.realUsersOnly,
         videoRules: mergedSite.videoRules,
+        storyVideoRules: mergedSite.storyVideoRules,
         features: mergedSite.features,
         contentModeration: mergedSite.contentModeration,
       }),
@@ -1380,7 +1425,9 @@ export function AdminPanelView() {
   };
 
   const saveIntegrations = async (
-    patch: Partial<Pick<ServerOverview['state'], 'aws' | 'supabase' | 'wordpress' | 'gcp' | 'fcm'>>
+    patch: Partial<
+      Pick<ServerOverview['state'], 'aws' | 'hostingCdn' | 'supabase' | 'wordpress' | 'gcp' | 'fcm'>
+    >
   ) => {
     let normalizedPatch = patch;
     if (patch.supabase) {
@@ -1444,6 +1491,12 @@ export function AdminPanelView() {
           aws: normalizedPatch.aws
             ? { ...prev.state.aws, ...normalizedPatch.aws }
             : prev.state.aws,
+          hostingCdn: normalizedPatch.hostingCdn
+            ? {
+                ...(prev.state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!),
+                ...normalizedPatch.hostingCdn,
+              }
+            : prev.state.hostingCdn,
           supabase: normalizedPatch.supabase
             ? {
                 ...prev.state.supabase,
@@ -1485,6 +1538,8 @@ export function AdminPanelView() {
       showToast(
         normalizedPatch.aws
           ? 'Configurações da AWS salvas localmente neste domínio'
+          : normalizedPatch.hostingCdn
+          ? 'Configurações do CDN ShardCloud salvas localmente neste domínio'
           : normalizedPatch.gcp || normalizedPatch.fcm
           ? 'Configurações do Google Cloud & Web Push salvas localmente neste domínio'
           : normalizedPatch.wordpress
@@ -1525,7 +1580,10 @@ export function AdminPanelView() {
       serverToken
     );
     if (res.ok) {
-      const data = (await res.json()) as { state: ServerOverview['state'] };
+      const data = (await res.json()) as {
+        state: ServerOverview['state'];
+        hostingCdnStats?: ServerOverview['hostingCdnStats'];
+      };
       setOverview((prev) => {
         if (!prev) return prev;
         const mergedState: ServerOverview['state'] = {
@@ -1539,6 +1597,7 @@ export function AdminPanelView() {
         return {
           ...prev,
           state: mergedState,
+          hostingCdnStats: data.hostingCdnStats || prev.hostingCdnStats,
           envStatus: {
             ...prev.envStatus,
             supabaseKeysEnv: Boolean(
@@ -1560,10 +1619,98 @@ export function AdminPanelView() {
       }
       await refreshSiteMeta();
       void refreshPublicUsersFromSupabase();
-      showToast('Configurações salvas no servidor');
+      showToast(
+        normalizedPatch.hostingCdn
+          ? 'CDN ShardCloud atualizado no servidor'
+          : 'Configurações salvas no servidor'
+      );
     } else {
       const errData = (await res.json().catch(() => ({}))) as { error?: string };
       showToast(errData.error || 'Não foi possível salvar as configurações');
+    }
+  };
+
+  const refreshHostingCdnStats = async () => {
+    setRefreshingHostingCdn(true);
+    setHostingCdnStatusMsg(null);
+    try {
+      const mediaStatus = await fetchMediaDeliveryStatus(s3ApiUrlInput || undefined);
+      if (mediaStatus?.shardCloudCdn) {
+        const { usedBytes, maxBytes, remainingBytes, usedPercent, fileCount, maxStorageGB } =
+          mediaStatus.shardCloudCdn;
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                hostingCdnStats: {
+                  usedBytes,
+                  maxBytes,
+                  remainingBytes,
+                  usedPercent,
+                  fileCount,
+                  maxStorageGB,
+                },
+              }
+            : prev
+        );
+        const usedMb = (usedBytes / (1024 * 1024)).toFixed(1);
+        const msg = `CDN ShardCloud ativo · ${usedMb} MB de ${maxStorageGB} GB usados (${fileCount} arquivo${
+          fileCount === 1 ? '' : 's'
+        }).`;
+        setHostingCdnStatusMsg(msg);
+        showToast('Uso de disco da ShardCloud atualizado');
+      } else {
+        const msg =
+          'Servidor Node em modo estático ou indisponível. Conecte o servidor Node da ShardCloud para ler o disco em tempo real.';
+        setHostingCdnStatusMsg(msg);
+        showToast(msg);
+      }
+    } finally {
+      setRefreshingHostingCdn(false);
+    }
+  };
+
+  const handleCleanupHostingCdn = async () => {
+    setCleaningHostingCdn(true);
+    setHostingCdnStatusMsg(null);
+    try {
+      const serverToken = await ensureServerAdminToken();
+      if (!serverToken) return;
+      const res = await authFetch(
+        '/api/admin/hosting-cdn/cleanup',
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'temp' }),
+        },
+        serverToken
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        removedFiles?: number;
+        freedBytes?: number;
+        hostingCdnStats?: ServerOverview['hostingCdnStats'];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        const msg = data.error || 'Não foi possível limpar arquivos temporários.';
+        setHostingCdnStatusMsg(msg);
+        showToast(msg);
+        return;
+      }
+      if (data.hostingCdnStats) {
+        setOverview((prev) =>
+          prev ? { ...prev, hostingCdnStats: data.hostingCdnStats } : prev
+        );
+      }
+      const freedMb = ((data.freedBytes || 0) / (1024 * 1024)).toFixed(2);
+      const msg =
+        (data.removedFiles || 0) > 0
+          ? `Limpeza concluída: ${data.removedFiles} arquivo(s) temporário(s) removido(s) (${freedMb} MB liberados).`
+          : 'Nenhum arquivo temporário pendente para limpar.';
+      setHostingCdnStatusMsg(msg);
+      showToast(msg);
+    } finally {
+      setCleaningHostingCdn(false);
     }
   };
 
@@ -4738,6 +4885,133 @@ ${itemsXml}
               </button>
             </section>
 
+            {/* Story Video Size & Duration Rules */}
+            <section className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
+              <div className="flex items-center gap-2.5 border-b border-zinc-100 pb-3 dark:border-zinc-900">
+                <Sparkles className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                <h2 className="text-sm font-bold text-zinc-950 dark:text-white">
+                  Regras de Vídeos nos Stories
+                </h2>
+              </div>
+
+              {(() => {
+                const currentStoryRules = normalizeStoryVideoRules(state.site.storyVideoRules);
+                return (
+                  <>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                        Tamanho máximo por vídeo no Story (MB)
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={currentStoryRules.maxStoryVideoSizeMB}
+                        onChange={(e) =>
+                          setOverview((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  state: {
+                                    ...prev.state,
+                                    site: {
+                                      ...prev.state.site,
+                                      storyVideoRules: {
+                                        ...normalizeStoryVideoRules(prev.state.site.storyVideoRules),
+                                        maxStoryVideoSizeMB: Math.min(
+                                          100,
+                                          Math.max(1, Number(e.target.value) || 35)
+                                        ),
+                                      },
+                                    },
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 tabular-nums dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                        Duração máxima do vídeo no Story (segundos)
+                      </span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={120}
+                        value={currentStoryRules.maxStoryVideoDurationSec}
+                        onChange={(e) =>
+                          setOverview((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  state: {
+                                    ...prev.state,
+                                    site: {
+                                      ...prev.state.site,
+                                      storyVideoRules: {
+                                        ...normalizeStoryVideoRules(prev.state.site.storyVideoRules),
+                                        maxStoryVideoDurationSec: Math.min(
+                                          120,
+                                          Math.max(5, Number(e.target.value) || 30)
+                                        ),
+                                      },
+                                    },
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 tabular-nums dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                      />
+                    </label>
+
+                    <label className="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-200 px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                      <span>Permitir vídeos nos Stories</span>
+                      <input
+                        type="checkbox"
+                        checked={currentStoryRules.allowVideoStories}
+                        onChange={(e) =>
+                          setOverview((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  state: {
+                                    ...prev.state,
+                                    site: {
+                                      ...prev.state.site,
+                                      storyVideoRules: {
+                                        ...normalizeStoryVideoRules(prev.state.site.storyVideoRules),
+                                        allowVideoStories: e.target.checked,
+                                      },
+                                    },
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-4 w-4 accent-sky-600"
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        persistSiteRulesAndFlags({
+                          storyVideoRules: normalizeStoryVideoRules(state.site.storyVideoRules),
+                        })
+                      }
+                      className="h-10 w-full rounded-xl bg-zinc-950 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
+                    >
+                      Salvar regras de Stories
+                    </button>
+                  </>
+                );
+              })()}
+            </section>
+
             {/* Real Users Only Targeting */}
             <section className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
               <div className="flex items-center gap-2.5 border-b border-zinc-100 pb-3 dark:border-zinc-900">
@@ -5523,6 +5797,241 @@ ${itemsXml}
               </button>
             </div>
           </section>
+
+          {/* ShardCloud Hosting CDN Fallback Card (10 GB) */}
+          {(() => {
+            const cdnCfg = state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!;
+            const stats = overview?.hostingCdnStats;
+            const maxStorageGB = cdnCfg.maxStorageGB || stats?.maxStorageGB || 10;
+            const usedBytes = stats?.usedBytes || 0;
+            const maxBytes = stats?.maxBytes || maxStorageGB * 1024 * 1024 * 1024;
+            const remainingBytes = Math.max(0, maxBytes - usedBytes);
+            const usedPercent = Math.min(100, Number(((usedBytes / maxBytes) * 100).toFixed(2)));
+            const usedDisplay =
+              usedBytes >= 1024 * 1024 * 1024
+                ? `${(usedBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+                : `${(usedBytes / (1024 * 1024)).toFixed(1)} MB`;
+            const remainingGB = (remainingBytes / (1024 * 1024 * 1024)).toFixed(2);
+            const fileCount = stats?.fileCount || 0;
+
+            return (
+              <section className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
+                <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-4 dark:border-zinc-900">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                      <HardDrive className="h-5 w-5" />
+                    </span>
+                    <div>
+                      <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                        CDN da Hospedagem · ShardCloud ({maxStorageGB} GB)
+                      </h2>
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Armazenamento automático de contingência quando o Supabase S3 falhar · HTTP 206 streaming
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                      cdnCfg.enabled
+                        ? cdnCfg.fallbackOnS3Failure
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-sky-500/10 text-sky-700 dark:text-sky-400'
+                        : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400'
+                    }`}
+                  >
+                    {cdnCfg.enabled
+                      ? cdnCfg.fallbackOnS3Failure
+                        ? 'Fallback S3 ativo'
+                        : 'CDN ativo'
+                      : 'Desativado'}
+                  </span>
+                </div>
+
+                {/* 10 GB Quota Meter */}
+                <div className="space-y-2 rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                      Espaço em disco na ShardCloud
+                    </span>
+                    <span className="font-mono font-semibold text-zinc-700 tabular-nums dark:text-zinc-300">
+                      {usedDisplay} / {maxStorageGB} GB ({usedPercent.toFixed(1)}%)
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="Uso de armazenamento do CDN da ShardCloud"
+                    aria-valuenow={usedPercent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800"
+                  >
+                    <div
+                      className={`h-full rounded-full transition-[width] duration-300 ${
+                        usedPercent >= 90
+                          ? 'bg-rose-600 dark:bg-rose-500'
+                          : usedPercent >= 75
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-600 dark:bg-emerald-500'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(usedBytes > 0 ? 2 : 0, usedPercent))}%` }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
+                    <span>
+                      {fileCount} arquivo{fileCount === 1 ? '' : 's'} hospedado{fileCount === 1 ? '' : 's'}
+                    </span>
+                    <span>{remainingGB} GB livres disponíveis</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <label className="block space-y-1 sm:col-span-2">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      URL pública do CDN ShardCloud (opcional — deixe vazio para origem atual)
+                    </span>
+                    <input
+                      type="url"
+                      value={cdnCfg.cdnBaseUrl || ''}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  hostingCdn: {
+                                    ...(prev.state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!),
+                                    cdnBaseUrl: e.target.value,
+                                  },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="https://lumina.shardweb.app"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Capacidade (GB)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={cdnCfg.maxStorageGB}
+                      onChange={(e) => {
+                        const val = Math.min(100, Math.max(1, Number(e.target.value) || 10));
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  hostingCdn: {
+                                    ...(prev.state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!),
+                                    maxStorageGB: val,
+                                  },
+                                },
+                              }
+                            : prev
+                        );
+                      }}
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-sm text-zinc-950 tabular-nums dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-200 px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                    <span>Ativar CDN da ShardCloud para mídias</span>
+                    <input
+                      type="checkbox"
+                      checked={cdnCfg.enabled}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  hostingCdn: {
+                                    ...(prev.state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!),
+                                    enabled: e.target.checked,
+                                  },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-sky-600"
+                    />
+                  </label>
+
+                  <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-200 px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                    <span>Usar automaticamente se Supabase S3 falhar</span>
+                    <input
+                      type="checkbox"
+                      checked={cdnCfg.fallbackOnS3Failure}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  hostingCdn: {
+                                    ...(prev.state.hostingCdn || DEFAULT_LOCAL_STATE.hostingCdn!),
+                                    fallbackOnS3Failure: e.target.checked,
+                                  },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-sky-600"
+                    />
+                  </label>
+                </div>
+
+                {hostingCdnStatusMsg && (
+                  <p className="rounded-xl bg-zinc-100 px-3 py-2 text-xs text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+                    {hostingCdnStatusMsg}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => saveIntegrations({ hostingCdn: cdnCfg })}
+                    className="min-h-[44px] rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
+                  >
+                    Salvar CDN ShardCloud
+                  </button>
+                  <button
+                    type="button"
+                    disabled={refreshingHostingCdn}
+                    onClick={refreshHostingCdnStats}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-200 px-4 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingHostingCdn ? 'animate-spin' : ''}`} />
+                    <span>{refreshingHostingCdn ? 'Atualizando...' : 'Atualizar uso'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cleaningHostingCdn}
+                    onClick={handleCleanupHostingCdn}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{cleaningHostingCdn ? 'Limpando...' : 'Limpar temporários'}</span>
+                  </button>
+                </div>
+              </section>
+            );
+          })()}
 
           {/* Supabase Card */}
           {(() => {

@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  Camera,
   Check,
   Film,
   ImagePlus,
@@ -11,6 +12,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  SwitchCamera,
   Trash2,
   Type,
   Upload,
@@ -93,7 +95,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const [location, setLocation] = useState('');
   const [category, setCategory] = useState<PostCategory>('Fotografia');
   const [audioTrack, setAudioTrack] = useState('Luz Natural · Instrumental');
-  const [textPostStyle, setTextPostStyle] = useState<TextPostStyle>('clean');
+  const [textPostStyle, setTextPostStyle] = useState<TextPostStyle>('cobalt');
   const [storyComposerTab, setStoryComposerTab] = useState<'photo' | 'template'>('photo');
   const [storyTemplateId, setStoryTemplateId] = useState<string>(STORY_COLOR_TEMPLATES[0].id);
   const [storyMusicUrl, setStoryMusicUrl] = useState('');
@@ -129,8 +131,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     fallbackToInlineMaxBytes: 420_000,
   });
 
-  // Short-video camera recorder for Reels
+  // Unified Dual Camera (Front / Rear) for Feed photos, Reels (photo + video), and Stories (photo + video)
   const [camOpen, setCamOpen] = useState(false);
+  const [camMode, setCamMode] = useState<'photo' | 'video'>('video');
+  const [camFacing, setCamFacing] = useState<'user' | 'environment'>('user');
+  const [camSwitching, setCamSwitching] = useState(false);
   const [camRecording, setCamRecording] = useState(false);
   const [camSec, setCamSec] = useState(0);
   const camVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -139,7 +144,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const camChunksRef = useRef<Blob[]>([]);
   const camTimerRef = useRef<number | null>(null);
 
-  const stopCamera = () => {
+  const releaseCameraStream = () => {
     if (camTimerRef.current) {
       window.clearInterval(camTimerRef.current);
       camTimerRef.current = null;
@@ -154,11 +159,15 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     }
     camRecorderRef.current = null;
     setCamRecording(false);
+  };
+
+  const stopCamera = () => {
+    releaseCameraStream();
     setCamOpen(false);
   };
 
   useEffect(() => {
-    return () => stopCamera();
+    return () => releaseCameraStream();
   }, []);
 
   useEffect(() => {
@@ -211,6 +220,16 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   if (!isCreateOpen) return null;
 
   const { maxVideoSizeMB, maxReelDurationSec, allowVideoReels } = siteMeta.videoRules;
+  const storyVideoRules = siteMeta.storyVideoRules || {
+    allowVideoStories: true,
+    maxStoryVideoSizeMB: 35,
+    maxStoryVideoDurationSec: 30,
+  };
+  const { allowVideoStories, maxStoryVideoSizeMB, maxStoryVideoDurationSec } = storyVideoRules;
+  const activeVideoAllowed = mode === 'story' ? allowVideoStories : allowVideoReels;
+  const activeMaxVideoSizeMB = mode === 'story' ? maxStoryVideoSizeMB : maxVideoSizeMB;
+  const activeMaxVideoDurationSec =
+    mode === 'story' ? maxStoryVideoDurationSec : maxReelDurationSec;
 
   const resetAndClose = () => {
     cancelS3Upload();
@@ -225,7 +244,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     setAdjustments(DEFAULT_ADJUSTMENTS);
     setCaption('');
     setLocation('');
-    setTextPostStyle('clean');
+    setTextPostStyle('cobalt');
     setStoryComposerTab('photo');
     setStoryTemplateId(STORY_COLOR_TEMPLATES[0].id);
     setStoryMusicUrl('');
@@ -247,9 +266,15 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     if (!result) return null;
 
     if (result.storageProvider === 'aws-cloudfront' || result.storageProvider === 'aws-s3') {
-      showToast('Vídeo hospedado na Amazon AWS S3');
+      showToast('Vídeo hospedado no Storage S3');
     } else if (result.storageProvider === 'google-cloud-storage') {
       showToast('Vídeo hospedado no Google Cloud Storage');
+    } else if (result.storageProvider === 'shardcloud-cdn') {
+      showToast(
+        result.fallbackFromS3
+          ? 'Supabase S3 indisponível — vídeo salvo no CDN da ShardCloud'
+          : 'Vídeo salvo no CDN da ShardCloud'
+      );
     } else if (result.storageProvider === 'server-disk') {
       showToast('Vídeo enviado para streaming de mídia');
     }
@@ -259,16 +284,19 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const validateAndLoadVideoFile = async (file: File) => {
     setMediaError(null);
     setPreviewVideoError(false);
-    if (!allowVideoReels) {
-      const msg = 'Envio de vídeos nos Reels está desativado nas regras do painel admin.';
+    const isStoryMode = mode === 'story';
+    if (!activeVideoAllowed) {
+      const msg = isStoryMode
+        ? 'Envio de vídeos nos Stories está desativado nas regras do painel admin.'
+        : 'Envio de vídeos nos Reels está desativado nas regras do painel admin.';
       setMediaError(msg);
       showToast(msg);
       return;
     }
-    const maxBytes = maxVideoSizeMB * 1024 * 1024;
+    const maxBytes = activeMaxVideoSizeMB * 1024 * 1024;
     if (file.size > maxBytes) {
       const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-      const msg = `O vídeo tem ${sizeMb} MB e excede o limite de ${maxVideoSizeMB} MB definido no painel admin.`;
+      const msg = `O vídeo tem ${sizeMb} MB e excede o limite de ${activeMaxVideoSizeMB} MB definido no painel admin.`;
       setMediaError(msg);
       showToast(msg);
       return;
@@ -277,8 +305,10 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     const tempUrl = URL.createObjectURL(file);
     const duration = await readVideoDuration(tempUrl);
     URL.revokeObjectURL(tempUrl);
-    if (duration > maxReelDurationSec + 0.5) {
-      const msg = `O vídeo dura ${Math.ceil(duration)}s e excede o máximo permitido de ${maxReelDurationSec}s para Reels.`;
+    if (duration > activeMaxVideoDurationSec + 0.5) {
+      const msg = isStoryMode
+        ? `O vídeo dura ${Math.ceil(duration)}s e excede o máximo permitido de ${activeMaxVideoDurationSec}s para Stories.`
+        : `O vídeo dura ${Math.ceil(duration)}s e excede o máximo permitido de ${activeMaxVideoDurationSec}s para Reels.`;
       setMediaError(msg);
       showToast(msg);
       return;
@@ -297,7 +327,9 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     ]);
     setActiveIdx(0);
     setAspectRatio('9:16');
-    setAudioTrack(`Áudio original · ${file.name.replace(/\.[^.]+$/, '')}`);
+    if (!isStoryMode) {
+      setAudioTrack(`Áudio original · ${file.name.replace(/\.[^.]+$/, '')}`);
+    }
     setStep('edit');
   };
 
@@ -331,8 +363,14 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     ) {
       showToast(
         items.length > 1
-          ? `${items.length} imagens hospedadas na Amazon S3`
-          : 'Imagem hospedada na Amazon S3'
+          ? `${items.length} imagens hospedadas no Storage S3`
+          : 'Imagem hospedada no Storage S3'
+      );
+    } else if (items.some((item) => item.storageProvider === 'shardcloud-cdn')) {
+      showToast(
+        items.length > 1
+          ? `${items.length} imagens salvas no CDN da ShardCloud`
+          : 'Imagem salva no CDN da ShardCloud'
       );
     }
     setStep('edit');
@@ -375,43 +413,176 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     showToast('Música MP3 adicionada ao Story');
   };
 
-  const openReelCamera = async () => {
+  const openDeviceCamera = async (
+    targetFacing: 'user' | 'environment' = camFacing,
+    targetCamMode: 'photo' | 'video' = mode === 'post'
+      ? 'photo'
+      : activeVideoAllowed
+      ? 'video'
+      : 'photo'
+  ) => {
     setMediaError(null);
-    if (!allowVideoReels) {
-      const msg = 'Gravação de vídeo para Reels está desativada no painel admin.';
+    if (targetCamMode === 'video' && !activeVideoAllowed) {
+      const msg =
+        mode === 'story'
+          ? 'Gravação de vídeo para Stories está desativada no painel admin.'
+          : 'Gravação de vídeo para Reels está desativada no painel admin.';
       setMediaError(msg);
       showToast(msg);
       return;
     }
+    setCamSwitching(true);
     try {
-      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-        throw new Error('Câmera indisponível');
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('UNAVAILABLE');
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user' },
-        audio: true,
-      });
+      if (targetCamMode === 'video' && typeof MediaRecorder === 'undefined') {
+        throw new Error('UNAVAILABLE');
+      }
+
+      // Always release existing hardware camera track before requesting a different lens
+      releaseCameraStream();
+
+      const needAudio = targetCamMode === 'video';
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: targetFacing } },
+          audio: needAudio,
+        });
+      } catch (firstErr) {
+        // Fallback to any available camera if device doesn't expose requested facingMode
+        if (
+          firstErr instanceof DOMException &&
+          (firstErr.name === 'NotAllowedError' || firstErr.name === 'SecurityError')
+        ) {
+          throw firstErr;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: needAudio,
+        });
+      }
+
       camStreamRef.current = stream;
+      setCamFacing(targetFacing);
+      setCamMode(targetCamMode);
       setCamOpen(true);
       setCamSec(0);
       window.setTimeout(() => {
         if (camVideoRef.current) {
           camVideoRef.current.srcObject = stream;
+          void camVideoRef.current.play().catch(() => {});
         }
-      }, 50);
-    } catch {
-      const msg = 'Não foi possível abrir a câmera. Envie um arquivo de vídeo curto do dispositivo.';
+      }, 60);
+    } catch (err) {
+      let msg = 'Não foi possível abrir a câmera deste dispositivo.';
+      if (err instanceof DOMException) {
+        if (err.name === 'NotAllowedError' || err.name === 'SecurityError') {
+          msg = 'Permissão de câmera negada. Libere o acesso no navegador ou selecione um arquivo.';
+        } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+          msg = 'Nenhuma câmera encontrada neste dispositivo.';
+        }
+      }
       setMediaError(msg);
       showToast(msg);
+      setCamOpen(false);
+    } finally {
+      setCamSwitching(false);
     }
   };
 
-  const startReelRecording = () => {
+  const switchCameraFacing = () => {
+    if (camRecording || camSwitching) return;
+    const nextFacing = camFacing === 'user' ? 'environment' : 'user';
+    void openDeviceCamera(nextFacing, camMode);
+  };
+
+  const handleCamModeChange = (nextCamMode: 'photo' | 'video') => {
+    if (camRecording || camSwitching || nextCamMode === camMode) return;
+    if (nextCamMode === 'video' && !activeVideoAllowed) {
+      showToast(
+        mode === 'story'
+          ? 'Vídeos nos Stories estão desativados pelo Administrador.'
+          : 'Vídeos nos Reels estão desativados pelo Administrador.'
+      );
+      return;
+    }
+    const hasAudio = Boolean(camStreamRef.current?.getAudioTracks().length);
+    if (nextCamMode === 'video' && !hasAudio) {
+      void openDeviceCamera(camFacing, 'video');
+    } else {
+      setCamMode(nextCamMode);
+    }
+  };
+
+  const captureCameraPhoto = () => {
+    const videoEl = camVideoRef.current;
+    if (!videoEl || !camStreamRef.current) return;
+    const vw = videoEl.videoWidth || 1080;
+    const vh = videoEl.videoHeight || 1440;
+    const maxDim = 1440;
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
+    const width = Math.max(1, Math.round(vw * scale));
+    const height = Math.max(1, Math.round(vh * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    if (camFacing === 'user') {
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(videoEl, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    setMediaError(null);
+
+    if (mode === 'post') {
+      if (mediaItems.length >= 5) {
+        showToast('Limite de 5 fotos no carrossel atingido.');
+        stopCamera();
+        setActiveIdx(0);
+        setStep('edit');
+        return;
+      }
+      const nextCount = mediaItems.length + 1;
+      setMediaItems((prev) => [...prev, { url: dataUrl, mediaType: 'image' as const }].slice(0, 5));
+      showToast(
+        nextCount >= 5
+          ? 'Foto adicionada (5/5). Avançando para edição!'
+          : `Foto capturada (${nextCount}/5). Tire outra ou avance!`
+      );
+      if (nextCount >= 5) {
+        stopCamera();
+        setActiveIdx(0);
+        setStep('edit');
+      }
+      return;
+    }
+
+    stopCamera();
+    setMediaItems([{ url: dataUrl, mediaType: 'image' }]);
+    setActiveIdx(0);
+    setAspectRatio('9:16');
+    setStep('edit');
+  };
+
+  const startCameraRecording = () => {
     if (!camStreamRef.current) return;
+    if (typeof MediaRecorder === 'undefined') {
+      showToast('Gravação de vídeo não suportada neste navegador.');
+      return;
+    }
     camChunksRef.current = [];
     const rec = new MediaRecorder(camStreamRef.current);
     camRecorderRef.current = rec;
     const startMs = Date.now();
+    const limitSec = activeMaxVideoDurationSec;
+    const limitSizeMB = activeMaxVideoSizeMB;
+    const targetMode = mode;
 
     rec.ondataavailable = (ev) => {
       if (ev.data.size > 0) camChunksRef.current.push(ev.data);
@@ -422,14 +593,15 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
       const recordedSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
       stopCamera();
 
-      if (blob.size > maxVideoSizeMB * 1024 * 1024) {
-        setMediaError(`Gravação excedeu o limite de ${maxVideoSizeMB} MB.`);
+      if (blob.size > limitSizeMB * 1024 * 1024) {
+        setMediaError(`Gravação excedeu o limite de ${limitSizeMB} MB.`);
         return;
       }
 
+      const filePrefix = targetMode === 'story' ? 'camera-story' : 'camera-reel';
       const uploadedUrl = await uploadVideoBlobToCloud(
         blob,
-        mimeType === 'video/mp4' ? 'camera-reel.mp4' : 'camera-reel.webm'
+        mimeType === 'video/mp4' ? `${filePrefix}.mp4` : `${filePrefix}.webm`
       );
       if (!uploadedUrl) return;
 
@@ -443,7 +615,9 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
       ]);
       setActiveIdx(0);
       setAspectRatio('9:16');
-      setAudioTrack('Áudio original · Câmera');
+      if (targetMode !== 'story') {
+        setAudioTrack('Áudio original · Câmera');
+      }
       setStep('edit');
     };
 
@@ -454,13 +628,13 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     camTimerRef.current = window.setInterval(() => {
       const elapsed = Math.floor((Date.now() - startMs) / 1000);
       setCamSec(elapsed);
-      if (elapsed >= maxReelDurationSec && rec.state === 'recording') {
+      if (elapsed >= limitSec && rec.state === 'recording') {
         rec.stop();
       }
     }, 250);
   };
 
-  const stopReelRecording = () => {
+  const stopCameraRecording = () => {
     if (camRecorderRef.current && camRecorderRef.current.state === 'recording') {
       camRecorderRef.current.stop();
     }
@@ -542,7 +716,10 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     try {
       const targetRatio = mode === 'story' || mode === 'reel' ? '9:16' : aspectRatio;
       const s3Ready =
-        mediaDeliveryStatus?.storageProvider === 'aws-s3' || Boolean(getConfiguredS3ApiBaseUrl());
+        mediaDeliveryStatus?.storageProvider === 'aws-s3' ||
+        mediaDeliveryStatus?.storageProvider === 'shardcloud-cdn' ||
+        Boolean(mediaDeliveryStatus?.shardCloudCdn?.enabled) ||
+        Boolean(getConfiguredS3ApiBaseUrl());
 
       const renderedAssets = await Promise.all(
         mediaItems.map(async (item, idx) => {
@@ -591,8 +768,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
       let ok = true;
       if (mode === 'story') {
+        const primaryAsset = renderedAssets[0];
         ok = publishStory({
-          mediaUrl: renderedAssets[0].url,
+          mediaUrl: primaryAsset.url,
+          mediaType: primaryAsset.mediaType,
+          durationSec: primaryAsset.durationSec,
           storyType: 'media',
           caption,
           location,
@@ -799,6 +979,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
               <button
                 type="button"
                 onClick={() => {
+                  stopCamera();
                   setMode('reel');
                   setMediaError(null);
                 }}
@@ -830,10 +1011,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
                     <span className="truncate text-xs font-semibold text-sky-950 dark:text-sky-100">
-                      {mediaDeliveryStatus?.storageProvider === 'aws-s3' ||
-                      Boolean(getConfiguredS3ApiBaseUrl())
-                        ? `Enviando mídia para Amazon S3 (${mediaDeliveryStatus?.bucket || 'S3'})`
-                        : 'Enviando mídia para armazenamento na nuvem'}
+                      {uploadStage ||
+                        (mediaDeliveryStatus?.storageProvider === 'aws-s3' ||
+                        Boolean(getConfiguredS3ApiBaseUrl())
+                          ? `Enviando mídia para S3 (${mediaDeliveryStatus?.bucket || 'S3'})`
+                          : 'Enviando mídia para o CDN da ShardCloud')}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -879,16 +1061,21 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
             {mode === 'text' ? (
               <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-                {/* Live Feed Card Preview */}
+                {/* Interactive Colored Canvas — Type directly inside the card */}
                 {(() => {
                   const themeCfg = getTextPostTheme(textPostStyle);
                   return (
                     <div className="flex flex-col justify-center">
-                      <p className="mb-2 text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                        Prévia no feed
-                      </p>
+                      <div className="mb-2 flex items-center justify-between">
+                        <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                          Digite diretamente no cartão colorido
+                        </p>
+                        <span className="text-[11px] font-medium text-zinc-400 tabular-nums">
+                          {caption.length}/2200
+                        </span>
+                      </div>
                       <div
-                        className={`flex min-h-[260px] flex-col justify-between rounded-2xl p-6 transition-colors ${themeCfg.cardClass}`}
+                        className={`flex min-h-[290px] flex-col justify-between rounded-2xl p-6 transition-all ${themeCfg.cardClass}`}
                       >
                         <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
                           <span className={themeCfg.mutedClass}>{category}</span>
@@ -899,26 +1086,30 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                             </span>
                           )}
                         </div>
-                        <p
-                          className={`my-6 whitespace-pre-wrap break-words font-serif text-lg leading-relaxed sm:text-xl ${themeCfg.textClass}`}
-                        >
-                          {caption.trim() || 'Escreva um pensamento, notícia ou reflexão para compartilhar no feed...'}
-                        </p>
-                        <div className={`text-xs ${themeCfg.mutedClass}`}>
-                          Publicação de texto · Lumina
+                        <textarea
+                          rows={6}
+                          maxLength={2200}
+                          value={caption}
+                          onChange={(e) => setCaption(e.target.value)}
+                          placeholder="Toque aqui para digitar sua ideia, #hashtag ou @menção..."
+                          className={`my-4 w-full flex-1 resize-none bg-transparent font-serif text-lg leading-relaxed focus:outline-none sm:text-xl ${themeCfg.textClass}`}
+                        />
+                        <div className={`flex items-center justify-between text-xs ${themeCfg.mutedClass}`}>
+                          <span>Publicação de texto · Lumina</span>
+                          <span>{themeCfg.label}</span>
                         </div>
                       </div>
                     </div>
                   );
                 })()}
 
-                {/* Text Post Controls */}
+                {/* Text Post Controls — Vivid Colors & Metadata */}
                 <div className="space-y-4">
                   <div>
                     <p className="mb-2 text-xs font-semibold text-zinc-600 dark:text-zinc-400">
-                      Estilo do cartão
+                      Cores vivas e estilos de fundo
                     </p>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                       {TEXT_POST_THEMES.map((themeOption) => {
                         const active = textPostStyle === themeOption.id;
                         return (
@@ -926,35 +1117,20 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                             key={themeOption.id}
                             type="button"
                             onClick={() => setTextPostStyle(themeOption.id)}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all ${
+                            className={`flex min-h-[42px] items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-xs font-semibold transition-all ${
                               active
-                                ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                                ? 'border-sky-500 bg-sky-50 text-sky-800 ring-2 ring-sky-500/20 dark:bg-sky-950/40 dark:text-sky-200'
                                 : 'border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900'
                             }`}
                           >
-                            <span className={`h-3.5 w-3.5 rounded-full ${themeOption.swatchClass}`} />
-                            <span>{themeOption.label}</span>
+                            <span
+                              className={`h-5 w-5 shrink-0 rounded-full shadow-xs ${themeOption.swatchClass}`}
+                            />
+                            <span className="truncate">{themeOption.label}</span>
                           </button>
                         );
                       })}
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1.5 block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
-                      Texto da publicação
-                    </label>
-                    <textarea
-                      rows={6}
-                      maxLength={2200}
-                      value={caption}
-                      onChange={(e) => setCaption(e.target.value)}
-                      placeholder="Compartilhe uma ideia, citação, #hashtag ou @menção..."
-                      className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                    />
-                    <p className="mt-1 text-right text-[11px] text-zinc-400 tabular-nums">
-                      {caption.length}/2200
-                    </p>
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1018,11 +1194,14 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                       }`}
                     >
                       <ImagePlus className="h-3.5 w-3.5" />
-                      <span>{storyMusicEnabled ? 'Foto + MP3' : 'Foto'}</span>
+                      <span>{storyMusicEnabled ? 'Foto / Vídeo + MP3' : 'Foto / Vídeo'}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setStoryComposerTab('template')}
+                      onClick={() => {
+                        stopCamera();
+                        setStoryComposerTab('template');
+                      }}
                       className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
                         storyComposerTab === 'template'
                           ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
@@ -1207,50 +1386,141 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   </div>
                 ) : (
                   <>
-                    {/* Live Short Video Camera Stage for Reels */}
-                    {camOpen && mode === 'reel' ? (
+                    {/* Unified Live Dual Camera (Front / Rear) for Feed, Reels, and Stories */}
+                    {camOpen ? (
                       <div className="mb-6 overflow-hidden rounded-2xl border border-zinc-200 bg-black dark:border-zinc-800">
-                        <div className="relative mx-auto aspect-[9/16] max-h-[340px] w-full max-w-[260px] bg-black">
+                        <div
+                          className={`relative mx-auto w-full bg-black ${
+                            mode === 'post'
+                              ? 'aspect-[4/5] max-h-[360px] max-w-[300px]'
+                              : 'aspect-[9/16] max-h-[360px] max-w-[260px]'
+                          }`}
+                        >
                           <video
                             ref={camVideoRef}
                             autoPlay
                             muted
                             playsInline
-                            className="h-full w-full object-cover"
+                            className={`h-full w-full object-cover ${
+                              camFacing === 'user' ? '-scale-x-100' : ''
+                            }`}
                           />
-                          <div className="absolute top-3 right-3 left-3 flex items-center justify-between text-xs font-semibold text-white">
-                            <span className="rounded-md bg-black/60 px-2 py-1 font-mono tabular-nums">
-                              {camSec}s / {maxReelDurationSec}s
-                            </span>
-                            <button
-                              type="button"
-                              onClick={stopCamera}
-                              className="rounded-md bg-black/60 px-2 py-1 hover:bg-black/80"
-                            >
-                              Cancelar
-                            </button>
+                          <div className="absolute top-3 right-3 left-3 flex items-center justify-between gap-2 text-xs font-semibold text-white">
+                            {camMode === 'video' ? (
+                              <span className="rounded-md bg-black/65 px-2.5 py-1 font-mono tabular-nums">
+                                {camSec}s / {activeMaxVideoDurationSec}s
+                              </span>
+                            ) : (
+                              <span className="rounded-md bg-black/65 px-2.5 py-1">
+                                {camFacing === 'user' ? 'Câmera frontal' : 'Câmera traseira'}
+                              </span>
+                            )}
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={camRecording || camSwitching}
+                                onClick={switchCameraFacing}
+                                aria-label="Alternar câmera frontal e traseira"
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-black/65 px-2.5 py-1 text-xs font-semibold text-white hover:bg-black/85 disabled:opacity-45"
+                              >
+                                <SwitchCamera className="h-4 w-4" />
+                                <span>{camFacing === 'user' ? 'Traseira' : 'Frontal'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={stopCamera}
+                                className="min-h-[36px] rounded-lg bg-black/65 px-2.5 py-1 hover:bg-black/85"
+                              >
+                                Fechar
+                              </button>
+                            </div>
                           </div>
                         </div>
-                        <div className="flex justify-center bg-zinc-950 p-3">
-                          {camRecording ? (
-                            <button
-                              type="button"
-                              onClick={stopReelRecording}
-                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-rose-600 px-5 text-xs font-semibold text-white hover:bg-rose-700"
-                            >
-                              <Square className="h-3.5 w-3.5 fill-white" />
-                              <span>Parar e usar vídeo ({camSec}s)</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={startReelRecording}
-                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700"
-                            >
-                              <Video className="h-4 w-4" />
-                              <span>Iniciar gravação (máx {maxReelDurationSec}s)</span>
-                            </button>
+
+                        <div className="flex flex-col items-center gap-3 bg-zinc-950 p-3.5">
+                          {(mode === 'reel' || mode === 'story') && (
+                            <div className="flex items-center gap-1.5 rounded-xl bg-zinc-900 p-1">
+                              <button
+                                type="button"
+                                disabled={camRecording}
+                                onClick={() => handleCamModeChange('photo')}
+                                className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold transition-colors ${
+                                  camMode === 'photo'
+                                    ? 'bg-white text-zinc-950'
+                                    : 'text-zinc-300 hover:text-white'
+                                } disabled:opacity-50`}
+                              >
+                                Foto
+                              </button>
+                              {activeVideoAllowed && (
+                                <button
+                                  type="button"
+                                  disabled={camRecording}
+                                  onClick={() => handleCamModeChange('video')}
+                                  className={`min-h-[36px] rounded-lg px-3.5 text-xs font-semibold transition-colors ${
+                                    camMode === 'video'
+                                      ? 'bg-white text-zinc-950'
+                                      : 'text-zinc-300 hover:text-white'
+                                  } disabled:opacity-50`}
+                                >
+                                  Vídeo ({activeMaxVideoDurationSec}s)
+                                </button>
+                              )}
+                            </div>
                           )}
+
+                          <div className="flex flex-wrap items-center justify-center gap-2.5">
+                            {camMode === 'photo' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={camSwitching}
+                                  onClick={captureCameraPhoto}
+                                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-white px-5 text-xs font-bold text-zinc-950 hover:bg-zinc-200 disabled:opacity-50"
+                                >
+                                  <Camera className="h-4 w-4" />
+                                  <span>
+                                    {mode === 'post'
+                                      ? `Tirar foto (${mediaItems.length}/5)`
+                                      : 'Tirar foto'}
+                                  </span>
+                                </button>
+                                {mode === 'post' && mediaItems.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      stopCamera();
+                                      setActiveIdx(0);
+                                      setStep('edit');
+                                    }}
+                                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700"
+                                  >
+                                    <Check className="h-4 w-4" />
+                                    <span>Avançar ({mediaItems.length})</span>
+                                  </button>
+                                )}
+                              </>
+                            ) : camRecording ? (
+                              <button
+                                type="button"
+                                onClick={stopCameraRecording}
+                                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-rose-600 px-5 text-xs font-semibold text-white hover:bg-rose-700"
+                              >
+                                <Square className="h-3.5 w-3.5 fill-white" />
+                                <span>Parar e usar vídeo ({camSec}s)</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={camSwitching}
+                                onClick={startCameraRecording}
+                                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                              >
+                                <Video className="h-4 w-4" />
+                                <span>Iniciar gravação (máx {activeMaxVideoDurationSec}s)</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     ) : (
@@ -1274,28 +1544,41 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                             mode === 'reel'
                               ? 'Envie um vídeo curto ou foto para o seu Reel'
                               : mode === 'story'
-                              ? 'Envie uma foto do dispositivo para o Amazon S3'
-                              : 'Envie fotos do dispositivo para o Amazon S3'
+                              ? 'Envie uma foto ou vídeo para o seu Story'
+                              : 'Envie fotos da galeria ou câmera para o feed'
                           }
                           subtitle={
                             mode === 'reel'
                               ? allowVideoReels
-                                ? `Vídeos até ${maxVideoSizeMB} MB e máx. ${maxReelDurationSec}s (MP4, WebM, MOV) ou fotos até 15 MB`
-                                : 'Vídeos nos Reels desativados pelo administrador — apenas imagens no momento'
+                                ? `Vídeos até ${maxVideoSizeMB} MB e máx. ${maxReelDurationSec}s (MP4, WebM, MOV) ou fotos (câmera frontal e traseira)`
+                                : 'Vídeos nos Reels desativados pelo administrador — fotos da galeria ou câmera'
                               : mode === 'post'
-                              ? 'Arraste e solte ou escolha até 5 imagens (JPG, PNG, WebP até 15 MB) para criar um carrossel'
-                              : storyMusicEnabled
-                              ? 'Selecione uma imagem (até 15 MB) e adicione música MP3 opcional na próxima etapa'
-                              : 'Selecione uma imagem (até 15 MB) para publicar no seu Story'
+                              ? 'Escolha até 5 imagens (JPG, PNG, WebP até 15 MB) ou fotografe com a câmera frontal/traseira'
+                              : allowVideoStories
+                              ? `Fotos até 15 MB ou vídeos até ${maxStoryVideoSizeMB} MB e máx. ${maxStoryVideoDurationSec}s${
+                                  storyMusicEnabled ? ' · MP3 opcional' : ''
+                                }`
+                              : 'Vídeos nos Stories desativados pelo administrador — apenas fotos no momento'
                           }
-                          buttonLabel={mode === 'reel' ? 'Selecionar foto' : 'Selecionar imagens'}
+                          buttonLabel={mode === 'reel' || mode === 'story' ? 'Selecionar foto' : 'Selecionar imagens'}
                           continueLabel="Avançar para filtros"
                           onImagesUploaded={handleS3ImagesUploaded}
                           onContinue={handleS3ImagesContinue}
                           onError={(msg) => setMediaError(msg)}
                           extraActions={
-                            mode === 'reel' && allowVideoReels ? (
-                              <>
+                            <>
+                              {mode === 'post' && (
+                                <button
+                                  type="button"
+                                  disabled={uploadingMedia}
+                                  onClick={() => openDeviceCamera('environment', 'photo')}
+                                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                                >
+                                  <Camera className="h-4 w-4" />
+                                  <span>Abrir câmera</span>
+                                </button>
+                              )}
+                              {(mode === 'reel' || mode === 'story') && activeVideoAllowed && (
                                 <button
                                   type="button"
                                   disabled={uploadingMedia}
@@ -1303,19 +1586,32 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                                   className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                                 >
                                   <Film className="h-4 w-4" />
-                                  <span>{uploadingMedia ? 'Enviando...' : 'Selecionar vídeo curto'}</span>
+                                  <span>
+                                    {uploadingMedia
+                                      ? 'Enviando...'
+                                      : mode === 'story'
+                                      ? 'Selecionar vídeo'
+                                      : 'Selecionar vídeo curto'}
+                                  </span>
                                 </button>
+                              )}
+                              {(mode === 'reel' || mode === 'story') && (
                                 <button
                                   type="button"
                                   disabled={uploadingMedia}
-                                  onClick={openReelCamera}
+                                  onClick={() =>
+                                    openDeviceCamera(
+                                      'user',
+                                      activeVideoAllowed ? 'video' : 'photo'
+                                    )
+                                  }
                                   className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-300 bg-white px-4 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
                                 >
-                                  <Video className="h-4 w-4" />
-                                  <span>Gravar agora</span>
+                                  <Camera className="h-4 w-4" />
+                                  <span>Câmera (Foto / Vídeo)</span>
                                 </button>
-                              </>
-                            ) : undefined
+                              )}
+                            </>
                           }
                         />
                       </div>

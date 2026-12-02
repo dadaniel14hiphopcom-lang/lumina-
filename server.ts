@@ -13,9 +13,11 @@ import { createZipBuffer } from './server/zip.ts';
 import type { ZipEntryInput } from './server/zip.ts';
 import {
   compareSemver,
+  DEFAULT_STORY_VIDEO_RULES_CONST,
   LUMINA_260_ANNOUNCEMENT_BANNER,
   LUMINA_260_RELEASE_NOTES,
   LUMINA_CURRENT_RELEASE_VERSION,
+  normalizeStoryVideoRules,
 } from './src/utils/siteVersion.ts';
 import {
   DEFAULT_CONTENT_MODERATION,
@@ -72,6 +74,7 @@ import {
   registerOrSyncUserToSupabase,
   resolveSupabaseEmailByUsername,
   testSupabaseConnection,
+  updateMessageDeletionInSupabase,
   updateUserInSupabase,
   upsertMessageToSupabase,
   upsertPostToSupabase,
@@ -259,6 +262,7 @@ const sbThreadsRefreshingSet = new Set<string>();
 const deletedPostIds = new Set<string>();
 const deletedUserIds = new Set<string>();
 const deletedUserHandles = new Set<string>();
+const deletedNotificationIds = new Set<string>();
 const typingStateMap = new Map<
   string,
   {
@@ -490,6 +494,12 @@ interface IntegrationState {
     rekognitionEnabled: boolean;
     lastVerifiedAt: number | null;
   };
+  hostingCdn?: {
+    enabled: boolean;
+    fallbackOnS3Failure: boolean;
+    cdnBaseUrl: string;
+    maxStorageGB: number;
+  };
   supabase: {
     projectUrl: string;
     schemaName: string;
@@ -546,6 +556,11 @@ interface IntegrationState {
       maxReelDurationSec: number;
       allowVideoReels: boolean;
     };
+    storyVideoRules?: {
+      maxStoryVideoSizeMB: number;
+      maxStoryVideoDurationSec: number;
+      allowVideoStories: boolean;
+    };
     features?: {
       showSuggestions: boolean;
       enableTextPosts: boolean;
@@ -587,6 +602,7 @@ interface IntegrationState {
   >;
   deletedUserIds?: string[];
   deletedUserHandles?: string[];
+  deletedNotificationIds?: string[];
 }
 
 const DEFAULT_ADMIN_STATE: IntegrationState = {
@@ -603,6 +619,15 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
     sesEnabled: false,
     rekognitionEnabled: true,
     lastVerifiedAt: null,
+  },
+  hostingCdn: {
+    enabled: true,
+    fallbackOnS3Failure: true,
+    cdnBaseUrl: (process.env.SHARDCLOUD_CDN_URL || '').trim().replace(/\/+$/, ''),
+    maxStorageGB: Math.min(
+      100,
+      Math.max(1, Math.round(Number(process.env.SHARDCLOUD_MAX_STORAGE_GB) || 10))
+    ),
   },
   supabase: {
     projectUrl: process.env.SUPABASE_URL?.trim() || DEFAULT_SUPABASE_URL,
@@ -670,6 +695,7 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
       maxReelDurationSec: 90,
       allowVideoReels: true,
     },
+    storyVideoRules: { ...DEFAULT_STORY_VIDEO_RULES_CONST },
     features: {
       showSuggestions: true,
       enableTextPosts: true,
@@ -704,6 +730,7 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
   userFlags: {},
   deletedUserIds: [],
   deletedUserHandles: [],
+  deletedNotificationIds: [],
 };
 
 function readAdminState(): IntegrationState {
@@ -718,6 +745,25 @@ function readAdminState(): IntegrationState {
         typeof parsed.site?.version === 'string' ? parsed.site.version.trim() : '';
       const resolvedState: IntegrationState = {
         aws: { ...DEFAULT_ADMIN_STATE.aws, ...(parsed.aws || {}) },
+        hostingCdn: {
+          enabled: parsed.hostingCdn?.enabled !== false,
+          fallbackOnS3Failure: parsed.hostingCdn?.fallbackOnS3Failure !== false,
+          cdnBaseUrl:
+            typeof parsed.hostingCdn?.cdnBaseUrl === 'string'
+              ? parsed.hostingCdn.cdnBaseUrl.trim().replace(/\/+$/, '').slice(0, 200)
+              : DEFAULT_ADMIN_STATE.hostingCdn!.cdnBaseUrl,
+          maxStorageGB: Math.min(
+            100,
+            Math.max(
+              1,
+              Math.round(
+                Number(parsed.hostingCdn?.maxStorageGB) ||
+                  DEFAULT_ADMIN_STATE.hostingCdn!.maxStorageGB ||
+                  10
+              )
+            )
+          ),
+        },
         supabase: (() => {
           const rawSchema = String(parsed.supabase?.schemaName || '').trim();
           const schemaLooksLikeKey =
@@ -765,6 +811,7 @@ function readAdminState(): IntegrationState {
               ...DEFAULT_ADMIN_STATE.site.videoRules,
               ...(parsedSite?.videoRules || {}),
             },
+            storyVideoRules: normalizeStoryVideoRules(parsedSite?.storyVideoRules),
             features: {
               ...DEFAULT_ADMIN_STATE.site.features!,
               ...(parsedSite?.features || {}),
@@ -818,12 +865,20 @@ function readAdminState(): IntegrationState {
         deletedUserHandles: Array.isArray(parsed.deletedUserHandles)
           ? parsed.deletedUserHandles.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(-500)
           : [],
+        deletedNotificationIds: Array.isArray(parsed.deletedNotificationIds)
+          ? parsed.deletedNotificationIds
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .slice(-1500)
+          : [],
       };
       for (const id of resolvedState.deletedUserIds || []) {
         deletedUserIds.add(id);
       }
       for (const handle of resolvedState.deletedUserHandles || []) {
         deletedUserHandles.add(handle.toLowerCase().replace(/^@/, ''));
+      }
+      for (const notifId of resolvedState.deletedNotificationIds || []) {
+        deletedNotificationIds.add(notifId);
       }
       if (!storedRawVersion || compareSemver(storedRawVersion, LUMINA_CURRENT_RELEASE_VERSION) < 0) {
         writeAdminState(resolvedState);
@@ -998,6 +1053,10 @@ function mergeByIdRecords(
         const prevReadBy = Array.isArray(base.readBy) ? (base.readBy as string[]) : [];
         const incReadBy = Array.isArray(inc.readBy) ? (inc.readBy as string[]) : [];
         const mergedReadBy = Array.from(new Set([...prevReadBy, ...incReadBy]));
+        const prevDeletedFor = Array.isArray(base.deletedFor) ? (base.deletedFor as string[]) : [];
+        const incDeletedFor = Array.isArray(inc.deletedFor) ? (inc.deletedFor as string[]) : [];
+        const mergedDeletedFor = Array.from(new Set([...prevDeletedFor, ...incDeletedFor]));
+        const deletedForAll = Boolean(base.deletedForAll || inc.deletedForAll);
         const prevReactions =
           base.reactions && typeof base.reactions === 'object' && !Array.isArray(base.reactions)
             ? (base.reactions as Record<string, string>)
@@ -1006,18 +1065,43 @@ function mergeByIdRecords(
           inc.reactions && typeof inc.reactions === 'object' && !Array.isArray(inc.reactions)
             ? (inc.reactions as Record<string, string>)
             : {};
-        const mergedReactions = { ...prevReactions, ...incReactions };
+        const mergedReactions = deletedForAll ? {} : { ...prevReactions, ...incReactions };
         const mergedSeenAt =
           typeof base.seenAt === 'number' || typeof inc.seenAt === 'number'
             ? Math.max(Number(base.seenAt || 0), Number(inc.seenAt || 0))
             : undefined;
-        return {
+        const nextMsg: Record<string, unknown> = {
           ...base,
           ...inc,
           ...(mergedReadBy.length > 0 ? { readBy: mergedReadBy } : {}),
+          ...(mergedDeletedFor.length > 0 ? { deletedFor: mergedDeletedFor } : {}),
           ...(Object.keys(mergedReactions).length > 0 ? { reactions: mergedReactions } : {}),
           ...(mergedSeenAt ? { seenAt: mergedSeenAt } : {}),
         };
+        if (deletedForAll) {
+          nextMsg.deletedForAll = true;
+          nextMsg.deletedAt = Number(inc.deletedAt || base.deletedAt || Date.now());
+          if (inc.deletedBy || base.deletedBy) {
+            nextMsg.deletedBy = inc.deletedBy || base.deletedBy;
+          }
+          nextMsg.text = '';
+          delete nextMsg.sharedPostId;
+          delete nextMsg.storyReplyUrl;
+          delete nextMsg.audioUrl;
+          delete nextMsg.audioDurationSec;
+          delete nextMsg.videoUrl;
+          delete nextMsg.videoName;
+          delete nextMsg.fileUrl;
+          delete nextMsg.fileName;
+          delete nextMsg.fileMime;
+          delete nextMsg.fileSize;
+          delete nextMsg.replyToId;
+          delete nextMsg.replyToSenderId;
+          delete nextMsg.replyToText;
+          delete nextMsg.reaction;
+          delete nextMsg.reactions;
+        }
+        return nextMsg;
       };
       for (const m of prev.messages as Record<string, unknown>[]) {
         if (m && typeof m.id === 'string') msgMap.set(m.id, m);
@@ -1046,6 +1130,9 @@ function mergeByIdRecords(
       const filteredUnread = candidateUnread.filter((uid) => {
         const readAt = Number(mergedLastRead[uid] || 0);
         const hasUnreadFromOther = mergedMessages.some((m) => {
+          if (m.deletedForAll) return false;
+          const mDeletedFor = Array.isArray(m.deletedFor) ? (m.deletedFor as string[]) : [];
+          if (mDeletedFor.includes(uid)) return false;
           const sender = String(m.senderId || '');
           if (!sender || sender === uid) return false;
           const mReadBy = Array.isArray(m.readBy) ? (m.readBy as string[]) : [];
@@ -1067,6 +1154,17 @@ function mergeByIdRecords(
         ...prev,
         ...item,
         read: Boolean(prev.read || item.read),
+      });
+    } else if ('likes' in item || 'views' in item || 'comments' in item) {
+      const prevViews = Array.isArray(prev.views) ? (prev.views as string[]) : [];
+      const incViews = Array.isArray(item.views) ? (item.views as string[]) : [];
+      const mergedViews = Array.from(new Set([...prevViews, ...incViews])).slice(0, 5000);
+      map.set(item.id, {
+        ...prev,
+        ...item,
+        ...(mergedViews.length > 0 || prev.views !== undefined || item.views !== undefined
+          ? { views: mergedViews }
+          : {}),
       });
     } else {
       map.set(item.id, { ...prev, ...item });
@@ -2155,6 +2253,71 @@ function resolveAwsMediaTarget(state: IntegrationState) {
   });
 }
 
+function getNormalizedHostingCdnConfig(state: IntegrationState) {
+  const fallbackMaxGB = DEFAULT_ADMIN_STATE.hostingCdn?.maxStorageGB || 10;
+  const maxStorageGB = Math.min(
+    100,
+    Math.max(1, Math.round(Number(state.hostingCdn?.maxStorageGB) || fallbackMaxGB))
+  );
+  const rawBase =
+    typeof state.hostingCdn?.cdnBaseUrl === 'string'
+      ? state.hostingCdn.cdnBaseUrl.trim().replace(/\/+$/, '')
+      : '';
+  return {
+    enabled: state.hostingCdn?.enabled !== false,
+    fallbackOnS3Failure: state.hostingCdn?.fallbackOnS3Failure !== false,
+    cdnBaseUrl: rawBase,
+    maxStorageGB,
+  };
+}
+
+function getHostingCdnStorageStats(uploadsDir: string, maxStorageGB = 10) {
+  const safeMaxGB = Math.min(100, Math.max(1, Math.round(maxStorageGB || 10)));
+  const maxBytes = safeMaxGB * 1024 * 1024 * 1024;
+  let usedBytes = 0;
+  let fileCount = 0;
+
+  try {
+    if (fs.existsSync(uploadsDir)) {
+      const entries = fs.readdirSync(uploadsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (/^(part_|raw_)/.test(entry.name)) continue;
+        const fullPath = path.resolve(uploadsDir, entry.name);
+        if (!fullPath.startsWith(uploadsDir + path.sep)) continue;
+        try {
+          const st = fs.statSync(fullPath);
+          usedBytes += st.size;
+          fileCount += 1;
+        } catch {
+          // Ignore unreadable entries
+        }
+      }
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+
+  const remainingBytes = Math.max(0, maxBytes - usedBytes);
+  const usedPercent = Math.min(100, Number(((usedBytes / maxBytes) * 100).toFixed(2)));
+  return {
+    maxStorageGB: safeMaxGB,
+    usedBytes,
+    maxBytes,
+    remainingBytes,
+    usedPercent,
+    fileCount,
+  };
+}
+
+function buildHostingCdnPlaybackUrl(fileName: string, state: IntegrationState): string {
+  const cfg = getNormalizedHostingCdnConfig(state);
+  if (cfg.cdnBaseUrl) {
+    return `${cfg.cdnBaseUrl}/cdn/media/${encodeURIComponent(fileName)}`;
+  }
+  return `/api/media/file/${encodeURIComponent(fileName)}`;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -2165,12 +2328,12 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     next();
   });
-  app.use('/api/media', (req, res, next) => {
+  app.use(['/api/media', '/cdn/media'], (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Accept, Range, x-upload-id, x-chunk-index, x-upload-fast'
+      'Content-Type, Accept, Range, x-upload-id, x-chunk-index, x-upload-fast, x-prefer-cdn-fallback'
     );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -2381,9 +2544,19 @@ async function startServer() {
     const awsReady = Boolean(creds && state.aws.s3Enabled);
     const gcpCreds = getGcpServiceAccountFromEnv();
     const gcsReady = Boolean(gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket);
+    const cdnCfg = getNormalizedHostingCdnConfig(state);
+    const uploadsDir = getWritableUploadsDir();
+    const cdnStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+
     res.json({
       uploadAvailable: true,
-      storageProvider: awsReady ? 'aws-s3' : gcsReady ? 'google-cloud-storage' : 'server-disk',
+      storageProvider: awsReady
+        ? 'aws-s3'
+        : gcsReady
+        ? 'google-cloud-storage'
+        : cdnCfg.enabled
+        ? 'shardcloud-cdn'
+        : 'server-disk',
       awsCredentialsConfigured: Boolean(creds),
       s3Enabled: state.aws.s3Enabled,
       gcpCredentialsConfigured: Boolean(gcpCreds),
@@ -2395,6 +2568,10 @@ async function startServer() {
       endpoint: target.endpoint || null,
       protocolMode: target.endpoint ? 's3-compatible-path-style' : 'aws-virtual-hosted',
       maxVideoSizeMB: state.site.videoRules.maxVideoSizeMB,
+      shardCloudCdn: {
+        ...cdnCfg,
+        ...cdnStats,
+      },
     });
   });
 
@@ -2528,6 +2705,32 @@ async function startServer() {
     }
 
     const uploadsDir = getWritableUploadsDir();
+    const preferCdnFallback =
+      String(req.headers['x-prefer-cdn-fallback'] || '') === '1' ||
+      req.body?.preferCdnFallback === true;
+    const awsCreds = getAwsCredentialsFromEnv();
+    const gcpCreds = getGcpServiceAccountFromEnv();
+    const willUseHostingCdnImmediately =
+      preferCdnFallback ||
+      (!(awsCreds && state.aws.s3Enabled) && !(gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket));
+
+    if (willUseHostingCdnImmediately) {
+      const cdnCfg = getNormalizedHostingCdnConfig(state);
+      if (!cdnCfg.enabled) {
+        res.status(503).json({
+          error: 'O armazenamento no CDN da ShardCloud está desativado no Painel ADM.',
+        });
+        return;
+      }
+      const stats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+      if (stats.usedBytes + totalBytes > stats.maxBytes) {
+        res.status(507).json({
+          error: `Espaço do CDN da ShardCloud insuficiente (limite de ${cdnCfg.maxStorageGB} GB atingido). Libere espaço no Painel ADM.`,
+        });
+        return;
+      }
+    }
+
     const uploadId = crypto.randomBytes(16).toString('hex');
     const objectKey = buildReelObjectKey(spec.ext, spec.kind);
     const fileName = path.posix.basename(objectKey);
@@ -2682,8 +2885,13 @@ async function startServer() {
     const finalSizeBytes = fs.existsSync(finalPath)
       ? fs.statSync(finalPath).size
       : session.receivedBytes;
+    const preferCdnFallback =
+      String(req.headers['x-prefer-cdn-fallback'] || '') === '1' ||
+      req.body?.preferCdnFallback === true;
+    const cdnCfg = getNormalizedHostingCdnConfig(state);
+    let s3AttemptFailed = preferCdnFallback;
 
-    if (awsCreds && state.aws.s3Enabled) {
+    if (!preferCdnFallback && awsCreds && state.aws.s3Enabled) {
       try {
         const bodyBuffer = fs.readFileSync(finalPath);
         const uploadResult = await uploadReelToS3({
@@ -2706,14 +2914,16 @@ async function startServer() {
           });
           return;
         }
+        s3AttemptFailed = true;
         console.error(`AWS S3 chunk upload HTTP ${uploadResult.status}: ${uploadResult.message}`);
       } catch (err) {
-        console.error('AWS S3 chunk upload failed, falling back to next storage provider:', err);
+        s3AttemptFailed = true;
+        console.error('AWS S3 chunk upload failed, falling back to ShardCloud CDN:', err);
       }
     }
 
     const gcpCreds = getGcpServiceAccountFromEnv();
-    if (gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket) {
+    if (!preferCdnFallback && gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket) {
       try {
         const bodyBuffer = fs.readFileSync(finalPath);
         const gcsResult = await uploadMediaToGcs({
@@ -2738,8 +2948,29 @@ async function startServer() {
         }
         console.error(`GCS chunk upload HTTP ${gcsResult.status}: ${gcsResult.message}`);
       } catch (err) {
-        console.error('GCS chunk upload failed, falling back to server stream:', err);
+        console.error('GCS chunk upload failed, falling back to ShardCloud CDN:', err);
       }
+    }
+
+    if (!cdnCfg.enabled || (s3AttemptFailed && !cdnCfg.fallbackOnS3Failure)) {
+      cleanupPart();
+      cleanupNormalized();
+      res.status(503).json({
+        error: s3AttemptFailed
+          ? 'Falha ao enviar para o Supabase S3 e o fallback para o CDN da ShardCloud está desativado.'
+          : 'O armazenamento no CDN da ShardCloud está desativado no Painel ADM.',
+      });
+      return;
+    }
+
+    const diskStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+    if (diskStats.usedBytes + finalSizeBytes > diskStats.maxBytes) {
+      cleanupPart();
+      cleanupNormalized();
+      res.status(507).json({
+        error: `Espaço do CDN da ShardCloud esgotado (limite de ${cdnCfg.maxStorageGB} GB atingido). Libere espaço no Painel ADM.`,
+      });
+      return;
     }
 
     try {
@@ -2752,18 +2983,21 @@ async function startServer() {
       }
       fs.renameSync(finalPath, safePath);
       cleanupPart();
+      const updatedStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
       res.json({
         ok: true,
-        url: `/api/media/file/${finalFileName}`,
-        storageProvider: 'server-disk',
+        url: buildHostingCdnPlaybackUrl(finalFileName, state),
+        storageProvider: 'shardcloud-cdn',
+        fallbackFromS3: s3AttemptFailed,
         key: finalFileName,
         sizeBytes: finalSizeBytes,
         contentType: finalContentType,
+        quota: updatedStats,
       });
     } catch {
       cleanupPart();
       cleanupNormalized();
-      res.status(500).json({ error: 'Não foi possível finalizar o vídeo no servidor.' });
+      res.status(500).json({ error: 'Não foi possível finalizar o vídeo no CDN da ShardCloud.' });
     }
   });
 
@@ -2857,8 +3091,11 @@ async function startServer() {
       const fileName = path.posix.basename(objectKey);
       const awsCreds = getAwsCredentialsFromEnv();
       const awsTarget = resolveAwsMediaTarget(state);
+      const preferCdnFallback = String(req.headers['x-prefer-cdn-fallback'] || '') === '1';
+      const cdnCfg = getNormalizedHostingCdnConfig(state);
+      let s3AttemptFailed = preferCdnFallback;
 
-      if (awsCreds && state.aws.s3Enabled) {
+      if (!preferCdnFallback && awsCreds && state.aws.s3Enabled) {
         try {
           const uploadResult = await uploadReelToS3({
             key: objectKey,
@@ -2878,14 +3115,16 @@ async function startServer() {
             });
             return;
           }
+          s3AttemptFailed = true;
           console.error(`AWS S3 upload HTTP ${uploadResult.status}: ${uploadResult.message}`);
         } catch (err) {
-          console.error('AWS S3 upload failed, falling back to next storage provider:', err);
+          s3AttemptFailed = true;
+          console.error('AWS S3 upload failed, falling back to ShardCloud CDN:', err);
         }
       }
 
       const gcpCreds = getGcpServiceAccountFromEnv();
-      if (gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket) {
+      if (!preferCdnFallback && gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket) {
         try {
           const gcsResult = await uploadMediaToGcs({
             key: objectKey,
@@ -2907,11 +3146,28 @@ async function startServer() {
           }
           console.error(`GCS upload HTTP ${gcsResult.status}: ${gcsResult.message}`);
         } catch (err) {
-          console.error('GCS upload failed, falling back to server media stream:', err);
+          console.error('GCS upload failed, falling back to ShardCloud CDN:', err);
         }
       }
 
-      // Server local disk stream fallback with full HTTP 206 byte-range seeking
+      if (!cdnCfg.enabled || (s3AttemptFailed && !cdnCfg.fallbackOnS3Failure)) {
+        res.status(503).json({
+          error: s3AttemptFailed
+            ? 'Falha ao enviar para o Supabase S3 e o fallback para o CDN da ShardCloud está desativado.'
+            : 'O armazenamento no CDN da ShardCloud está desativado no Painel ADM.',
+        });
+        return;
+      }
+
+      const diskStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+      if (diskStats.usedBytes + finalBuffer.length > diskStats.maxBytes) {
+        res.status(507).json({
+          error: `Espaço do CDN da ShardCloud esgotado (limite de ${cdnCfg.maxStorageGB} GB atingido). Libere espaço no Painel ADM.`,
+        });
+        return;
+      }
+
+      // ShardCloud Hosting CDN / local disk stream fallback with full HTTP 206 byte-range seeking
       try {
         const safePath = path.resolve(uploadsDir, fileName);
         if (!safePath.startsWith(uploadsDir + path.sep)) {
@@ -2919,16 +3175,19 @@ async function startServer() {
           return;
         }
         fs.writeFileSync(safePath, finalBuffer);
+        const updatedStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
         res.json({
           ok: true,
-          url: `/api/media/file/${fileName}`,
-          storageProvider: 'server-disk',
+          url: buildHostingCdnPlaybackUrl(fileName, state),
+          storageProvider: 'shardcloud-cdn',
+          fallbackFromS3: s3AttemptFailed,
           key: fileName,
           sizeBytes: finalBuffer.length,
           contentType: finalContentType,
+          quota: updatedStats,
         });
       } catch {
-        res.status(500).json({ error: 'Não foi possível salvar a mídia no servidor.' });
+        res.status(500).json({ error: 'Não foi possível salvar a mídia no CDN da ShardCloud.' });
       }
     }
   );
@@ -2978,8 +3237,8 @@ async function startServer() {
     res.redirect(302, signedUrl);
   });
 
-  // Stream uploaded server media with full HTTP 206 Partial Content Range support for mobile/desktop video playback
-  app.get('/api/media/file/:filename', (req, res) => {
+  // Stream uploaded ShardCloud CDN / server media with full HTTP 206 Partial Content Range support
+  const serveHostedMediaFile = (req: Request, res: Response) => {
     const filename = String(req.params.filename || '').trim();
     const match = filename.match(
       /^([a-zA-Z0-9_-]{4,80})\.(mp4|webm|weba|mov|m4v|ogv|3gp|3g2|mkv|mpg|jpg|png|webp|gif|mp3|m4a|ogg|wav|aac|opus|flac|pdf|txt|csv|json|zip|doc|docx|xls|xlsx|ppt|pptx)$/i
@@ -3003,6 +3262,7 @@ async function startServer() {
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', contentType);
 
     if (range && /^bytes=\d*-\d*$/i.test(range)) {
@@ -3023,7 +3283,10 @@ async function startServer() {
     res.status(200);
     res.setHeader('Content-Length', String(total));
     fs.createReadStream(safePath).pipe(res);
-  });
+  };
+
+  app.get('/api/media/file/:filename', serveHostedMediaFile);
+  app.get('/cdn/media/:filename', serveHostedMediaFile);
 
   app.use(
     '/api/media',
@@ -3418,6 +3681,7 @@ async function startServer() {
       maintenanceMode: state.site.maintenanceMode,
       realUsersOnly: Boolean(state.site.realUsersOnly),
       videoRules: state.site.videoRules,
+      storyVideoRules: normalizeStoryVideoRules(state.site.storyVideoRules),
       features: {
         ...DEFAULT_ADMIN_STATE.site.features!,
         ...(state.site.features || {}),
@@ -3438,8 +3702,11 @@ async function startServer() {
     const state = readAdminState();
     const gcpRuntime = detectGoogleCloudRuntime();
     const gcpCreds = getGcpServiceAccountFromEnv();
+    const cdnCfg = getNormalizedHostingCdnConfig(state);
+    const hostingCdnStats = getHostingCdnStorageStats(getWritableUploadsDir(), cdnCfg.maxStorageGB);
     res.json({
       state,
+      hostingCdnStats,
       envStatus: {
         awsCredentialsConfigured: Boolean(
           process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
@@ -3447,6 +3714,7 @@ async function startServer() {
         awsRegionEnv: Boolean(process.env.AWS_REGION),
         awsEndpointEnv: Boolean(process.env.AWS_S3_ENDPOINT),
         awsBucketEnv: Boolean(process.env.AWS_S3_BUCKET),
+        shardCloudCdnUrlEnv: Boolean(process.env.SHARDCLOUD_CDN_URL),
         supabaseUrlEnv: Boolean(process.env.SUPABASE_URL),
         supabaseKeysEnv: Boolean(
           process.env.SUPABASE_ANON_KEY ||
@@ -3465,6 +3733,54 @@ async function startServer() {
         ),
         fcmSenderConfigured: Boolean(gcpCreds && (state.gcp.projectId || FIREBASE_PROJECT_ID)),
       },
+    });
+  });
+
+  // Clean stale temp chunk uploads or old media from ShardCloud CDN storage
+  app.post('/api/admin/hosting-cdn/cleanup', requireAdminAuth, (req, res) => {
+    const mode = req.body?.mode === 'older_than_30d' ? 'older_than_30d' : 'temp';
+    const state = readAdminState();
+    const cdnCfg = getNormalizedHostingCdnConfig(state);
+    const uploadsDir = getWritableUploadsDir();
+    let removedFiles = 0;
+    let freedBytes = 0;
+    const cutoff30d = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const cutoffTemp = Date.now() - 15 * 60 * 1000;
+
+    try {
+      if (fs.existsSync(uploadsDir)) {
+        const entries = fs.readdirSync(uploadsDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const fullPath = path.resolve(uploadsDir, entry.name);
+          if (!fullPath.startsWith(uploadsDir + path.sep)) continue;
+          try {
+            const st = fs.statSync(fullPath);
+            const isTemp = /^(part_|raw_)/.test(entry.name);
+            const shouldDelete =
+              (mode === 'temp' && isTemp && st.mtimeMs < cutoffTemp) ||
+              (mode === 'older_than_30d' && !isTemp && st.mtimeMs < cutoff30d);
+            if (shouldDelete) {
+              fs.unlinkSync(fullPath);
+              removedFiles += 1;
+              freedBytes += st.size;
+            }
+          } catch {
+            // Ignore unreadable/locked file
+          }
+        }
+      }
+    } catch {
+      res.status(500).json({ error: 'Falha ao limpar arquivos do CDN da ShardCloud.' });
+      return;
+    }
+
+    const hostingCdnStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+    res.json({
+      ok: true,
+      removedFiles,
+      freedBytes,
+      hostingCdnStats,
     });
   });
 
@@ -3676,10 +3992,56 @@ async function startServer() {
       };
     }
 
+    if (body.hostingCdn && typeof body.hostingCdn === 'object') {
+      const currentCdn = getNormalizedHostingCdnConfig(current);
+      let nextCdnUrl = currentCdn.cdnBaseUrl;
+      if (typeof body.hostingCdn.cdnBaseUrl === 'string') {
+        const rawCdn = body.hostingCdn.cdnBaseUrl.trim();
+        if (!rawCdn) {
+          nextCdnUrl = '';
+        } else {
+          try {
+            const validatedCdn = await validateExternalUrl(rawCdn);
+            if (validatedCdn.protocol !== 'https:' && validatedCdn.protocol !== 'http:') {
+              res.status(400).json({ error: 'A URL do CDN deve usar HTTP ou HTTPS.' });
+              return;
+            }
+            nextCdnUrl = `${validatedCdn.origin}${validatedCdn.pathname.replace(/\/+$/, '')}`;
+          } catch (err) {
+            res.status(400).json({
+              error: err instanceof Error ? err.message : 'URL do CDN ShardCloud inválida.',
+            });
+            return;
+          }
+        }
+      }
+      const nextMaxGB = Math.min(
+        100,
+        Math.max(1, Math.round(Number(body.hostingCdn.maxStorageGB) || currentCdn.maxStorageGB || 10))
+      );
+      current.hostingCdn = {
+        enabled:
+          typeof body.hostingCdn.enabled === 'boolean'
+            ? body.hostingCdn.enabled
+            : currentCdn.enabled,
+        fallbackOnS3Failure:
+          typeof body.hostingCdn.fallbackOnS3Failure === 'boolean'
+            ? body.hostingCdn.fallbackOnS3Failure
+            : currentCdn.fallbackOnS3Failure,
+        cdnBaseUrl: nextCdnUrl.slice(0, 200),
+        maxStorageGB: nextMaxGB,
+      };
+    }
+
     writeAdminState(current);
     supabaseUsersCache = null;
     supabaseContentCache = null;
-    res.json({ ok: true, state: current });
+    const updatedCdnCfg = getNormalizedHostingCdnConfig(current);
+    const hostingCdnStats = getHostingCdnStorageStats(
+      getWritableUploadsDir(),
+      updatedCdnCfg.maxStorageGB
+    );
+    res.json({ ok: true, state: current, hostingCdnStats });
   });
 
   // SSRF-safe Live Connectivity Test for Supabase or Self-Hosted WordPress
@@ -4598,6 +4960,12 @@ async function startServer() {
           state.site.videoRules.allowVideoReels = vr.allowVideoReels;
         }
       }
+      if (patch.storyVideoRules && typeof patch.storyVideoRules === 'object') {
+        state.site.storyVideoRules = normalizeStoryVideoRules({
+          ...(state.site.storyVideoRules || DEFAULT_STORY_VIDEO_RULES_CONST),
+          ...(patch.storyVideoRules as Record<string, unknown>),
+        });
+      }
       if (patch.features && typeof patch.features === 'object') {
         const ft = patch.features as Record<string, unknown>;
         const keys = [
@@ -4695,6 +5063,12 @@ async function startServer() {
       if (typeof vr.allowVideoReels === 'boolean') {
         state.site.videoRules.allowVideoReels = vr.allowVideoReels;
       }
+    }
+    if (req.body?.storyVideoRules && typeof req.body.storyVideoRules === 'object') {
+      state.site.storyVideoRules = normalizeStoryVideoRules({
+        ...(state.site.storyVideoRules || DEFAULT_STORY_VIDEO_RULES_CONST),
+        ...(req.body.storyVideoRules as Record<string, unknown>),
+      });
     }
     if (req.body?.features && typeof req.body.features === 'object') {
       state.site.features = {
@@ -5557,6 +5931,10 @@ async function startServer() {
       latestFlagUpdate
     );
 
+    const mergedNotifications = baseState.notifications.filter(
+      (n) => !deletedNotificationIds.has(String(n.id || ''))
+    );
+
     res.json({
       ok: true,
       state: {
@@ -5566,6 +5944,7 @@ async function startServer() {
         posts: mergedPosts,
         stories: mergedStories,
         threads: mergedThreads,
+        notifications: mergedNotifications,
         userFlagOverrides: adminState.userFlags || {},
         deletedUserIds: Array.from(deletedUserIds),
         deletedUserHandles: Array.from(deletedUserHandles),
@@ -5952,7 +6331,9 @@ async function startServer() {
       ? (body.threads as Record<string, unknown>[]).slice(0, 100)
       : [];
     const incomingNotifications = Array.isArray(body.notifications)
-      ? (body.notifications as Record<string, unknown>[]).slice(0, 200)
+      ? (body.notifications as Record<string, unknown>[])
+          .filter((n) => !deletedNotificationIds.has(String(n?.id || '')))
+          .slice(0, 200)
       : [];
 
     const nextState: SharedSocialState = {
@@ -5984,7 +6365,7 @@ async function startServer() {
       ),
       threads: mergeByIdRecords(current.threads, incomingThreads, 150, 'updatedAt'),
       notifications: mergeByIdRecords(
-        current.notifications,
+        current.notifications.filter((n) => !deletedNotificationIds.has(String(n?.id || ''))),
         incomingNotifications,
         250,
         'createdAt'
@@ -6132,6 +6513,7 @@ async function startServer() {
         likes: Array.isArray(post.likes) ? (post.likes as string[]) : [],
         savedBy: Array.isArray(post.savedBy) ? (post.savedBy as string[]) : [],
         comments: Array.isArray(post.comments) ? post.comments : [],
+        views: Array.isArray(post.views) ? (post.views as string[]) : [],
         createdAt: typeof post.createdAt === 'number' ? post.createdAt : now,
       };
       void (async () => {
@@ -6149,6 +6531,48 @@ async function startServer() {
         }
       })();
     }
+  });
+
+  app.post('/api/social/posts/:id/view', express.json({ limit: '16kb' }), (req, res) => {
+    const postId = String(req.params.id || '').trim();
+    const viewerId =
+      typeof req.body?.viewerId === 'string' ? req.body.viewerId.trim().slice(0, 128) : '';
+    if (!postId || !viewerId || !/^[a-zA-Z0-9_-]{1,128}$/.test(postId)) {
+      res.status(400).json({ error: 'Dados de visualização inválidos.' });
+      return;
+    }
+    const current = readSharedSocialState();
+    let viewsCount: number | undefined;
+    const now = Date.now();
+    if (current) {
+      let changed = false;
+      const nextPosts = current.posts.map((p) => {
+        if (String(p.id || '') !== postId) return p;
+        const prevViews = Array.isArray(p.views) ? (p.views as string[]) : [];
+        if (prevViews.includes(viewerId)) {
+          viewsCount = prevViews.length;
+          return p;
+        }
+        changed = true;
+        const nextViews = [...prevViews, viewerId].slice(0, 5000);
+        viewsCount = nextViews.length;
+        return { ...p, views: nextViews };
+      });
+      if (changed) {
+        writeSharedSocialState({
+          ...current,
+          version: (current.version || 0) + 1,
+          updatedAt: now,
+          posts: nextPosts,
+        });
+        supabaseContentCache = null;
+        broadcastRealtimeEvent({ type: 'social_update', scope: 'posts', updatedAt: now });
+      }
+    }
+    res.json({
+      ok: true,
+      viewsCount,
+    });
   });
 
   app.delete('/api/social/posts/:id', (req, res) => {
@@ -6185,6 +6609,22 @@ async function startServer() {
       return;
     }
     const adminState = readAdminState();
+    const storyVideoRules = normalizeStoryVideoRules(adminState.site.storyVideoRules);
+    if (story.mediaType === 'video') {
+      if (!storyVideoRules.allowVideoStories) {
+        res.status(400).json({ error: 'Vídeos nos Stories estão desativados pelo Administrador.' });
+        return;
+      }
+      if (
+        typeof story.durationSec === 'number' &&
+        story.durationSec > storyVideoRules.maxStoryVideoDurationSec
+      ) {
+        res.status(400).json({
+          error: `O vídeo do Story excede o limite de ${storyVideoRules.maxStoryVideoDurationSec}s definido no Painel ADM.`,
+        });
+        return;
+      }
+    }
     const modCheck = moderateSubmission({
       kind: 'story',
       text: [
@@ -6234,6 +6674,11 @@ async function startServer() {
         authorId: String(story.authorId),
         authorUid: typeof story.authorUid === 'string' ? story.authorUid : undefined,
         storyType: (story.storyType === 'text' ? 'text' : 'media') as 'media' | 'text',
+        mediaType: (story.mediaType === 'video' ? 'video' : 'image') as 'image' | 'video',
+        durationSec:
+          typeof story.durationSec === 'number' && Number.isFinite(story.durationSec)
+            ? Math.round(story.durationSec)
+            : undefined,
         templateId: typeof story.templateId === 'string' ? story.templateId : undefined,
         templateBg: typeof story.templateBg === 'string' ? story.templateBg : undefined,
         templateTextColor:
@@ -6278,6 +6723,7 @@ async function startServer() {
         (n) =>
           n &&
           typeof n.id === 'string' &&
+          !deletedNotificationIds.has(n.id) &&
           typeof n.recipientId === 'string' &&
           typeof n.actorId === 'string' &&
           typeof n.type === 'string'
@@ -6299,7 +6745,7 @@ async function startServer() {
     };
     const now = Date.now();
     const nextNotifications = mergeByIdRecords(
-      current.notifications,
+      current.notifications.filter((n) => !deletedNotificationIds.has(String(n.id || ''))),
       validItems,
       250,
       'createdAt'
@@ -6357,6 +6803,49 @@ async function startServer() {
       });
     }
     res.json({ ok: true });
+  });
+
+  app.post('/api/social/notifications/clear', express.json({ limit: '64kb' }), (req, res) => {
+    const rawIds = Array.isArray(req.body?.ids) ? (req.body.ids as unknown[]) : [];
+    const rawRecipients = Array.isArray(req.body?.recipientIds)
+      ? (req.body.recipientIds as unknown[])
+      : [];
+    const idSet = new Set(
+      rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 500)
+    );
+    const recipientSet = new Set(
+      rawRecipients
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .slice(0, 10)
+    );
+    if (idSet.size === 0 && recipientSet.size === 0) {
+      res.json({ ok: true });
+      return;
+    }
+    const current = readSharedSocialState();
+    const removedIds: string[] = Array.from(idSet);
+    if (current) {
+      const nextNotifs = current.notifications.filter((n) => {
+        const nid = String(n.id || '');
+        const rid = String(n.recipientId || '');
+        const shouldRemove = idSet.has(nid) || (recipientSet.size > 0 && recipientSet.has(rid));
+        if (shouldRemove && nid) removedIds.push(nid);
+        return !shouldRemove;
+      });
+      writeSharedSocialState({
+        ...current,
+        version: (current.version || 0) + 1,
+        updatedAt: Date.now(),
+        notifications: nextNotifs,
+      });
+    }
+    for (const rid of removedIds) {
+      if (rid) deletedNotificationIds.add(rid);
+    }
+    const adminState = readAdminState();
+    adminState.deletedNotificationIds = Array.from(deletedNotificationIds).slice(-1500);
+    writeAdminState(adminState);
+    res.json({ ok: true, clearedCount: removedIds.length });
   });
 
   app.get('/api/social/messages', (req, res) => {
@@ -6507,6 +6996,10 @@ async function startServer() {
             : undefined,
         readBy: Array.isArray(message.readBy) ? (message.readBy as string[]) : [senderId],
         seenAt: typeof message.seenAt === 'number' ? message.seenAt : undefined,
+        deletedFor: Array.isArray(message.deletedFor) ? (message.deletedFor as string[]) : undefined,
+        deletedForAll: Boolean(message.deletedForAll),
+        deletedAt: typeof message.deletedAt === 'number' ? message.deletedAt : undefined,
+        deletedBy: typeof message.deletedBy === 'string' ? message.deletedBy : undefined,
         createdAt: typeof message.createdAt === 'number' ? message.createdAt : now,
       };
       void (async () => {
@@ -6711,6 +7204,146 @@ async function startServer() {
       }
     }
   );
+
+  app.post('/api/social/messages/delete', express.json({ limit: '32kb' }), (req, res) => {
+    const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim() : '';
+    const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+    const scope = req.body?.scope === 'everyone' ? 'everyone' : 'me';
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const userEmail =
+      typeof req.body?.userEmail === 'string' ? req.body.userEmail.trim().toLowerCase() : '';
+    if (!threadId || !messageId || !userId) {
+      res.status(400).json({ error: 'Parâmetros de exclusão inválidos.' });
+      return;
+    }
+
+    const now = Date.now();
+    const actorIds = Array.from(new Set([userId, uid].filter(Boolean)));
+    const actorSet = new Set(actorIds);
+    const effectiveAdminEmail = getEffectiveAdminEmail();
+    const isAdminActor =
+      Boolean(userEmail) &&
+      (userEmail === ADMIN_EMAIL.toLowerCase() || userEmail === effectiveAdminEmail);
+
+    const current = readSharedSocialState();
+    let updatedDeletedFor: string[] | undefined;
+    let participantTargets: string[] = [];
+    let forbidden = false;
+
+    if (current) {
+      const nextThreads = current.threads.map((t) => {
+        if (String(t.id || '') !== threadId) return t;
+        participantTargets = Array.isArray(t.participantIds)
+          ? (t.participantIds as string[]).flatMap((pid) => resolveCallRecipientIds(pid))
+          : [];
+        const prevMsgs = Array.isArray(t.messages) ? (t.messages as Record<string, unknown>[]) : [];
+        const nextMsgs: Record<string, unknown>[] = prevMsgs.map((m): Record<string, unknown> => {
+          if (String(m.id || '') !== messageId) return m;
+          const senderId = String(m.senderId || '');
+          const isSender = actorSet.has(senderId);
+          if (scope === 'everyone' && !isSender && !isAdminActor) {
+            forbidden = true;
+            return m;
+          }
+          if (scope === 'everyone') {
+            const cleaned: Record<string, unknown> = {
+              id: m.id,
+              senderId: m.senderId,
+              text: '',
+              readBy: m.readBy,
+              seenAt: m.seenAt,
+              deletedFor: m.deletedFor,
+              deletedForAll: true,
+              deletedAt: now,
+              deletedBy: userId,
+              createdAt: m.createdAt,
+            };
+            updatedDeletedFor = Array.isArray(cleaned.deletedFor)
+              ? (cleaned.deletedFor as string[])
+              : undefined;
+            return cleaned;
+          }
+          const prevDeletedFor = Array.isArray(m.deletedFor) ? (m.deletedFor as string[]) : [];
+          const nextDeletedFor = Array.from(new Set([...prevDeletedFor, ...actorIds]));
+          const nextMsg: Record<string, unknown> = {
+            ...m,
+            deletedFor: nextDeletedFor,
+          };
+          updatedDeletedFor = nextDeletedFor;
+          return nextMsg;
+        });
+
+        if (forbidden) return t;
+        const nextUnread = Array.isArray(t.unreadBy)
+          ? (t.unreadBy as string[]).filter((u) => {
+              const readMap =
+                t.lastReadBy && typeof t.lastReadBy === 'object'
+                  ? (t.lastReadBy as Record<string, number>)
+                  : {};
+              const readAt = Number(readMap[u] || 0);
+              return nextMsgs.some((msg) => {
+                if (msg.deletedForAll) return false;
+                const dFor = Array.isArray(msg.deletedFor) ? (msg.deletedFor as string[]) : [];
+                if (dFor.includes(u)) return false;
+                const sId = String(msg.senderId || '');
+                if (!sId || sId === u) return false;
+                const rBy = Array.isArray(msg.readBy) ? (msg.readBy as string[]) : [];
+                if (rBy.includes(u)) return false;
+                return Number(msg.createdAt || 0) > readAt;
+              });
+            })
+          : [];
+        return {
+          ...t,
+          messages: nextMsgs,
+          unreadBy: nextUnread,
+          updatedAt: scope === 'everyone' ? now : Number(t.updatedAt || now),
+        };
+      });
+
+      if (forbidden) {
+        res.status(403).json({ error: 'Apenas o autor ou o Administrador pode apagar para todos.' });
+        return;
+      }
+
+      writeSharedSocialState({
+        ...current,
+        version: (current.version || 0) + 1,
+        updatedAt: now,
+        threads: nextThreads,
+      });
+    }
+
+    const pushTargets = Array.from(
+      new Set([...(scope === 'everyone' ? participantTargets : actorIds), ...actorIds])
+    );
+    invalidateSbThreadsCacheForIds(pushTargets);
+    sendRealtimeToUserIds(pushTargets, {
+      type: 'chat_message_updated',
+      threadId,
+      messageId,
+      scope,
+      deletedFor: updatedDeletedFor || actorIds,
+      deletedForAll: scope === 'everyone',
+      deletedAt: now,
+      deletedBy: userId,
+    });
+
+    const adminState = readAdminState();
+    const shouldSyncSupabase = Boolean(adminState.supabase.projectUrl);
+    res.json({ ok: true, supabaseSynced: shouldSyncSupabase });
+
+    if (shouldSyncSupabase) {
+      void updateMessageDeletionInSupabase(adminState.supabase, {
+        messageId,
+        scope,
+        deletedFor: updatedDeletedFor || actorIds,
+        deletedBy: userId,
+        deletedAt: now,
+      }).catch(() => {});
+    }
+  });
 
   app.post('/api/social/typing', express.json({ limit: '8kb' }), (req, res) => {
     const fromUserId =

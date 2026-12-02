@@ -20,7 +20,7 @@ export function resolvePlayableMediaUrl(rawUrl?: string): string {
   }
   const configuredBase = getConfiguredS3ApiBaseUrl();
   if (url.startsWith('/')) {
-    if (url.startsWith('/api/media/') && configuredBase) {
+    if ((url.startsWith('/api/media/') || url.startsWith('/cdn/media/')) && configuredBase) {
       return `${configuredBase}${url}`;
     }
     return url;
@@ -28,8 +28,11 @@ export function resolvePlayableMediaUrl(rawUrl?: string): string {
   try {
     const parsed = new URL(url);
     const configuredOrigin = configuredBase ? new URL(configuredBase).origin : '';
+    const isTransientPreviewOrigin =
+      /^ais-(dev|pre)-/i.test(parsed.hostname) || parsed.hostname === 'localhost';
     if (
       parsed.pathname.startsWith('/api/media/') &&
+      isTransientPreviewOrigin &&
       typeof window !== 'undefined' &&
       parsed.origin !== window.location.origin &&
       (!configuredOrigin || parsed.origin !== configuredOrigin)
@@ -51,14 +54,14 @@ export async function diagnoseVideoPlaybackError(
   if (playableSrc.startsWith('blob:')) {
     return 'Este vídeo expirou porque foi salvo apenas na sessão local anterior. Publique novamente para enviá-lo à nuvem.';
   }
-  if (playableSrc.startsWith('/api/media/')) {
+  if (playableSrc.startsWith('/api/media/') || playableSrc.includes('/cdn/media/')) {
     try {
       const res = await fetch(playableSrc, {
         method: 'GET',
         headers: { Range: 'bytes=0-1' },
       });
       if (res.status === 404) {
-        return 'Este vídeo antigo não existe mais no armazenamento temporário do servidor. Publique o Reel novamente ou ative a Amazon S3 no Painel ADM.';
+        return 'Este vídeo antigo não existe mais no armazenamento do servidor/CDN. Publique o Reel novamente ou verifique o bucket S3 no Painel ADM.';
       }
       if (res.status === 503) {
         return 'As credenciais da Amazon AWS S3 não estão configuradas no servidor para reproduzir este vídeo.';
@@ -70,9 +73,28 @@ export async function diagnoseVideoPlaybackError(
   return 'O codec do vídeo não é compatível com este navegador ou o arquivo não pôde ser carregado.';
 }
 
+export interface ShardCloudCdnStatusInfo {
+  enabled: boolean;
+  fallbackOnS3Failure: boolean;
+  cdnBaseUrl?: string;
+  maxStorageGB: number;
+  usedBytes: number;
+  maxBytes: number;
+  remainingBytes: number;
+  usedPercent: number;
+  fileCount: number;
+}
+
+export type CloudStorageProvider =
+  | 'aws-cloudfront'
+  | 'aws-s3'
+  | 'google-cloud-storage'
+  | 'shardcloud-cdn'
+  | 'server-disk';
+
 export interface MediaStatusInfo {
   uploadAvailable: boolean;
-  storageProvider: 'aws-s3' | 'google-cloud-storage' | 'server-disk';
+  storageProvider: 'aws-s3' | 'google-cloud-storage' | 'shardcloud-cdn' | 'server-disk';
   awsCredentialsConfigured: boolean;
   s3Enabled: boolean;
   cloudFrontActive: boolean;
@@ -81,11 +103,13 @@ export interface MediaStatusInfo {
   endpoint?: string | null;
   protocolMode?: 's3-compatible-path-style' | 'aws-virtual-hosted';
   maxVideoSizeMB?: number;
+  shardCloudCdn?: ShardCloudCdnStatusInfo;
 }
 
 export interface MediaUploadResult {
   url: string;
-  storageProvider: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
+  storageProvider: CloudStorageProvider;
+  fallbackFromS3?: boolean;
   fallbackNeeded: false;
 }
 
@@ -300,17 +324,32 @@ async function uploadMediaChunked(
   blob: Blob,
   contentType: string,
   onProgress?: MediaUploadProgressCallback,
-  apiBaseUrl?: string
+  apiBaseUrl?: string,
+  preferCdnFallback?: boolean
 ): Promise<MediaUploadResult | MediaUploadFallback> {
   const baseUrl = normalizeApiBaseUrl(apiBaseUrl) || getConfiguredS3ApiBaseUrl();
-  onProgress?.(2, 'Iniciando envio para o servidor de mídia...', 0, blob.size);
+  onProgress?.(
+    2,
+    preferCdnFallback
+      ? 'Supabase S3 indisponível — iniciando envio no CDN da ShardCloud...'
+      : 'Iniciando envio para o servidor de mídia...',
+    0,
+    blob.size
+  );
 
   let initRes: Response;
   try {
     initRes = await fetch(`${baseUrl}/api/media/upload-init`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contentType, sizeBytes: blob.size }),
+      headers: {
+        'Content-Type': 'application/json',
+        ...(preferCdnFallback ? { 'x-prefer-cdn-fallback': '1' } : {}),
+      },
+      body: JSON.stringify({
+        contentType,
+        sizeBytes: blob.size,
+        preferCdnFallback: Boolean(preferCdnFallback),
+      }),
     });
   } catch {
     return { fallbackNeeded: true };
@@ -377,18 +416,32 @@ async function uploadMediaChunked(
     }
   }
 
-  onProgress?.(95, 'Finalizando e preparando streaming do vídeo...', blob.size, blob.size);
+  onProgress?.(
+    95,
+    preferCdnFallback
+      ? 'Salvando no CDN da ShardCloud...'
+      : 'Finalizando e preparando streaming do vídeo...',
+    blob.size,
+    blob.size
+  );
 
   const completeRes = await fetch(`${baseUrl}/api/media/upload-complete`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ uploadId: initData.uploadId }),
+    headers: {
+      'Content-Type': 'application/json',
+      ...(preferCdnFallback ? { 'x-prefer-cdn-fallback': '1' } : {}),
+    },
+    body: JSON.stringify({
+      uploadId: initData.uploadId,
+      preferCdnFallback: Boolean(preferCdnFallback),
+    }),
   });
 
   const completeData = (await completeRes.json().catch(() => ({}))) as {
     ok?: boolean;
     url?: string;
-    storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
+    storageProvider?: CloudStorageProvider;
+    fallbackFromS3?: boolean;
     error?: string;
   };
   if (!completeRes.ok || !completeData.ok || !completeData.url) {
@@ -401,10 +454,18 @@ async function uploadMediaChunked(
   const finalUrl =
     baseUrl && completeData.url.startsWith('/') ? `${baseUrl}${completeData.url}` : completeData.url;
 
-  onProgress?.(100, 'Upload concluído!', blob.size, blob.size);
+  onProgress?.(
+    100,
+    completeData.storageProvider === 'shardcloud-cdn'
+      ? 'Salvo no CDN da ShardCloud!'
+      : 'Upload concluído!',
+    blob.size,
+    blob.size
+  );
   return {
     url: finalUrl,
-    storageProvider: completeData.storageProvider || 'server-disk',
+    storageProvider: completeData.storageProvider || 'shardcloud-cdn',
+    fallbackFromS3: Boolean(completeData.fallbackFromS3),
     fallbackNeeded: false,
   };
 }
@@ -413,7 +474,7 @@ export async function uploadMediaToCloud(
   blob: Blob,
   fileName?: string,
   onProgress?: MediaUploadProgressCallback,
-  options?: { fastChat?: boolean; apiBaseUrl?: string }
+  options?: { fastChat?: boolean; apiBaseUrl?: string; preferCdnFallback?: boolean }
 ): Promise<MediaUploadResult | MediaUploadFallback> {
   const contentType = inferMediaMimeType(blob, fileName);
   const baseUrl = normalizeApiBaseUrl(options?.apiBaseUrl) || getConfiguredS3ApiBaseUrl();
@@ -421,14 +482,24 @@ export async function uploadMediaToCloud(
   // Videos/files larger than 8 MB use chunked upload to avoid reverse-proxy payload caps
   // while keeping normal chat files/clips fast in a single HTTP request.
   if (blob.size > 8_000_000) {
-    return uploadMediaChunked(blob, contentType, onProgress, baseUrl);
+    return uploadMediaChunked(blob, contentType, onProgress, baseUrl, options?.preferCdnFallback);
   }
 
-  onProgress?.(5, 'Enviando arquivo para o servidor de mídia...', 0, blob.size);
+  onProgress?.(
+    5,
+    options?.preferCdnFallback
+      ? 'Supabase S3 indisponível — salvando no CDN da ShardCloud...'
+      : 'Enviando arquivo para o servidor de mídia...',
+    0,
+    blob.size
+  );
 
   const headers: Record<string, string> = { 'Content-Type': contentType };
   if (options?.fastChat) {
     headers['x-upload-fast'] = '1';
+  }
+  if (options?.preferCdnFallback) {
+    headers['x-prefer-cdn-fallback'] = '1';
   }
 
   let xhrRes: XhrUploadResponse;
@@ -440,7 +511,14 @@ export async function uploadMediaToCloud(
       (loaded, total) => {
         const effectiveTotal = total > 0 ? total : blob.size;
         const pct = Math.min(92, Math.max(8, Math.round((loaded / effectiveTotal) * 92)));
-        onProgress?.(pct, 'Enviando arquivo para o servidor...', loaded, effectiveTotal);
+        onProgress?.(
+          pct,
+          options?.preferCdnFallback
+            ? 'Enviando arquivo para o CDN da ShardCloud...'
+            : 'Enviando arquivo para o servidor...',
+          loaded,
+          effectiveTotal
+        );
       }
     );
   } catch {
@@ -456,7 +534,8 @@ export async function uploadMediaToCloud(
       return JSON.parse(xhrRes.text || '{}') as {
         ok?: boolean;
         url?: string;
-        storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
+        storageProvider?: CloudStorageProvider;
+        fallbackFromS3?: boolean;
         error?: string;
       };
     } catch {
@@ -466,7 +545,7 @@ export async function uploadMediaToCloud(
 
   if (xhrRes.status === 413) {
     if (!data.error) {
-      return uploadMediaChunked(blob, contentType, onProgress, baseUrl);
+      return uploadMediaChunked(blob, contentType, onProgress, baseUrl, options?.preferCdnFallback);
     }
     throw new Error(data.error);
   }
@@ -480,10 +559,16 @@ export async function uploadMediaToCloud(
 
   const finalUrl = baseUrl && data.url.startsWith('/') ? `${baseUrl}${data.url}` : data.url;
 
-  onProgress?.(100, 'Upload concluído!', blob.size, blob.size);
+  onProgress?.(
+    100,
+    data.storageProvider === 'shardcloud-cdn' ? 'Salvo no CDN da ShardCloud!' : 'Upload concluído!',
+    blob.size,
+    blob.size
+  );
   return {
     url: finalUrl,
-    storageProvider: data.storageProvider || 'server-disk',
+    storageProvider: data.storageProvider || 'shardcloud-cdn',
+    fallbackFromS3: Boolean(data.fallbackFromS3),
     fallbackNeeded: false,
   };
 }

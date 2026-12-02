@@ -1,6 +1,7 @@
 import {
   BadgeCheck,
   Clock,
+  Eye,
   Film,
   Heart,
   Layers,
@@ -311,8 +312,26 @@ export function ExploreView() {
                   </span>
                 )}
 
-                {/* Hover stats overlay */}
-                <div className="absolute inset-0 flex items-center justify-center gap-5 bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
+                {/* Mobile stats bar (always visible on touch devices) */}
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center gap-2.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pt-6 pb-1.5 text-[11px] font-semibold text-white tabular-nums sm:hidden">
+                  <span className="flex items-center gap-1">
+                    <Heart className="h-3 w-3 fill-white" />
+                    {formatCompactCount(post.likes.length)}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <MessageCircle className="h-3 w-3 fill-white" />
+                    {formatCompactCount(totalComments)}
+                  </span>
+                  {post.isReel && (
+                    <span className="flex items-center gap-1">
+                      <Eye className="h-3 w-3" />
+                      {formatCompactCount((post.views || []).length)}
+                    </span>
+                  )}
+                </div>
+
+                {/* Desktop hover stats overlay */}
+                <div className="absolute inset-0 hidden items-center justify-center gap-5 bg-black/45 opacity-0 transition-opacity group-hover:opacity-100 sm:flex">
                   <span className="flex items-center gap-1.5 text-sm font-semibold text-white tabular-nums">
                     <Heart className="h-4 w-4 fill-white" />
                     {formatCompactCount(post.likes.length)}
@@ -321,6 +340,12 @@ export function ExploreView() {
                     <MessageCircle className="h-4 w-4 fill-white" />
                     {formatCompactCount(totalComments)}
                   </span>
+                  {post.isReel && (
+                    <span className="flex items-center gap-1.5 text-sm font-semibold text-white tabular-nums">
+                      <Eye className="h-4 w-4" />
+                      {formatCompactCount((post.views || []).length)}
+                    </span>
+                  )}
                 </div>
               </button>
             );

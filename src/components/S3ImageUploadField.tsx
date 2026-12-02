@@ -87,9 +87,10 @@ function formatEndpointLabel(url: string): string {
 
 function getProviderLabel(provider?: S3StorageProvider): string {
   if (provider === 'aws-cloudfront') return 'Amazon S3 + CloudFront';
-  if (provider === 'aws-s3') return 'Amazon S3';
+  if (provider === 'aws-s3') return 'Storage S3';
   if (provider === 'google-cloud-storage') return 'Google Cloud Storage';
-  if (provider === 'server-disk') return 'Servidor de mídia';
+  if (provider === 'shardcloud-cdn') return 'CDN ShardCloud';
+  if (provider === 'server-disk') return 'CDN Hospedagem';
   return 'Prévia local';
 }
 
@@ -146,7 +147,7 @@ export function S3ImageUploadField({
     totalBytes: hookTotalBytes,
   } = useS3Upload({
     apiBaseUrl: resolvedApiBaseUrl || undefined,
-    fallbackToChunkedServer: !resolvedApiBaseUrl,
+    fallbackToChunkedServer: true,
     fallbackToInlineMaxBytes: s3RemoteConfigured ? 0 : 3_500_000,
     onError: (msg) => {
       lastUploadErrorRef.current = msg;
@@ -426,12 +427,16 @@ export function S3ImageUploadField({
         </p>
 
         <p className="mt-2 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-          Endpoint S3:{' '}
+          Armazenamento:{' '}
           <span className="font-mono text-zinc-700 dark:text-zinc-300">
             {formatEndpointLabel(resolvedApiBaseUrl)}
           </span>
           {mediaDeliveryStatus?.storageProvider === 'aws-s3' && mediaDeliveryStatus.bucket
             ? ` · ${mediaDeliveryStatus.bucket}`
+            : ''}
+          {mediaDeliveryStatus?.shardCloudCdn?.enabled &&
+          mediaDeliveryStatus?.shardCloudCdn?.fallbackOnS3Failure
+            ? ` · Fallback CDN ShardCloud (${mediaDeliveryStatus.shardCloudCdn.maxStorageGB} GB)`
             : ''}
         </p>
 

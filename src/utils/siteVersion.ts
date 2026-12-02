@@ -1,4 +1,4 @@
-import type { SiteFeaturesConfig, SiteMeta, VideoRulesConfig } from '../types';
+import type { SiteFeaturesConfig, SiteMeta, StoryVideoRulesConfig, VideoRulesConfig } from '../types';
 import { normalizeContentModeration } from './contentModeration';
 
 export const LUMINA_CURRENT_RELEASE_VERSION = '2.6.0';
@@ -19,6 +19,12 @@ export const DEFAULT_VIDEO_RULES_CONST: VideoRulesConfig = {
   maxVideoSizeMB: 50,
   maxReelDurationSec: 90,
   allowVideoReels: true,
+};
+
+export const DEFAULT_STORY_VIDEO_RULES_CONST: StoryVideoRulesConfig = {
+  maxStoryVideoSizeMB: 35,
+  maxStoryVideoDurationSec: 30,
+  allowVideoStories: true,
 };
 
 export const DEFAULT_SITE_FEATURES_CONST: SiteFeaturesConfig = {
@@ -95,8 +101,29 @@ export function shouldAcceptSiteMeta(
   return Boolean(
     incoming.features ||
       incoming.contentModeration ||
+      incoming.storyVideoRules ||
       incoming.announcementBanner !== undefined
   );
+}
+
+export function normalizeStoryVideoRules(
+  raw?: Partial<StoryVideoRulesConfig> | null
+): StoryVideoRulesConfig {
+  return {
+    maxStoryVideoSizeMB:
+      typeof raw?.maxStoryVideoSizeMB === 'number' && Number.isFinite(raw.maxStoryVideoSizeMB)
+        ? Math.min(250, Math.max(1, Math.round(raw.maxStoryVideoSizeMB)))
+        : DEFAULT_STORY_VIDEO_RULES_CONST.maxStoryVideoSizeMB,
+    maxStoryVideoDurationSec:
+      typeof raw?.maxStoryVideoDurationSec === 'number' &&
+      Number.isFinite(raw.maxStoryVideoDurationSec)
+        ? Math.min(180, Math.max(5, Math.round(raw.maxStoryVideoDurationSec)))
+        : DEFAULT_STORY_VIDEO_RULES_CONST.maxStoryVideoDurationSec,
+    allowVideoStories:
+      typeof raw?.allowVideoStories === 'boolean'
+        ? raw.allowVideoStories
+        : DEFAULT_STORY_VIDEO_RULES_CONST.allowVideoStories,
+  };
 }
 
 export function mergeSiteMetaPreservingFields(
@@ -121,6 +148,11 @@ export function mergeSiteMetaPreservingFields(
             : current.videoRules.allowVideoReels,
       }
     : current.videoRules;
+
+  const baseStoryRules = normalizeStoryVideoRules(current.storyVideoRules);
+  const nextStoryVideoRules = incoming.storyVideoRules
+    ? normalizeStoryVideoRules({ ...baseStoryRules, ...incoming.storyVideoRules })
+    : baseStoryRules;
 
   const nextFeatures: SiteFeaturesConfig = {
     ...DEFAULT_SITE_FEATURES_CONST,
@@ -161,6 +193,7 @@ export function mergeSiteMetaPreservingFields(
         ? incoming.realUsersOnly
         : current.realUsersOnly,
     videoRules: nextVideo,
+    storyVideoRules: nextStoryVideoRules,
     features: nextFeatures,
     contentModeration: nextContentModeration,
     fcmVapidKey:

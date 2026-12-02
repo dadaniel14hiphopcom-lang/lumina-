@@ -42,6 +42,7 @@ import {
   setRuntimePublicSupabaseConfig,
   signupRealUserInSupabaseFromBrowser,
   syncUsersToSupabaseFromBrowser,
+  updateDirectMessageDeletionInSupabaseBrowser,
   updateUserFlagsInSupabaseBrowser,
   updateUserProfileInSupabaseBrowser,
   upsertDirectMessageToSupabaseBrowser,
@@ -51,6 +52,7 @@ import {
 import {
   adminDeleteUserInCloud,
   adminUpdateProfileFlagsInCloud,
+  clearNotificationsInCloud,
   createInviteInCloud,
   createNotificationInCloud,
   createPostInCloud,
@@ -138,10 +140,12 @@ import {
 } from '../utils/contentModeration';
 import {
   compareSemver,
+  DEFAULT_STORY_VIDEO_RULES_CONST,
   LUMINA_260_ANNOUNCEMENT_BANNER,
   LUMINA_260_RELEASE_NOTES,
   LUMINA_CURRENT_RELEASE_VERSION,
   mergeSiteMetaPreservingFields,
+  normalizeStoryVideoRules,
   shouldAcceptSiteMeta,
 } from '../utils/siteVersion';
 import {
@@ -185,6 +189,9 @@ const DELETED_USERS_TOMBSTONE_KEY = 'lumina_deleted_users_v1';
 const THREAD_READ_WATERMARK_KEY = 'lumina_thread_read_v1';
 const NOTIF_READ_IDS_KEY = 'lumina_notif_read_ids_v1';
 const NOTIF_UNREAD_OVERRIDE_KEY = 'lumina_notif_unread_override_v1';
+const NOTIF_CLEARED_IDS_KEY = 'lumina_notif_cleared_ids_v1';
+const NOTIF_CLEARED_BEFORE_KEY = 'lumina_notif_cleared_before_v1';
+const VIEWER_DEVICE_ID_KEY = 'lumina_viewer_device_id_v1';
 const CHAT_PREFS_KEY = 'lumina_chat_prefs_v1';
 const REALTIME_CHANNEL = 'lumina_realtime_sync_v1';
 const PRESENCE_STALE_MS = 120_000;
@@ -393,15 +400,82 @@ function saveUnreadOverrideNotifIds(ids: Set<string>): void {
   }
 }
 
+function loadClearedNotifIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(NOTIF_CLEARED_IDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((v): v is string => typeof v === 'string').slice(-1000));
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return new Set();
+}
+
+function saveClearedNotifIds(ids: Set<string>): void {
+  try {
+    localStorage.setItem(NOTIF_CLEARED_IDS_KEY, JSON.stringify(Array.from(ids).slice(-1000)));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function loadClearedNotifBefore(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(NOTIF_CLEARED_BEFORE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, number>;
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return {};
+}
+
+function saveClearedNotifBefore(map: Record<string, number>): void {
+  try {
+    localStorage.setItem(NOTIF_CLEARED_BEFORE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function getOrCreateViewerDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(VIEWER_DEVICE_ID_KEY);
+    if (existing && existing.trim()) return existing.trim();
+    const created = `anon_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(VIEWER_DEVICE_ID_KEY, created);
+    return created;
+  } catch {
+    return `anon_${Date.now().toString(36)}`;
+  }
+}
+
 function mergeNotificationsSmart(
   localList: NotificationItem[],
   remoteList: NotificationItem[],
   readIds: Set<string>,
-  unreadOverrideIds?: Set<string>
+  unreadOverrideIds?: Set<string>,
+  clearedIds?: Set<string>,
+  clearedBeforeByUser?: Record<string, number>
 ): NotificationItem[] {
+  const isCleared = (item: NotificationItem): boolean => {
+    if (!item?.id) return true;
+    if (clearedIds?.has(item.id)) return true;
+    const cutoff = clearedBeforeByUser?.[item.recipientId] || 0;
+    if (cutoff > 0 && item.createdAt <= cutoff) return true;
+    return false;
+  };
   const map = new Map<string, NotificationItem>();
   for (const item of localList) {
-    if (!item?.id) continue;
+    if (isCleared(item)) continue;
     if (unreadOverrideIds?.has(item.id)) {
       map.set(item.id, { ...item, read: false });
     } else {
@@ -409,7 +483,7 @@ function mergeNotificationsSmart(
     }
   }
   for (const item of remoteList) {
-    if (!item?.id) continue;
+    if (isCleared(item)) continue;
     const prev = map.get(item.id);
     const forcedUnread = Boolean(unreadOverrideIds?.has(item.id));
     const isRead = forcedUnread
@@ -617,6 +691,7 @@ const DEFAULT_SITE_META: SiteMeta = {
   maintenanceMode: false,
   realUsersOnly: true,
   videoRules: DEFAULT_VIDEO_RULES,
+  storyVideoRules: { ...DEFAULT_STORY_VIDEO_RULES_CONST },
   features: DEFAULT_SITE_FEATURES,
   contentModeration: { ...DEFAULT_CONTENT_MODERATION },
   fcmVapidKey: '',
@@ -714,6 +789,14 @@ function loadInitialState(): PersistedState {
   const cachedRealUsers = readCachedProfilesSync().filter(
     (u) => !isUserTombstoned(u, tombstones)
   );
+  const clearedNotifIds = loadClearedNotifIds();
+  const clearedNotifBefore = loadClearedNotifBefore();
+  const isNotifClearedInitial = (n: NotificationItem): boolean => {
+    if (!n?.id) return true;
+    if (clearedNotifIds.has(n.id)) return true;
+    const cutoff = clearedNotifBefore[n.recipientId] || 0;
+    return cutoff > 0 && n.createdAt <= cutoff;
+  };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -757,6 +840,9 @@ function loadInitialState(): PersistedState {
                   !(s.authorUid && deletedIdSet.has(s.authorUid))
               )
             : SEED_STORIES,
+          notifications: Array.isArray(parsed.notifications)
+            ? parsed.notifications.filter((n) => !isNotifClearedInitial(n))
+            : SEED_NOTIFICATIONS.filter((n) => !isNotifClearedInitial(n)),
         };
       }
     }
@@ -773,7 +859,7 @@ function loadInitialState(): PersistedState {
     posts: SEED_POSTS,
     stories: SEED_STORIES,
     threads: SEED_THREADS,
-    notifications: SEED_NOTIFICATIONS,
+    notifications: SEED_NOTIFICATIONS.filter((n) => !isNotifClearedInitial(n)),
     recentSearches: ['arquitetura', 'clara.lentes', '35mm'],
     theme: 'light',
   };
@@ -949,8 +1035,13 @@ interface SocialContextValue {
     parentCommentId?: string,
     replyTarget?: { userId?: string; username?: string }
   ) => boolean;
+  editComment: (postId: string, commentId: string, text: string) => boolean;
+  deleteComment: (postId: string, commentId: string) => void;
+  editReply: (postId: string, commentId: string, replyId: string, text: string) => boolean;
+  deleteReply: (postId: string, commentId: string, replyId: string) => void;
   toggleLikeComment: (postId: string, commentId: string) => void;
   deletePost: (postId: string) => void;
+  recordReelView: (postId: string) => void;
 
   publishPost: (payload: {
     mediaUrls: string[];
@@ -973,6 +1064,8 @@ interface SocialContextValue {
 
   publishStory: (payload: {
     mediaUrl: string;
+    mediaType?: 'image' | 'video';
+    durationSec?: number;
     caption?: string;
     location?: string;
     storyType?: 'media' | 'text';
@@ -1012,6 +1105,7 @@ interface SocialContextValue {
   retrySendMessage: (threadId: string, messageId: string) => void;
   markThreadRead: (threadId: string) => void;
   reactToMessage: (threadId: string, messageId: string, emoji: string) => void;
+  deleteMessage: (threadId: string, messageId: string, scope: 'me' | 'everyone') => void;
   typingByUserId: Record<string, number>;
   setTypingStatus: (recipientId: string, isTyping: boolean, threadId?: string) => void;
 
@@ -1045,6 +1139,7 @@ interface SocialContextValue {
 
   markNotificationsRead: () => void;
   toggleNotificationRead: (notifId: string, forceRead?: boolean) => void;
+  clearNotifications: () => void;
   notificationSoundEnabled: boolean;
   toggleNotificationSound: () => void;
   testNotificationSound: () => void;
@@ -1252,10 +1347,15 @@ function mergeThreadsSmart(
     const mergedReadBy = Array.from(
       new Set([...(base.readBy || []), ...(inc.readBy || [])])
     );
-    const mergedReactions =
-      base.reactions || inc.reactions
-        ? { ...(base.reactions || {}), ...(inc.reactions || {}) }
-        : undefined;
+    const mergedDeletedFor = Array.from(
+      new Set([...(base.deletedFor || []), ...(inc.deletedFor || [])])
+    );
+    const deletedForAll = Boolean(base.deletedForAll || inc.deletedForAll);
+    const mergedReactions = deletedForAll
+      ? undefined
+      : base.reactions || inc.reactions
+      ? { ...(base.reactions || {}), ...(inc.reactions || {}) }
+      : undefined;
     const mergedSeenAt =
       typeof base.seenAt === 'number' || typeof inc.seenAt === 'number'
         ? Math.max(base.seenAt || 0, inc.seenAt || 0)
@@ -1266,17 +1366,40 @@ function mergeThreadsSmart(
           ? 'sent'
           : inc.deliveryStatus
         : 'sent';
-    return {
+    const nextMsg: DirectThread['messages'][number] = {
       ...base,
       ...inc,
       deliveryStatus: resolvedStatus,
       readBy: mergedReadBy.length > 0 ? mergedReadBy : undefined,
+      deletedFor: mergedDeletedFor.length > 0 ? mergedDeletedFor : undefined,
       reactions:
         mergedReactions && Object.keys(mergedReactions).length > 0
           ? mergedReactions
           : undefined,
       seenAt: mergedSeenAt,
     };
+    if (deletedForAll) {
+      nextMsg.deletedForAll = true;
+      nextMsg.deletedAt = inc.deletedAt || base.deletedAt || Date.now();
+      nextMsg.deletedBy = inc.deletedBy || base.deletedBy;
+      nextMsg.text = '';
+      delete nextMsg.sharedPostId;
+      delete nextMsg.storyReplyUrl;
+      delete nextMsg.audioUrl;
+      delete nextMsg.audioDurationSec;
+      delete nextMsg.videoUrl;
+      delete nextMsg.videoName;
+      delete nextMsg.fileUrl;
+      delete nextMsg.fileName;
+      delete nextMsg.fileMime;
+      delete nextMsg.fileSize;
+      delete nextMsg.replyToId;
+      delete nextMsg.replyToSenderId;
+      delete nextMsg.replyToText;
+      delete nextMsg.reaction;
+      delete nextMsg.reactions;
+    }
+    return nextMsg;
   };
 
   const map = new Map<string, DirectThread>();
@@ -1295,6 +1418,8 @@ function mergeThreadsSmart(
         const readTs = mergedLastRead[uid] || (myIdSet.has(uid) ? wm : 0);
         return rt.messages.some(
           (m) =>
+            !m.deletedForAll &&
+            !(m.deletedFor || []).includes(uid) &&
             m.senderId !== uid &&
             !(m.readBy || []).includes(uid) &&
             m.createdAt > readTs
@@ -1332,6 +1457,8 @@ function mergeThreadsSmart(
         const readTs = mergedLastRead[uid] || (myIdSet.has(uid) ? wm : 0);
         const matchIds = myIdSet.has(uid) ? myIdSet : new Set([uid]);
         return mergedMessages.some((m) => {
+          if (m.deletedForAll) return false;
+          if ((m.deletedFor || []).some((dId) => matchIds.has(dId))) return false;
           if (matchIds.has(m.senderId)) return false;
           const isReadInMsg = (m.readBy || []).some((rId) => matchIds.has(rId));
           if (isReadInMsg) return false;
@@ -1514,6 +1641,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const threadReadWatermarkRef = useRef<Record<string, number>>(loadThreadReadWatermarks());
   const readNotifIdsRef = useRef<Set<string>>(loadReadNotifIds());
   const unreadOverrideNotifIdsRef = useRef<Set<string>>(loadUnreadOverrideNotifIds());
+  const clearedNotifIdsRef = useRef<Set<string>>(loadClearedNotifIds());
+  const clearedNotifBeforeRef = useRef<Record<string, number>>(loadClearedNotifBefore());
+  const recordedReelViewsRef = useRef<Set<string>>(new Set());
   const [notificationSoundEnabled, setNotificationSoundEnabledState] = useState<boolean>(() =>
     isNotificationSoundEnabled()
   );
@@ -1683,6 +1813,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 realUsersOnly: nextMeta.realUsersOnly,
                 updatedAt: nextMeta.updatedAt,
                 videoRules: nextMeta.videoRules,
+                storyVideoRules: nextMeta.storyVideoRules,
                 features: nextMeta.features,
                 contentModeration: nextMeta.contentModeration,
               },
@@ -1727,6 +1858,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             maintenanceMode: Boolean(data.maintenanceMode),
             realUsersOnly: Boolean(data.realUsersOnly),
             videoRules: normalizeVideoRules(data.videoRules),
+            storyVideoRules: normalizeStoryVideoRules(data.storyVideoRules),
             features: normalizeSiteFeatures(data.features),
             contentModeration: normalizeContentModeration(data.contentModeration),
             fcmVapidKey: typeof data.fcmVapidKey === 'string' ? data.fcmVapidKey : '',
@@ -1784,6 +1916,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 videoRules: parsed.site.videoRules
                   ? normalizeVideoRules(parsed.site.videoRules)
                   : cur.videoRules,
+                storyVideoRules: parsed.site.storyVideoRules
+                  ? normalizeStoryVideoRules(parsed.site.storyVideoRules)
+                  : cur.storyVideoRules,
                 features: parsed.site.features
                   ? normalizeSiteFeatures(parsed.site.features)
                   : cur.features,
@@ -1989,11 +2124,32 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
   }, [selectedPostId, activeNav, viewingProfileId, pendingProfileSlug, state.posts, state.users, serverSyncAvailable]);
 
-  // Helper to merge remote records cleanly by ID without losing local seed fallback
+  // Helper to merge remote records cleanly by ID without losing local seed fallback or views
   const mergeRecordsById = <T extends { id: string }>(localList: T[], remoteList: T[]): T[] => {
     const map = new Map<string, T>();
     for (const item of localList) map.set(item.id, item);
-    for (const item of remoteList) map.set(item.id, item);
+    for (const item of remoteList) {
+      const prev = map.get(item.id);
+      if (
+        prev &&
+        ('views' in (prev as Record<string, unknown>) ||
+          'views' in (item as Record<string, unknown>))
+      ) {
+        const prevViews = Array.isArray((prev as unknown as Post).views)
+          ? ((prev as unknown as Post).views as string[])
+          : [];
+        const incViews = Array.isArray((item as unknown as Post).views)
+          ? ((item as unknown as Post).views as string[])
+          : [];
+        const mergedViews = Array.from(new Set([...prevViews, ...incViews]));
+        map.set(item.id, {
+          ...item,
+          ...(mergedViews.length > 0 ? { views: mergedViews } : {}),
+        });
+      } else {
+        map.set(item.id, item);
+      }
+    }
     return Array.from(map.values());
   };
 
@@ -2293,7 +2449,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
               prev.notifications,
               cloudNotifs,
               readNotifIdsRef.current,
-              unreadOverrideNotifIdsRef.current
+              unreadOverrideNotifIdsRef.current,
+              clearedNotifIdsRef.current,
+              clearedNotifBeforeRef.current
             ),
           }));
         },
@@ -2427,7 +2585,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                     prev.notifications,
                     remote.notifications,
                     readNotifIdsRef.current,
-                    unreadOverrideNotifIdsRef.current
+                    unreadOverrideNotifIdsRef.current,
+                    clearedNotifIdsRef.current,
+                    clearedNotifBeforeRef.current
                   )
                 : prev.notifications,
             };
@@ -2962,7 +3122,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                           prev.notifications,
                           remote.notifications,
                           readNotifIdsRef.current,
-                          unreadOverrideNotifIdsRef.current
+                          unreadOverrideNotifIdsRef.current,
+                          clearedNotifIdsRef.current,
+                          clearedNotifBeforeRef.current
                         )
                       : prev.notifications,
                   };
@@ -3101,7 +3263,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 (acc, m) => acc + Object.keys(m.reactions || {}).length + (m.reaction ? 1 : 0),
                 0
               );
-              return `${t.id}:${t.messages.length}:${t.unreadBy.join(',')}:${lastReadLen}:${statusSig}:${reactCount}`;
+                const deletedSig = t.messages.reduce(
+                  (acc, m) => acc + (m.deletedForAll ? 1 : 0) + (m.deletedFor?.length || 0),
+                  0
+                );
+              return `${t.id}:${t.messages.length}:${t.unreadBy.join(',')}:${lastReadLen}:${statusSig}:${reactCount}:${deletedSig}`;
             })
             .join('|');
         if (sig(merged) === sig(prev.threads)) {
@@ -3279,6 +3445,37 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           }
         } else if (event.type === 'chat_read') {
           void pullMessagesNowRef.current?.();
+        } else if (event.type === 'chat_message_updated' && event.threadId && event.messageId) {
+          skipNextServerPushRef.current = true;
+          skipNextStateBroadcastRef.current = true;
+          setState((prev) => ({
+            ...prev,
+            threads: prev.threads.map((t) => {
+              if (t.id !== event.threadId) return t;
+              const nextMessages = t.messages.map((m) => {
+                if (m.id !== event.messageId) return m;
+                if (event.scope === 'everyone' || event.deletedForAll) {
+                  return {
+                    id: m.id,
+                    senderId: m.senderId,
+                    text: '',
+                    readBy: m.readBy,
+                    seenAt: m.seenAt,
+                    deletedFor: m.deletedFor,
+                    deletedForAll: true,
+                    deletedAt: event.deletedAt || Date.now(),
+                    deletedBy: event.deletedBy,
+                    createdAt: m.createdAt,
+                  };
+                }
+                const nextDeletedFor = Array.from(
+                  new Set([...(m.deletedFor || []), ...(event.deletedFor || [])])
+                );
+                return { ...m, deletedFor: nextDeletedFor };
+              });
+              return { ...t, messages: nextMessages };
+            }),
+          }));
         } else if (event.type === 'notification_new' && Array.isArray(event.notifications)) {
           if (event.notifications.length > 0) {
             notifySoundForFreshItems(event.notifications);
@@ -3290,7 +3487,9 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
                 prev.notifications,
                 event.notifications,
                 readNotifIdsRef.current,
-                unreadOverrideNotifIdsRef.current
+                unreadOverrideNotifIdsRef.current,
+                clearedNotifIdsRef.current,
+                clearedNotifBeforeRef.current
               ),
             }));
           }
@@ -6065,6 +6264,163 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     return true;
   };
 
+  const editComment = (postId: string, commentId: string, text: string): boolean => {
+    if (!requireAuthForAction()) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+
+    const modCheck = moderateSubmission({
+      kind: 'comment',
+      text: trimmed,
+      config: siteMetaRef.current.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      showToast(modCheck.reason || 'Comentário bloqueado pelas regras de moderação.');
+      return false;
+    }
+
+    const targetPost = state.posts.find((p) => p.id === postId);
+    const targetComment = targetPost?.comments.find((c) => c.id === commentId);
+    if (!targetPost || !targetComment) return false;
+    const isAuthor =
+      targetComment.userId === currentUser.id ||
+      (Boolean(currentUser.uid) && targetComment.userId === currentUser.uid);
+    if (!isAuthor) return false;
+
+    const now = Date.now();
+    const nextComments = targetPost.comments.map((c) =>
+      c.id === commentId ? { ...c, text: trimmed, editedAt: now } : c
+    );
+    const updatedPost = { ...targetPost, comments: nextComments };
+
+    setState((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) => (p.id === postId ? updatedPost : p)),
+    }));
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    }
+    void persistPostRemote(updatedPost);
+    showToast('Comentário atualizado');
+    return true;
+  };
+
+  const deleteComment = (postId: string, commentId: string) => {
+    if (!requireAuthForAction()) return;
+    const targetPost = state.posts.find((p) => p.id === postId);
+    const targetComment = targetPost?.comments.find((c) => c.id === commentId);
+    if (!targetPost || !targetComment) return;
+
+    const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
+    const isAdminActor =
+      isExclusiveAdminUser(auth.currentUser) ||
+      (currentUser.email || '').trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+    const canDelete =
+      myIds.has(targetComment.userId) || myIds.has(targetPost.authorId) || isAdminActor;
+    if (!canDelete) return;
+
+    const nextComments = targetPost.comments.filter((c) => c.id !== commentId);
+    const updatedPost = { ...targetPost, comments: nextComments };
+
+    setState((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) => (p.id === postId ? updatedPost : p)),
+    }));
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    }
+    void persistPostRemote(updatedPost);
+    showToast('Comentário excluído');
+  };
+
+  const editReply = (
+    postId: string,
+    commentId: string,
+    replyId: string,
+    text: string
+  ): boolean => {
+    if (!requireAuthForAction()) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+
+    const modCheck = moderateSubmission({
+      kind: 'comment',
+      text: trimmed,
+      config: siteMetaRef.current.contentModeration,
+    });
+    if (!modCheck.allowed) {
+      showToast(modCheck.reason || 'Resposta bloqueada pelas regras de moderação.');
+      return false;
+    }
+
+    const targetPost = state.posts.find((p) => p.id === postId);
+    const parentComment = targetPost?.comments.find((c) => c.id === commentId);
+    const targetReply = parentComment?.replies.find((r) => r.id === replyId);
+    if (!targetPost || !parentComment || !targetReply) return false;
+
+    const isAuthor =
+      targetReply.userId === currentUser.id ||
+      (Boolean(currentUser.uid) && targetReply.userId === currentUser.uid);
+    if (!isAuthor) return false;
+
+    const now = Date.now();
+    const nextComments = targetPost.comments.map((c) =>
+      c.id === commentId
+        ? {
+            ...c,
+            replies: c.replies.map((r) =>
+              r.id === replyId ? { ...r, text: trimmed, editedAt: now } : r
+            ),
+          }
+        : c
+    );
+    const updatedPost = { ...targetPost, comments: nextComments };
+
+    setState((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) => (p.id === postId ? updatedPost : p)),
+    }));
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    }
+    void persistPostRemote(updatedPost);
+    showToast('Resposta atualizada');
+    return true;
+  };
+
+  const deleteReply = (postId: string, commentId: string, replyId: string) => {
+    if (!requireAuthForAction()) return;
+    const targetPost = state.posts.find((p) => p.id === postId);
+    const parentComment = targetPost?.comments.find((c) => c.id === commentId);
+    const targetReply = parentComment?.replies.find((r) => r.id === replyId);
+    if (!targetPost || !parentComment || !targetReply) return;
+
+    const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
+    const isAdminActor =
+      isExclusiveAdminUser(auth.currentUser) ||
+      (currentUser.email || '').trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+    const canDelete =
+      myIds.has(targetReply.userId) || myIds.has(targetPost.authorId) || isAdminActor;
+    if (!canDelete) return;
+
+    const nextComments = targetPost.comments.map((c) =>
+      c.id === commentId
+        ? { ...c, replies: c.replies.filter((r) => r.id !== replyId) }
+        : c
+    );
+    const updatedPost = { ...targetPost, comments: nextComments };
+
+    setState((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) => (p.id === postId ? updatedPost : p)),
+    }));
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    }
+    void persistPostRemote(updatedPost);
+    showToast('Resposta excluída');
+  };
+
   const toggleLikeComment = (postId: string, commentId: string) => {
     if (!requireAuthForAction()) return;
     const targetPost = state.posts.find((p) => p.id === postId);
@@ -6105,6 +6461,39 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
     persistDeletePostRemote(postId);
     showToast('Publicação removida');
+  };
+
+  const recordReelView = (postId: string) => {
+    const targetPost = state.posts.find((p) => p.id === postId);
+    if (!targetPost) return;
+    const viewerId =
+      state.isAuthenticated && !currentUser.isDemoSeed
+        ? currentUser.id
+        : getOrCreateViewerDeviceId();
+    const dedupeKey = `${postId}:${viewerId}`;
+    if (recordedReelViewsRef.current.has(dedupeKey)) return;
+    recordedReelViewsRef.current.add(dedupeKey);
+
+    const prevViews = Array.isArray(targetPost.views) ? targetPost.views : [];
+    if (prevViews.includes(viewerId)) return;
+
+    const nextViews = [...prevViews, viewerId].slice(0, 5000);
+    const updatedPost: Post = { ...targetPost, views: nextViews };
+
+    skipNextServerPushRef.current = true;
+    setState((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) => (p.id === postId ? updatedPost : p)),
+    }));
+
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void updatePostInteractionInCloud(updatedPost).catch(() => {});
+    }
+    void fetch(`/api/social/posts/${encodeURIComponent(postId)}/view`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ viewerId }),
+    }).catch(() => {});
   };
 
   const publishPost = (payload: {
@@ -6189,6 +6578,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       likes: [],
       savedBy: [],
       comments: [],
+      views: [],
       createdAt: now,
     };
 
@@ -6264,6 +6654,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const publishStory = (payload: {
     mediaUrl: string;
+    mediaType?: 'image' | 'video';
+    durationSec?: number;
     caption?: string;
     location?: string;
     storyType?: 'media' | 'text';
@@ -6279,6 +6671,24 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       showToast('Conta restrita pela administração — Story bloqueado');
       return false;
     }
+    const isTextStory = payload.storyType === 'text' || !payload.mediaUrl;
+    const isVideoStory = !isTextStory && payload.mediaType === 'video';
+    if (isVideoStory) {
+      const rules = normalizeStoryVideoRules(siteMetaRef.current.storyVideoRules);
+      if (!rules.allowVideoStories) {
+        showToast('Vídeos nos Stories estão desativados pelo Administrador.');
+        return false;
+      }
+      if (
+        typeof payload.durationSec === 'number' &&
+        payload.durationSec > rules.maxStoryVideoDurationSec
+      ) {
+        showToast(
+          `O vídeo do Story excede o máximo de ${rules.maxStoryVideoDurationSec}s definido no Painel ADM.`
+        );
+        return false;
+      }
+    }
     const modCheck = moderateSubmission({
       kind: 'story',
       text: [payload.caption, payload.location, payload.musicTitle].filter(Boolean).join(' '),
@@ -6291,13 +6701,20 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
 
-    const isTextStory = payload.storyType === 'text' || !payload.mediaUrl;
     const isCovered = Boolean(modCheck.covered || payload.sensitiveContent);
     const newStory: StoryItem = {
       id: `story_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       authorId: currentUser.id,
       authorUid: currentUser.uid || auth.currentUser?.uid,
       storyType: isTextStory ? 'text' : 'media',
+      ...(!isTextStory
+        ? {
+            mediaType: payload.mediaType === 'video' ? 'video' : 'image',
+            ...(typeof payload.durationSec === 'number' && Number.isFinite(payload.durationSec)
+              ? { durationSec: Math.round(payload.durationSec) }
+              : {}),
+          }
+        : {}),
       templateId: payload.templateId,
       templateBg: payload.templateBg,
       templateTextColor: payload.templateTextColor,
@@ -7036,6 +7453,133 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         .filter(Boolean);
       void upsertThreadInCloud(
         updatedThread,
+        [auth.currentUser.uid, ...participantUids],
+        auth.currentUser
+      ).catch(() => {});
+    }
+  };
+
+  const deleteMessage = (threadId: string, messageId: string, scope: 'me' | 'everyone') => {
+    if (!requireAuthForAction()) return;
+    const targetThread = state.threads.find((t) => t.id === threadId);
+    const targetMsg = targetThread?.messages.find((m) => m.id === messageId);
+    if (!targetThread || !targetMsg) return;
+
+    const myIds = Array.from(new Set([currentUser.id, currentUser.uid || ''].filter(Boolean)));
+    const myIdSet = new Set(myIds);
+    const isSender = myIdSet.has(targetMsg.senderId);
+    const isAdminActor =
+      isExclusiveAdminUser(auth.currentUser) ||
+      (currentUser.email || '').trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+    if (scope === 'everyone' && !isSender && !isAdminActor) {
+      showToast('Apenas o autor ou o Administrador pode excluir para todos.');
+      return;
+    }
+
+    const now = Date.now();
+    let updatedDeletedFor: string[] = [];
+
+    const updatedMessages = targetThread.messages.map((m) => {
+      if (m.id !== messageId) return m;
+      if (scope === 'everyone') {
+        return {
+          id: m.id,
+          senderId: m.senderId,
+          text: '',
+          readBy: m.readBy,
+          seenAt: m.seenAt,
+          deletedFor: m.deletedFor,
+          deletedForAll: true,
+          deletedAt: now,
+          deletedBy: currentUser.id,
+          createdAt: m.createdAt,
+        };
+      }
+      updatedDeletedFor = Array.from(new Set([...(m.deletedFor || []), ...myIds]));
+      return {
+        ...m,
+        deletedFor: updatedDeletedFor,
+      };
+    });
+
+    const nextUnread = (targetThread.unreadBy || []).filter((uid) => {
+      const readTs = targetThread.lastReadBy?.[uid] || 0;
+      const matchIds = myIdSet.has(uid) ? myIdSet : new Set([uid]);
+      return updatedMessages.some((m) => {
+        if (m.deletedForAll) return false;
+        if ((m.deletedFor || []).some((dId) => matchIds.has(dId))) return false;
+        if (matchIds.has(m.senderId)) return false;
+        const isReadInMsg = (m.readBy || []).some((rId) => matchIds.has(rId));
+        if (isReadInMsg) return false;
+        return m.createdAt > readTs;
+      });
+    });
+
+    const updatedThread: DirectThread = {
+      ...targetThread,
+      messages: updatedMessages,
+      unreadBy: nextUnread,
+      updatedAt: scope === 'everyone' ? now : targetThread.updatedAt,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) => (t.id === threadId ? updatedThread : t)),
+    }));
+
+    showToast(
+      scope === 'everyone' ? 'Mensagem excluída para todos' : 'Mensagem excluída para você'
+    );
+
+    if (!currentUser.isDemoSeed) {
+      void (async () => {
+        let serverSbSynced = false;
+        try {
+          const res = await fetch('/api/social/messages/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              threadId,
+              messageId,
+              scope,
+              userId: currentUser.id,
+              uid: currentUser.uid,
+              userEmail: currentUser.email,
+            }),
+          });
+          if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+            const data = (await res.json()) as { supabaseSynced?: boolean };
+            serverSbSynced = Boolean(data.supabaseSynced);
+          }
+        } catch {
+          // Static hosting fallback
+        }
+        if (!serverSbSynced) {
+          const sbConfig = getBrowserSupabaseConfig();
+          if (sbConfig.anonKey) {
+            await updateDirectMessageDeletionInSupabaseBrowser(sbConfig, {
+              messageId,
+              scope,
+              deletedFor: updatedDeletedFor,
+              deletedBy: currentUser.id,
+              deletedAt: now,
+            }).catch(() => false);
+          }
+        }
+      })();
+    }
+
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      const cleanThread: DirectThread = {
+        ...updatedThread,
+        messages: updatedThread.messages.map((m) => stripTransientMessageFields(m)),
+      };
+      const participantUids = updatedThread.participantIds
+        .map((pid) => getUserById(pid)?.uid || '')
+        .filter(Boolean);
+      void upsertThreadInCloud(
+        cleanThread,
         [auth.currentUser.uid, ...participantUids],
         auth.currentUser
       ).catch(() => {});
@@ -7916,6 +8460,43 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: [notifId], read: nextRead }),
     }).catch(() => {});
+  };
+
+  const clearNotifications = () => {
+    const myIds = Array.from(new Set([currentUser.id, currentUser.uid || ''].filter(Boolean)));
+    const myIdSet = new Set(myIds);
+    const toRemove = state.notifications.filter((n) => myIdSet.has(n.recipientId));
+    const removedIds = toRemove.map((n) => n.id);
+    const now = Date.now();
+
+    for (const id of removedIds) {
+      clearedNotifIdsRef.current.add(id);
+      readNotifIdsRef.current.delete(id);
+      unreadOverrideNotifIdsRef.current.delete(id);
+    }
+    for (const uidVal of myIds) {
+      clearedNotifBeforeRef.current[uidVal] = now;
+    }
+    saveClearedNotifIds(clearedNotifIdsRef.current);
+    saveClearedNotifBefore(clearedNotifBeforeRef.current);
+    saveReadNotifIds(readNotifIdsRef.current);
+    saveUnreadOverrideNotifIds(unreadOverrideNotifIdsRef.current);
+
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.filter((n) => !myIdSet.has(n.recipientId)),
+    }));
+
+    if (auth.currentUser && auth.currentUser.emailVerified) {
+      void clearNotificationsInCloud(removedIds, auth.currentUser).catch(() => {});
+    }
+    void fetch('/api/social/notifications/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: removedIds, recipientIds: myIds }),
+    }).catch(() => {});
+
+    showToast('Notificações limpas');
   };
 
   const toggleNotificationSound = () => {
@@ -8801,8 +9382,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         pendingLikePostIds,
         toggleSavePost,
         addComment,
+        editComment,
+        deleteComment,
+        editReply,
+        deleteReply,
         toggleLikeComment,
         deletePost,
+        recordReelView,
         publishPost,
         publishStory,
         markStoryViewed,
@@ -8811,6 +9397,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         retrySendMessage,
         markThreadRead,
         reactToMessage,
+        deleteMessage,
         typingByUserId,
         setTypingStatus,
         blockedUserIds,
@@ -8839,6 +9426,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toggleMinimizeCall,
         markNotificationsRead,
         toggleNotificationRead,
+        clearNotifications,
         notificationSoundEnabled,
         toggleNotificationSound,
         testNotificationSound,

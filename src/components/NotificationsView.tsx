@@ -1,4 +1,4 @@
-import { Bell, BellOff, BellRing, Check, CheckCheck, Send, Volume2, VolumeX } from 'lucide-react';
+import { Bell, BellOff, BellRing, Check, CheckCheck, Send, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { formatRelativeTime } from '../utils/time';
@@ -17,6 +17,7 @@ export function NotificationsView() {
     openProfile,
     markNotificationsRead,
     toggleNotificationRead,
+    clearNotifications,
     notificationSoundEnabled,
     toggleNotificationSound,
     testNotificationSound,
@@ -28,6 +29,7 @@ export function NotificationsView() {
     sendTestWebPush,
   } = useSocial();
   const [testingPush, setTestingPush] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
 
@@ -98,15 +100,49 @@ export function NotificationsView() {
           )}
 
           {myNotifs.length > 0 && (
-            <button
-              type="button"
-              disabled={!hasUnread}
-              onClick={markNotificationsRead}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-            >
-              <CheckCheck className="h-3.5 w-3.5" />
-              <span>Marcar todas como lidas</span>
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={!hasUnread}
+                onClick={markNotificationsRead}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                <span>Marcar todas como lidas</span>
+              </button>
+
+              {confirmClear ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearNotifications();
+                      setConfirmClear(false);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-rose-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Confirmar limpeza</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(false)}
+                    className="inline-flex h-9 items-center rounded-lg border border-zinc-200 px-2.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Limpar notificações</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

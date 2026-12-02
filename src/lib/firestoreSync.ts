@@ -32,6 +32,8 @@ import {
   UserProfile,
 } from '../types';
 import { normalizeContentModeration } from '../utils/contentModeration';
+import { normalizeStoryVideoRules } from '../utils/siteVersion';
+import { sanitizeTextPostStyle, VALID_TEXT_POST_STYLES } from '../utils/storyTemplates';
 
 function toValidFirestoreId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -489,13 +491,9 @@ function mapDocToPost(idFallback: string, data: Record<string, unknown>): Post {
       ? 'text'
       : 'media';
   const textStyle =
-    data.textStyle === 'clean' ||
-    data.textStyle === 'warm' ||
-    data.textStyle === 'slate' ||
-    data.textStyle === 'rose' ||
-    data.textStyle === 'emerald' ||
-    data.textStyle === 'sky'
-      ? data.textStyle
+    typeof data.textStyle === 'string' &&
+    VALID_TEXT_POST_STYLES.has(data.textStyle as NonNullable<Post['textStyle']>)
+      ? sanitizeTextPostStyle(data.textStyle)
       : undefined;
   return {
     id: String(data.id || idFallback),
@@ -515,6 +513,7 @@ function mapDocToPost(idFallback: string, data: Record<string, unknown>): Post {
     likes: Array.isArray(data.likes) ? (data.likes as string[]) : [],
     savedBy: Array.isArray(data.savedBy) ? (data.savedBy as string[]) : [],
     comments: Array.isArray(data.comments) ? (data.comments as Post['comments']) : [],
+    views: Array.isArray(data.views) ? (data.views as string[]) : [],
     createdAt:
       typeof data.createdAtMs === 'number'
         ? data.createdAtMs
@@ -523,11 +522,21 @@ function mapDocToPost(idFallback: string, data: Record<string, unknown>): Post {
 }
 
 function mapDocToStory(idFallback: string, data: Record<string, unknown>): StoryItem {
+  const mediaUrl = String(data.mediaUrl || '');
+  const inferredVideo =
+    data.mediaType === 'video' ||
+    /\.(mp4|webm|mov|m4v|ogv)(\?|$)/i.test(mediaUrl) ||
+    /^data:video\//i.test(mediaUrl);
   return {
     id: String(data.id || idFallback),
     authorId: String(data.authorId || ''),
     authorUid: typeof data.authorUid === 'string' ? data.authorUid : undefined,
-    mediaUrl: String(data.mediaUrl || ''),
+    mediaUrl,
+    mediaType: data.storyType === 'text' ? undefined : inferredVideo ? 'video' : 'image',
+    durationSec:
+      typeof data.durationSec === 'number' && Number.isFinite(data.durationSec)
+        ? data.durationSec
+        : undefined,
     storyType: data.storyType === 'text' ? 'text' : 'media',
     templateId: typeof data.templateId === 'string' ? data.templateId : undefined,
     templateBg: typeof data.templateBg === 'string' ? data.templateBg : undefined,
@@ -886,6 +895,7 @@ export async function createPostInCloud(
       likes: (post.likes || []).slice(0, 500),
       savedBy: (post.savedBy || []).slice(0, 500),
       comments: (post.comments || []).slice(0, 100),
+      views: (post.views || []).slice(0, 2000),
       createdAtMs: post.createdAt || Date.now(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -915,6 +925,7 @@ export async function updatePostInteractionInCloud(
       likes: (post.likes || []).slice(0, 500),
       savedBy: (post.savedBy || []).slice(0, 500),
       comments: (post.comments || []).slice(0, 100),
+      views: (post.views || []).slice(0, 2000),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -961,6 +972,12 @@ export async function createStoryInCloud(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (!isTextStory && story.mediaType) {
+      payload.mediaType = story.mediaType === 'video' ? 'video' : 'image';
+    }
+    if (!isTextStory && typeof story.durationSec === 'number' && Number.isFinite(story.durationSec)) {
+      payload.durationSec = Math.min(300, Math.max(0, Math.round(story.durationSec)));
+    }
     if (story.templateId) payload.templateId = story.templateId.slice(0, 40);
     if (story.templateBg) payload.templateBg = story.templateBg.slice(0, 220);
     if (story.templateTextColor) payload.templateTextColor = story.templateTextColor.slice(0, 40);
@@ -1007,27 +1024,37 @@ export async function upsertThreadInCloud(
   const ref = doc(db, 'threads', threadId);
   const safeUids = Array.from(new Set([fbUser.uid, ...participantUids.filter(Boolean)])).slice(0, 10);
   const safeMessages = thread.messages.slice(-150).map((m) => {
+    const isDeletedAll = Boolean(m.deletedForAll);
     const cleanMsg: Record<string, unknown> = {
       id: m.id,
       senderId: m.senderId,
-      text: (m.text || '').slice(0, 2000),
+      text: isDeletedAll ? '' : (m.text || '').slice(0, 2000),
       createdAt: m.createdAt || Date.now(),
     };
-    if (m.sharedPostId) cleanMsg.sharedPostId = m.sharedPostId;
-    if (m.storyReplyUrl && m.storyReplyUrl.length <= 160_000) cleanMsg.storyReplyUrl = m.storyReplyUrl;
-    if (m.audioUrl && m.audioUrl.length <= 220_000) cleanMsg.audioUrl = m.audioUrl;
-    if (typeof m.audioDurationSec === 'number') cleanMsg.audioDurationSec = m.audioDurationSec;
-    if (m.videoUrl && m.videoUrl.length <= 220_000) cleanMsg.videoUrl = m.videoUrl;
-    if (m.videoName) cleanMsg.videoName = m.videoName.slice(0, 120);
-    if (m.fileUrl && m.fileUrl.length <= 220_000) cleanMsg.fileUrl = m.fileUrl;
-    if (m.fileName) cleanMsg.fileName = m.fileName.slice(0, 140);
-    if (m.fileMime) cleanMsg.fileMime = m.fileMime.slice(0, 100);
-    if (typeof m.fileSize === 'number') cleanMsg.fileSize = m.fileSize;
-    if (m.replyToId) cleanMsg.replyToId = m.replyToId;
-    if (m.replyToSenderId) cleanMsg.replyToSenderId = m.replyToSenderId;
-    if (m.replyToText) cleanMsg.replyToText = m.replyToText.slice(0, 240);
-    if (m.reaction) cleanMsg.reaction = m.reaction;
-    if (m.reactions && Object.keys(m.reactions).length > 0) cleanMsg.reactions = m.reactions;
+    if (!isDeletedAll) {
+      if (m.sharedPostId) cleanMsg.sharedPostId = m.sharedPostId;
+      if (m.storyReplyUrl && m.storyReplyUrl.length <= 160_000) cleanMsg.storyReplyUrl = m.storyReplyUrl;
+      if (m.audioUrl && m.audioUrl.length <= 220_000) cleanMsg.audioUrl = m.audioUrl;
+      if (typeof m.audioDurationSec === 'number') cleanMsg.audioDurationSec = m.audioDurationSec;
+      if (m.videoUrl && m.videoUrl.length <= 220_000) cleanMsg.videoUrl = m.videoUrl;
+      if (m.videoName) cleanMsg.videoName = m.videoName.slice(0, 120);
+      if (m.fileUrl && m.fileUrl.length <= 220_000) cleanMsg.fileUrl = m.fileUrl;
+      if (m.fileName) cleanMsg.fileName = m.fileName.slice(0, 140);
+      if (m.fileMime) cleanMsg.fileMime = m.fileMime.slice(0, 100);
+      if (typeof m.fileSize === 'number') cleanMsg.fileSize = m.fileSize;
+      if (m.replyToId) cleanMsg.replyToId = m.replyToId;
+      if (m.replyToSenderId) cleanMsg.replyToSenderId = m.replyToSenderId;
+      if (m.replyToText) cleanMsg.replyToText = m.replyToText.slice(0, 240);
+      if (m.reaction) cleanMsg.reaction = m.reaction;
+      if (m.reactions && Object.keys(m.reactions).length > 0) cleanMsg.reactions = m.reactions;
+    } else {
+      cleanMsg.deletedForAll = true;
+      if (typeof m.deletedAt === 'number') cleanMsg.deletedAt = m.deletedAt;
+      if (m.deletedBy) cleanMsg.deletedBy = m.deletedBy;
+    }
+    if (Array.isArray(m.deletedFor) && m.deletedFor.length > 0) {
+      cleanMsg.deletedFor = Array.from(new Set(m.deletedFor)).slice(0, 12);
+    }
     if (Array.isArray(m.readBy) && m.readBy.length > 0) cleanMsg.readBy = m.readBy.slice(0, 12);
     if (typeof m.seenAt === 'number') cleanMsg.seenAt = m.seenAt;
     if (typeof m.isCallLog === 'boolean') cleanMsg.isCallLog = m.isCallLog;
@@ -1142,6 +1169,42 @@ export async function toggleNotificationReadInCloud(
   }
 }
 
+export async function clearNotificationsInCloud(
+  notificationIds: string[],
+  fbUser: FirebaseUser | null
+): Promise<void> {
+  if (!fbUser || !fbUser.emailVerified) return;
+  const isBootAdmin = fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+  const seen = new Set<string>();
+  for (const rawId of notificationIds.slice(0, 120)) {
+    const notifId = toValidFirestoreId(rawId);
+    if (!notifId || seen.has(notifId)) continue;
+    seen.add(notifId);
+    try {
+      const ref = doc(db, 'notifications', notifId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const data = snap.data();
+        if (data?.recipientUid === fbUser.uid || isBootAdmin) {
+          await deleteDoc(ref);
+        }
+      }
+    } catch {
+      // Non-fatal for local-only notification IDs
+    }
+  }
+  try {
+    const mySnap = await getDocs(
+      query(collection(db, 'notifications'), where('recipientUid', '==', fbUser.uid), limit(150))
+    );
+    await Promise.all(
+      mySnap.docs.map((d) => deleteDoc(doc(db, 'notifications', d.id)).catch(() => {}))
+    );
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 export async function createInviteInCloud(
   invite: InviteRecord,
   fbUser: FirebaseUser
@@ -1182,6 +1245,7 @@ export async function syncSiteMetaToCloud(
           .slice(0, 12)
           .map((n) => n.trim().slice(0, 240))
       : [];
+    const normalizedStoryRules = normalizeStoryVideoRules(meta.storyVideoRules);
     const payload = {
       scope: 'public',
       version: meta.version.slice(0, 32),
@@ -1197,6 +1261,10 @@ export async function syncSiteMetaToCloud(
       maxVideoSizeMB: meta.videoRules.maxVideoSizeMB,
       maxReelDurationSec: meta.videoRules.maxReelDurationSec,
       allowVideoReels: Boolean(meta.videoRules.allowVideoReels),
+      storyVideoRules: normalizedStoryRules,
+      maxStoryVideoSizeMB: normalizedStoryRules.maxStoryVideoSizeMB,
+      maxStoryVideoDurationSec: normalizedStoryRules.maxStoryVideoDurationSec,
+      allowVideoStories: Boolean(normalizedStoryRules.allowVideoStories),
       features: {
         showSuggestions: meta.features?.showSuggestions !== false,
         enableTextPosts: meta.features?.enableTextPosts !== false,
@@ -1401,6 +1469,24 @@ export function subscribeToCloudState(
             allowVideoReels:
               typeof data.allowVideoReels === 'boolean' ? data.allowVideoReels : true,
           },
+          storyVideoRules: normalizeStoryVideoRules(
+            data.storyVideoRules && typeof data.storyVideoRules === 'object'
+              ? (data.storyVideoRules as Record<string, unknown>)
+              : {
+                  maxStoryVideoSizeMB:
+                    typeof data.maxStoryVideoSizeMB === 'number'
+                      ? data.maxStoryVideoSizeMB
+                      : undefined,
+                  maxStoryVideoDurationSec:
+                    typeof data.maxStoryVideoDurationSec === 'number'
+                      ? data.maxStoryVideoDurationSec
+                      : undefined,
+                  allowVideoStories:
+                    typeof data.allowVideoStories === 'boolean'
+                      ? data.allowVideoStories
+                      : undefined,
+                }
+          ),
           ...(rawFeatures
             ? {
                 features: {

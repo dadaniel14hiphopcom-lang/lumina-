@@ -1,10 +1,12 @@
 import {
   BadgeCheck,
   Bookmark,
+  Eye,
   Heart,
   MessageCircle,
   Music2,
   Pause,
+  Pencil,
   Play,
   Send,
   Trash2,
@@ -175,8 +177,13 @@ function ReelCommentsSheet({
     currentUser,
     getUserById,
     addComment,
+    editComment,
+    deleteComment,
+    editReply,
+    deleteReply,
     toggleLikeComment,
     openProfile,
+    isExclusiveAdmin,
   } = useSocial();
 
   const [composerOpen, setComposerOpen] = useState(false);
@@ -186,9 +193,23 @@ function ReelCommentsSheet({
     username: string;
     userId?: string;
   } | null>(null);
+  const [editingTarget, setEditingTarget] = useState<{
+    commentId: string;
+    replyId?: string;
+    text: string;
+  } | null>(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{
+    commentId: string;
+    replyId?: string;
+  } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const author = getUserById(reel.authorId);
+  const isPostOwner =
+    reel.authorId === currentUser.id ||
+    Boolean(currentUser.uid && reel.authorUid === currentUser.uid);
+  const isCurrentUserId = (targetId?: string) =>
+    Boolean(targetId && (targetId === currentUser.id || (currentUser.uid && targetId === currentUser.uid)));
   const totalComments =
     reel.comments.length +
     reel.comments.reduce((acc, c) => acc + c.replies.length, 0);
@@ -297,6 +318,12 @@ function ReelCommentsSheet({
               const cUser = getUserById(comment.userId);
               if (!cUser) return null;
               const cLiked = comment.likes.includes(currentUser.id);
+              const canEditComment = isCurrentUserId(comment.userId);
+              const canDeleteComment = canEditComment || isPostOwner || isExclusiveAdmin;
+              const isEditingComment =
+                editingTarget?.commentId === comment.id && !editingTarget.replyId;
+              const isConfirmingDeleteComment =
+                confirmDeleteTarget?.commentId === comment.id && !confirmDeleteTarget.replyId;
 
               return (
                 <div key={comment.id} className="space-y-3">
@@ -311,45 +338,141 @@ function ReelCommentsSheet({
                       }}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
-                        <ProfileHoverCard userId={cUser.id} onBeforeNavigate={onClose}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onClose();
-                              openProfile(cUser.id);
-                            }}
-                            className="mr-1.5 font-semibold hover:underline"
-                          >
-                            {cUser.username}
-                          </button>
-                        </ProfileHoverCard>
-                        <RichCaption text={comment.text} />
-                      </p>
-
-                      <div className="mt-1 flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
-                        <span>{formatRelativeTime(comment.createdAt)}</span>
-                        {comment.likes.length > 0 && (
-                          <span className="tabular-nums">
-                            {comment.likes.length}{' '}
-                            {comment.likes.length === 1 ? 'curtida' : 'curtidas'}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReplyingTo({
-                              id: comment.id,
-                              username: cUser.username,
-                              userId: cUser.id,
-                            });
-                            setComposerOpen(true);
+                      {isEditingComment ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!editingTarget?.text.trim()) return;
+                            const ok = editComment(reel.id, comment.id, editingTarget.text);
+                            if (ok) setEditingTarget(null);
                           }}
-                          className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                          className="space-y-2"
                         >
-                          Responder
-                        </button>
-                      </div>
+                          <input
+                            type="text"
+                            value={editingTarget.text}
+                            onChange={(e) =>
+                              setEditingTarget((prev) =>
+                                prev ? { ...prev, text: e.target.value } : prev
+                              )
+                            }
+                            autoFocus
+                            className="h-9 w-full rounded-lg border border-sky-400 bg-zinc-50 px-2.5 text-sm text-zinc-900 focus:outline-none dark:border-sky-600 dark:bg-zinc-900 dark:text-zinc-100"
+                          />
+                          <div className="flex items-center gap-2 text-xs">
+                            <button
+                              type="submit"
+                              disabled={!editingTarget.text.trim()}
+                              className="rounded-md bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+                            >
+                              Salvar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingTarget(null)}
+                              className="rounded-md px-2 py-1 font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
+                            <ProfileHoverCard userId={cUser.id} onBeforeNavigate={onClose}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onClose();
+                                  openProfile(cUser.id);
+                                }}
+                                className="mr-1.5 font-semibold hover:underline"
+                              >
+                                {cUser.username}
+                              </button>
+                            </ProfileHoverCard>
+                            <RichCaption text={comment.text} />
+                          </p>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
+                            <span>{formatRelativeTime(comment.createdAt)}</span>
+                            {comment.editedAt && (
+                              <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                                (editado)
+                              </span>
+                            )}
+                            {comment.likes.length > 0 && (
+                              <span className="tabular-nums">
+                                {comment.likes.length}{' '}
+                                {comment.likes.length === 1 ? 'curtida' : 'curtidas'}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplyingTo({
+                                  id: comment.id,
+                                  username: cUser.username,
+                                  userId: cUser.id,
+                                });
+                                setComposerOpen(true);
+                              }}
+                              className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                            >
+                              Responder
+                            </button>
+                            {canEditComment && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteTarget(null);
+                                  setEditingTarget({
+                                    commentId: comment.id,
+                                    text: comment.text,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>Editar</span>
+                              </button>
+                            )}
+                            {canDeleteComment &&
+                              (isConfirmingDeleteComment ? (
+                                <span className="inline-flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      deleteComment(reel.id, comment.id);
+                                      setConfirmDeleteTarget(null);
+                                    }}
+                                    className="font-semibold text-rose-600 hover:underline dark:text-rose-400"
+                                  >
+                                    Confirmar exclusão
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteTarget(null)}
+                                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmDeleteTarget({ commentId: comment.id })
+                                  }
+                                  className="inline-flex items-center gap-1 font-semibold text-rose-500 hover:text-rose-600"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>Excluir</span>
+                                </button>
+                              ))}
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     <button
@@ -371,6 +494,15 @@ function ReelCommentsSheet({
                       {comment.replies.map((rep) => {
                         const rUser = getUserById(rep.userId);
                         if (!rUser) return null;
+                        const canEditReply = isCurrentUserId(rep.userId);
+                        const canDeleteReply = canEditReply || isPostOwner || isExclusiveAdmin;
+                        const isEditingReply =
+                          editingTarget?.commentId === comment.id &&
+                          editingTarget.replyId === rep.id;
+                        const isConfirmingDeleteReply =
+                          confirmDeleteTarget?.commentId === comment.id &&
+                          confirmDeleteTarget.replyId === rep.id;
+
                         return (
                           <div key={rep.id} className="flex items-start gap-2.5">
                             <AvatarRing
@@ -388,36 +520,141 @@ function ReelCommentsSheet({
                                   em resposta a @{rep.replyToUsername}
                                 </p>
                               )}
-                              <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onClose();
-                                    openProfile(rUser.id);
+                              {isEditingReply ? (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    if (!editingTarget?.text.trim()) return;
+                                    const ok = editReply(
+                                      reel.id,
+                                      comment.id,
+                                      rep.id,
+                                      editingTarget.text
+                                    );
+                                    if (ok) setEditingTarget(null);
                                   }}
-                                  className="mr-1.5 font-semibold hover:underline"
+                                  className="space-y-1.5"
                                 >
-                                  {rUser.username}
-                                </button>
-                                <RichCaption text={rep.text} />
-                              </p>
-                              <div className="mt-0.5 flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
-                                <span>{formatRelativeTime(rep.createdAt)}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setReplyingTo({
-                                      id: comment.id,
-                                      username: rUser.username,
-                                      userId: rUser.id,
-                                    });
-                                    setComposerOpen(true);
-                                  }}
-                                  className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
-                                >
-                                  Responder
-                                </button>
-                              </div>
+                                  <input
+                                    type="text"
+                                    value={editingTarget.text}
+                                    onChange={(e) =>
+                                      setEditingTarget((prev) =>
+                                        prev ? { ...prev, text: e.target.value } : prev
+                                      )
+                                    }
+                                    autoFocus
+                                    className="h-8 w-full rounded-lg border border-sky-400 bg-zinc-50 px-2.5 text-sm text-zinc-900 focus:outline-none dark:border-sky-600 dark:bg-zinc-900 dark:text-zinc-100"
+                                  />
+                                  <div className="flex items-center gap-2 text-xs">
+                                    <button
+                                      type="submit"
+                                      disabled={!editingTarget.text.trim()}
+                                      className="rounded-md bg-sky-600 px-2 py-0.5 font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+                                    >
+                                      Salvar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingTarget(null)}
+                                      className="px-2 py-0.5 font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                </form>
+                              ) : (
+                                <>
+                                  <p className="text-sm leading-snug text-zinc-900 dark:text-zinc-100">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onClose();
+                                        openProfile(rUser.id);
+                                      }}
+                                      className="mr-1.5 font-semibold hover:underline"
+                                    >
+                                      {rUser.username}
+                                    </button>
+                                    <RichCaption text={rep.text} />
+                                  </p>
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
+                                    <span>{formatRelativeTime(rep.createdAt)}</span>
+                                    {rep.editedAt && (
+                                      <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                                        (editado)
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setReplyingTo({
+                                          id: comment.id,
+                                          username: rUser.username,
+                                          userId: rUser.id,
+                                        });
+                                        setComposerOpen(true);
+                                      }}
+                                      className="font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                                    >
+                                      Responder
+                                    </button>
+                                    {canEditReply && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setConfirmDeleteTarget(null);
+                                          setEditingTarget({
+                                            commentId: comment.id,
+                                            replyId: rep.id,
+                                            text: rep.text,
+                                          });
+                                        }}
+                                        className="inline-flex items-center gap-1 font-semibold hover:text-zinc-900 dark:hover:text-zinc-200"
+                                      >
+                                        <Pencil className="h-3 w-3" />
+                                        <span>Editar</span>
+                                      </button>
+                                    )}
+                                    {canDeleteReply &&
+                                      (isConfirmingDeleteReply ? (
+                                        <span className="inline-flex items-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              deleteReply(reel.id, comment.id, rep.id);
+                                              setConfirmDeleteTarget(null);
+                                            }}
+                                            className="font-semibold text-rose-600 hover:underline dark:text-rose-400"
+                                          >
+                                            Confirmar exclusão
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteTarget(null)}
+                                            className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                                          >
+                                            Cancelar
+                                          </button>
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setConfirmDeleteTarget({
+                                              commentId: comment.id,
+                                              replyId: rep.id,
+                                            })
+                                          }
+                                          className="inline-flex items-center gap-1 font-semibold text-rose-500 hover:text-rose-600"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                          <span>Excluir</span>
+                                        </button>
+                                      ))}
+                                  </div>
+                                </>
+                              )}
                             </div>
                           </div>
                         );
@@ -508,6 +745,7 @@ export function ReelsView() {
     pendingLikePostIds,
     toggleSavePost,
     toggleFollow,
+    recordReelView,
     deletePost,
     setSharePostId,
     openProfile,
@@ -579,6 +817,14 @@ export function ReelsView() {
     sectionRefs.current.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
   }, [reels]);
+
+  useEffect(() => {
+    if (!activeReelId) return;
+    const timer = window.setTimeout(() => {
+      recordReelView(activeReelId);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [activeReelId, recordReelView]);
 
   const commentsReel = commentsReelId
     ? reels.find((r) => r.id === commentsReelId) || null
@@ -744,6 +990,19 @@ export function ReelsView() {
                       {formatCompactCount(totalComments)}
                     </span>
                   </button>
+
+                  <div
+                    title="Visualizações"
+                    aria-label={`${(reel.views || []).length} visualizações`}
+                    className="flex flex-col items-center gap-1 text-white"
+                  >
+                    <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/35 backdrop-blur-xs">
+                      <Eye className="h-5 w-5" />
+                    </span>
+                    <span className="text-xs font-semibold tabular-nums">
+                      {formatCompactCount((reel.views || []).length)}
+                    </span>
+                  </div>
 
                   <button
                     type="button"

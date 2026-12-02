@@ -32,17 +32,17 @@ const SELECT_USERS_CORE =
   'id,auth_uid,username,display_name,bio,avatar_url,cover_url,verified,boosted,restricted,created_at';
 
 const SELECT_POSTS_EXTENDED =
-  'id,author_id,author_uid,caption,location,category,aspect_ratio,is_reel,media_urls,media_assets,audio_track,likes,saved_by,comments,created_at';
+  'id,author_id,author_uid,caption,location,category,aspect_ratio,is_reel,media_urls,media_assets,audio_track,likes,saved_by,comments,views,created_at';
 const SELECT_POSTS_CORE =
   'id,author_id,caption,location,category,aspect_ratio,is_reel,media_urls,created_at';
 
 const SELECT_STORIES_EXTENDED =
-  'id,author_id,author_uid,media_url,caption,location,story_type,template_id,template_bg,template_text_color,music_url,music_title,viewed_by,reactions,created_at,expires_at';
+  'id,author_id,author_uid,media_url,media_type,duration_sec,caption,location,story_type,template_id,template_bg,template_text_color,music_url,music_title,viewed_by,reactions,created_at,expires_at';
 const SELECT_STORIES =
   'id,author_id,author_uid,media_url,caption,location,viewed_by,reactions,created_at,expires_at';
 
 const SELECT_MESSAGES_EXTENDED =
-  'id,thread_id,sender_id,recipient_id,text,shared_post_id,story_reply_url,audio_url,audio_duration_sec,video_url,video_name,file_url,file_name,file_mime,file_size,reply_to_id,reply_to_sender_id,reply_to_text,reaction,reactions,read_by,seen_at,created_at';
+  'id,thread_id,sender_id,recipient_id,text,shared_post_id,story_reply_url,audio_url,audio_duration_sec,video_url,video_name,file_url,file_name,file_mime,file_size,reply_to_id,reply_to_sender_id,reply_to_text,reaction,reactions,read_by,seen_at,deleted_for,deleted_for_all,deleted_at,deleted_by,created_at';
 const SELECT_MESSAGES_CORE =
   'id,thread_id,sender_id,recipient_id,text,shared_post_id,story_reply_url,audio_url,audio_duration_sec,video_url,video_name,reaction,read_by,created_at';
 
@@ -1866,6 +1866,7 @@ function mapBrowserSupabasePostRow(r: Record<string, unknown>): Post | null {
     likes: parseStringArray(r.likes),
     savedBy: parseStringArray(r.saved_by),
     comments: rawComments,
+    views: parseStringArray(r.views),
     createdAt: createdMs,
   };
 }
@@ -1903,7 +1904,8 @@ export async function fetchPublicPostsFromSupabaseBrowser(
         : '';
     const urls = [
       `${origin}/rest/v1/lumina_posts?select=${SELECT_POSTS_EXTENDED}${extendedAuthorClause}&order=created_at.desc&limit=150`,
-      `${origin}/rest/v1/lumina_posts?select=${SELECT_POSTS_EXTENDED}${coreAuthorClause}&order=created_at.desc&limit=150`,
+      `${origin}/rest/v1/lumina_posts?select=${SELECT_POSTS_EXTENDED.replace(',views', '')}${extendedAuthorClause}&order=created_at.desc&limit=150`,
+      `${origin}/rest/v1/lumina_posts?select=${SELECT_POSTS_EXTENDED.replace(',views', '')}${coreAuthorClause}&order=created_at.desc&limit=150`,
       `${origin}/rest/v1/lumina_posts?select=${SELECT_POSTS_CORE}${coreAuthorClause}&order=created_at.desc&limit=150`,
     ];
     for (const url of urls) {
@@ -1975,6 +1977,7 @@ export async function upsertPostToSupabaseBrowser(
       likes: post.likes.slice(0, 2000),
       saved_by: post.savedBy.slice(0, 2000),
       comments: post.comments.slice(0, 200),
+      views: (post.views || []).slice(0, 5000),
       created_at: new Date(post.createdAt || Date.now()).toISOString(),
     };
 
@@ -2142,11 +2145,18 @@ function mapBrowserSupabaseStoryRow(r: Record<string, unknown>): StoryItem | nul
   if (Date.now() - createdMs > 24 * 60 * 60 * 1000) return null;
 
   const rawReactions = Array.isArray(r.reactions) ? (r.reactions as Array<Record<string, unknown>>) : [];
+  const isVideoStory =
+    !isTextStory &&
+    (r.media_type === 'video' ||
+      /\.(mp4|webm|mov|m4v|ogv)(\?|$)/i.test(mediaUrl) ||
+      /^data:video\//i.test(mediaUrl));
   return {
     id,
     authorId,
     authorUid: typeof r.author_uid === 'string' && r.author_uid ? r.author_uid : undefined,
     storyType: isTextStory ? 'text' : 'media',
+    mediaType: isTextStory ? undefined : isVideoStory ? 'video' : 'image',
+    durationSec: typeof r.duration_sec === 'number' ? r.duration_sec : undefined,
     templateId:
       typeof r.template_id === 'string' && r.template_id
         ? r.template_id
@@ -2207,6 +2217,7 @@ export async function fetchPublicStoriesFromSupabaseBrowser(
 
     const urls = [
       `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES_EXTENDED}&created_at=gte.${encodeURIComponent(sinceIso)}${extendedAuthorClause}&order=created_at.desc&limit=100`,
+      `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES_EXTENDED.replace('media_type,duration_sec,', '')}&created_at=gte.${encodeURIComponent(sinceIso)}${extendedAuthorClause}&order=created_at.desc&limit=100`,
       `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${extendedAuthorClause}&order=created_at.desc&limit=100`,
       `${origin}/rest/v1/lumina_stories?select=${SELECT_STORIES}&created_at=gte.${encodeURIComponent(sinceIso)}${coreAuthorClause}&order=created_at.desc&limit=100`,
     ];
@@ -2267,6 +2278,11 @@ export async function upsertStoryToSupabaseBrowser(
     };
     const extendedBody = {
       ...fullBody,
+      media_type: isTextStory ? null : story.mediaType === 'video' ? 'video' : 'image',
+      duration_sec:
+        !isTextStory && typeof story.durationSec === 'number'
+          ? Math.round(story.durationSec)
+          : null,
       story_type: story.storyType || 'media',
       template_id: story.templateId || null,
       template_bg: story.templateBg || null,
@@ -2315,7 +2331,11 @@ export async function fetchDirectThreadsForUserFromSupabaseBrowser(
     const orFilter = `or=(sender_id.in.${encodeURIComponent(inList)},recipient_id.in.${encodeURIComponent(inList)})`;
 
     let rows: Array<Record<string, unknown>> = [];
-    for (const selectCols of [SELECT_MESSAGES_EXTENDED, SELECT_MESSAGES_CORE]) {
+    for (const selectCols of [
+      SELECT_MESSAGES_EXTENDED,
+      SELECT_MESSAGES_EXTENDED.replace(',deleted_for,deleted_for_all,deleted_at,deleted_by', ''),
+      SELECT_MESSAGES_CORE,
+    ]) {
       const res = await fetch(
         `${origin}/rest/v1/lumina_messages?select=${selectCols}&${orFilter}&order=created_at.asc&limit=300`,
         {
@@ -2356,8 +2376,21 @@ export async function fetchDirectThreadsForUserFromSupabaseBrowser(
           ? r.created_at
           : Date.now();
       const readBy = parseStringArray(r.read_by);
+      const deletedFor = parseStringArray(r.deleted_for);
+      const rawText = String(r.text || '');
+      const isDeletedForAll =
+        r.deleted_for_all === true || rawText === '__lumina_deleted_all__';
+      const deletedAt =
+        typeof r.deleted_at === 'string'
+          ? Date.parse(r.deleted_at) || undefined
+          : typeof r.deleted_at === 'number'
+          ? r.deleted_at
+          : undefined;
       const rawReactions =
-        r.reactions && typeof r.reactions === 'object' && !Array.isArray(r.reactions)
+        !isDeletedForAll &&
+        r.reactions &&
+        typeof r.reactions === 'object' &&
+        !Array.isArray(r.reactions)
           ? (r.reactions as Record<string, string>)
           : undefined;
       const seenAt =
@@ -2370,24 +2403,30 @@ export async function fetchDirectThreadsForUserFromSupabaseBrowser(
       const msg: DirectMessage = {
         id,
         senderId,
-        text: String(r.text || ''),
-        sharedPostId: typeof r.shared_post_id === 'string' ? r.shared_post_id : undefined,
-        storyReplyUrl: typeof r.story_reply_url === 'string' ? r.story_reply_url : undefined,
-        audioUrl: typeof r.audio_url === 'string' ? r.audio_url : undefined,
-        audioDurationSec:
-          typeof r.audio_duration_sec === 'number' ? r.audio_duration_sec : undefined,
-        videoUrl: typeof r.video_url === 'string' ? r.video_url : undefined,
-        videoName: typeof r.video_name === 'string' ? r.video_name : undefined,
-        fileUrl: typeof r.file_url === 'string' ? r.file_url : undefined,
-        fileName: typeof r.file_name === 'string' ? r.file_name : undefined,
-        fileMime: typeof r.file_mime === 'string' ? r.file_mime : undefined,
-        fileSize: typeof r.file_size === 'number' ? r.file_size : undefined,
-        replyToId: typeof r.reply_to_id === 'string' ? r.reply_to_id : undefined,
-        replyToSenderId:
-          typeof r.reply_to_sender_id === 'string' ? r.reply_to_sender_id : undefined,
-        replyToText: typeof r.reply_to_text === 'string' ? r.reply_to_text : undefined,
-        reaction: typeof r.reaction === 'string' ? r.reaction : undefined,
-        reactions: rawReactions,
+        text: isDeletedForAll ? '' : rawText,
+        ...(isDeletedForAll ? {} : {
+          sharedPostId: typeof r.shared_post_id === 'string' ? r.shared_post_id : undefined,
+          storyReplyUrl: typeof r.story_reply_url === 'string' ? r.story_reply_url : undefined,
+          audioUrl: typeof r.audio_url === 'string' ? r.audio_url : undefined,
+          audioDurationSec:
+            typeof r.audio_duration_sec === 'number' ? r.audio_duration_sec : undefined,
+          videoUrl: typeof r.video_url === 'string' ? r.video_url : undefined,
+          videoName: typeof r.video_name === 'string' ? r.video_name : undefined,
+          fileUrl: typeof r.file_url === 'string' ? r.file_url : undefined,
+          fileName: typeof r.file_name === 'string' ? r.file_name : undefined,
+          fileMime: typeof r.file_mime === 'string' ? r.file_mime : undefined,
+          fileSize: typeof r.file_size === 'number' ? r.file_size : undefined,
+          replyToId: typeof r.reply_to_id === 'string' ? r.reply_to_id : undefined,
+          replyToSenderId:
+            typeof r.reply_to_sender_id === 'string' ? r.reply_to_sender_id : undefined,
+          replyToText: typeof r.reply_to_text === 'string' ? r.reply_to_text : undefined,
+          reaction: typeof r.reaction === 'string' ? r.reaction : undefined,
+          reactions: rawReactions,
+        }),
+        ...(deletedFor.length > 0 ? { deletedFor } : {}),
+        ...(isDeletedForAll ? { deletedForAll: true } : {}),
+        ...(deletedAt ? { deletedAt } : {}),
+        ...(typeof r.deleted_by === 'string' && r.deleted_by ? { deletedBy: r.deleted_by } : {}),
         readBy,
         seenAt,
         createdAt,
@@ -2445,24 +2484,28 @@ export async function upsertDirectMessageToSupabaseBrowser(
       thread_id: payload.threadId,
       sender_id: payload.senderId,
       recipient_id: payload.recipientId,
-      text: (m.text || '').slice(0, 2000),
-      shared_post_id: m.sharedPostId || null,
-      story_reply_url: compactBrowserMediaUrl(m.storyReplyUrl, 160_000),
-      audio_url: compactBrowserMediaUrl(m.audioUrl, 260_000),
-      audio_duration_sec: m.audioDurationSec ?? null,
-      video_url: compactBrowserMediaUrl(m.videoUrl, 260_000),
-      video_name: m.videoName ? m.videoName.slice(0, 120) : null,
-      file_url: safeFileUrl,
-      file_name: m.fileName ? m.fileName.slice(0, 140) : null,
-      file_mime: m.fileMime ? m.fileMime.slice(0, 100) : null,
-      file_size: typeof m.fileSize === 'number' ? m.fileSize : null,
-      reply_to_id: m.replyToId || null,
-      reply_to_sender_id: m.replyToSenderId || null,
-      reply_to_text: m.replyToText ? m.replyToText.slice(0, 240) : null,
-      reaction: m.reaction || null,
-      reactions: m.reactions || {},
+      text: m.deletedForAll ? '' : (m.text || '').slice(0, 2000),
+      shared_post_id: m.deletedForAll ? null : m.sharedPostId || null,
+      story_reply_url: m.deletedForAll ? null : compactBrowserMediaUrl(m.storyReplyUrl, 160_000),
+      audio_url: m.deletedForAll ? null : compactBrowserMediaUrl(m.audioUrl, 260_000),
+      audio_duration_sec: m.deletedForAll ? null : m.audioDurationSec ?? null,
+      video_url: m.deletedForAll ? null : compactBrowserMediaUrl(m.videoUrl, 260_000),
+      video_name: m.deletedForAll ? null : m.videoName ? m.videoName.slice(0, 120) : null,
+      file_url: m.deletedForAll ? null : safeFileUrl,
+      file_name: m.deletedForAll ? null : m.fileName ? m.fileName.slice(0, 140) : null,
+      file_mime: m.deletedForAll ? null : m.fileMime ? m.fileMime.slice(0, 100) : null,
+      file_size: m.deletedForAll ? null : typeof m.fileSize === 'number' ? m.fileSize : null,
+      reply_to_id: m.deletedForAll ? null : m.replyToId || null,
+      reply_to_sender_id: m.deletedForAll ? null : m.replyToSenderId || null,
+      reply_to_text: m.deletedForAll ? null : m.replyToText ? m.replyToText.slice(0, 240) : null,
+      reaction: m.deletedForAll ? null : m.reaction || null,
+      reactions: m.deletedForAll ? {} : m.reactions || {},
       read_by: m.readBy && m.readBy.length > 0 ? m.readBy : [payload.senderId],
       seen_at: m.seenAt ? new Date(m.seenAt).toISOString() : null,
+      deleted_for: Array.isArray(m.deletedFor) ? m.deletedFor.slice(0, 20) : [],
+      deleted_for_all: Boolean(m.deletedForAll),
+      deleted_at: m.deletedAt ? new Date(m.deletedAt).toISOString() : null,
+      deleted_by: m.deletedBy || null,
       created_at: new Date(m.createdAt || Date.now()).toISOString(),
     };
     const res = await fetch(`${origin}/rest/v1/lumina_messages?on_conflict=id`, {
@@ -2652,6 +2695,91 @@ export async function reactToDirectMessageInSupabaseBrowser(
           signal: AbortSignal.timeout(5000),
         }
       );
+      return retry.ok;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateDirectMessageDeletionInSupabaseBrowser(
+  config: BrowserSupabaseConfig,
+  payload: {
+    messageId: string;
+    scope: 'me' | 'everyone';
+    deletedFor?: string[];
+    deletedBy?: string;
+    deletedAt?: number;
+  }
+): Promise<boolean> {
+  if (!payload.messageId || !config.anonKey || isServiceRoleOrSecretKey(config.anonKey)) {
+    return false;
+  }
+  try {
+    const origin = normalizeSupabaseOrigin(config.projectUrl);
+    const schema = sanitizeSupabaseSchemaName(config.schemaName);
+    const patchUrl = `${origin}/rest/v1/lumina_messages?id=eq.${encodeURIComponent(payload.messageId)}`;
+    const body =
+      payload.scope === 'everyone'
+        ? {
+            text: '',
+            shared_post_id: null,
+            story_reply_url: null,
+            audio_url: null,
+            audio_duration_sec: null,
+            video_url: null,
+            video_name: null,
+            file_url: null,
+            file_name: null,
+            file_mime: null,
+            file_size: null,
+            reply_to_id: null,
+            reply_to_sender_id: null,
+            reply_to_text: null,
+            reaction: null,
+            reactions: {},
+            deleted_for_all: true,
+            deleted_at: new Date(payload.deletedAt || Date.now()).toISOString(),
+            deleted_by: payload.deletedBy || null,
+          }
+        : {
+            deleted_for: Array.isArray(payload.deletedFor) ? payload.deletedFor.slice(0, 20) : [],
+          };
+
+    const res = await fetch(patchUrl, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildBrowserSupabaseHeaders(config.anonKey),
+        'Content-Profile': schema,
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) return true;
+    if (res.status === 400 && payload.scope === 'everyone') {
+      const retry = await fetch(patchUrl, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildBrowserSupabaseHeaders(config.anonKey),
+          'Content-Profile': schema,
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          text: '__lumina_deleted_all__',
+          shared_post_id: null,
+          story_reply_url: null,
+          audio_url: null,
+          audio_duration_sec: null,
+          video_url: null,
+          video_name: null,
+          reaction: null,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
       return retry.ok;
     }
     return false;

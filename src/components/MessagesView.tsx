@@ -264,6 +264,7 @@ export function MessagesView() {
     retrySendMessage,
     markThreadRead,
     reactToMessage,
+    deleteMessage,
     typingByUserId,
     setTypingStatus,
     blockedUserIds,
@@ -282,12 +283,16 @@ export function MessagesView() {
     openProfile,
     showToast,
     siteMeta,
+    isExclusiveAdmin,
     pendingChatUserId,
     setPendingChatUserId,
   } = useSocial();
 
   const isCurrentUserRef = (id: string) =>
     id === currentUser.id || Boolean(currentUser.uid && id === currentUser.uid);
+
+  const isMessageHiddenForMe = (msg: DirectMessage): boolean =>
+    Boolean(msg.deletedFor && msg.deletedFor.some((id) => isCurrentUserRef(id)));
 
   const threadHasUser = (
     participantIds: string[],
@@ -522,14 +527,23 @@ export function MessagesView() {
   const activeThreadMuted = Boolean(activeThread && mutedThreadIds.includes(activeThread.id));
   const activeThreadPinned = Boolean(activeThread && pinnedThreadIds.includes(activeThread.id));
 
-  const sharedMediaStats = useMemo(() => {
+  const [deleteMenuMsgId, setDeleteMenuMsgId] = useState<string | null>(null);
+
+  const visibleMessages = useMemo(() => {
     const msgs = activeThread?.messages || [];
+    return msgs.filter(
+      (m) => !(m.deletedFor && m.deletedFor.some((id) => isCurrentUserRef(id)))
+    );
+  }, [activeThread?.messages, currentUser.id, currentUser.uid]);
+
+  const sharedMediaStats = useMemo(() => {
     const photos: DirectMessage[] = [];
     const videos: DirectMessage[] = [];
     const files: DirectMessage[] = [];
     let audioCount = 0;
 
-    for (const m of msgs) {
+    for (const m of visibleMessages) {
+      if (m.deletedForAll) continue;
       if (m.audioUrl) audioCount += 1;
       if (m.videoUrl) videos.push(m);
       if (m.fileUrl) {
@@ -541,42 +555,45 @@ export function MessagesView() {
       }
     }
     return { photos: photos.reverse(), videos: videos.reverse(), files: files.reverse(), audioCount };
-  }, [activeThread?.messages]);
+  }, [visibleMessages]);
 
   const searchMatches = useMemo(() => {
     const q = threadSearchQuery.trim().toLowerCase();
     if (!q || !activeThread) return [] as string[];
-    return activeThread.messages
+    return visibleMessages
       .filter((m) => {
+        if (m.deletedForAll) return false;
         const text = m.text?.toLowerCase() || '';
         const fname = m.fileName?.toLowerCase() || '';
         return text.includes(q) || fname.includes(q);
       })
       .map((m) => m.id);
-  }, [threadSearchQuery, activeThread]);
+  }, [threadSearchQuery, activeThread, visibleMessages]);
 
   const activeThreadHasUnread = useMemo(() => {
     if (!activeThread) return false;
     if (activeThread.unreadBy.some((uidOrId) => isCurrentUserRef(uidOrId))) {
       return true;
     }
-    return activeThread.messages.some(
+    return visibleMessages.some(
       (m) =>
+        !m.deletedForAll &&
         !isCurrentUserRef(m.senderId) &&
         !(m.readBy || []).some((rId) => isCurrentUserRef(rId))
     );
-  }, [activeThread, currentUser.id, currentUser.uid]);
+  }, [activeThread, visibleMessages, currentUser.id, currentUser.uid]);
 
   useEffect(() => {
     if (activeThread && activeThreadHasUnread) {
       markThreadRead(activeThread.id);
     }
-  }, [activeThread?.id, activeThread?.messages.length, activeThreadHasUnread, markThreadRead]);
+  }, [activeThread?.id, visibleMessages.length, activeThreadHasUnread, markThreadRead]);
 
   // Reset contextual popovers & search when switching recipients
   useEffect(() => {
     setReplyingTo(null);
     setReactionPickerMsgId(null);
+    setDeleteMenuMsgId(null);
     setPendingAttachment(null);
     setMobileTrayOpen(false);
     setVideoMenuOpen(false);
@@ -601,7 +618,7 @@ export function MessagesView() {
     if (!threadSearchOpen) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [activeThread?.messages.length, threadSearchOpen]);
+  }, [visibleMessages.length, threadSearchOpen]);
 
   useEffect(() => {
     if (recipientTyping && !threadSearchOpen) {
@@ -1090,13 +1107,13 @@ export function MessagesView() {
 
   const lastOutgoingMsgId = useMemo(() => {
     if (!activeThread) return null;
-    for (let i = activeThread.messages.length - 1; i >= 0; i--) {
-      if (isCurrentUserRef(activeThread.messages[i].senderId)) {
-        return activeThread.messages[i].id;
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      if (isCurrentUserRef(visibleMessages[i].senderId)) {
+        return visibleMessages[i].id;
       }
     }
     return null;
-  }, [activeThread?.messages, currentUser.id, currentUser.uid]);
+  }, [activeThread, visibleMessages, currentUser.id, currentUser.uid]);
 
   const scrollToMessage = (msgId?: string) => {
     if (!msgId) return;
@@ -1241,7 +1258,10 @@ export function MessagesView() {
                   threadHasUser(t.participantIds, currentUser) &&
                   threadHasUser(t.participantIds, contact)
               );
-              const lastMsg = thread?.messages[thread.messages.length - 1];
+              const visibleThreadMsgs = thread
+                ? thread.messages.filter((m) => !isMessageHiddenForMe(m))
+                : [];
+              const lastMsg = visibleThreadMsgs[visibleThreadMsgs.length - 1];
               const isUnread = thread?.unreadBy.some((id) => isCurrentUserRef(id));
               const isMuted = Boolean(thread && mutedThreadIds.includes(thread.id));
               const isPinned = Boolean(thread && pinnedThreadIds.includes(thread.id));
@@ -1313,7 +1333,9 @@ export function MessagesView() {
                         }`}
                       >
                         {lastMsg
-                          ? `${isCurrentUserRef(lastMsg.senderId) ? 'Você: ' : ''}${lastMsg.text}`
+                          ? lastMsg.deletedForAll
+                            ? `${isCurrentUserRef(lastMsg.senderId) ? 'Você: ' : ''}Mensagem apagada`
+                            : `${isCurrentUserRef(lastMsg.senderId) ? 'Você: ' : ''}${lastMsg.text}`
                           : `@${contact.username}`}
                       </p>
                     )}
@@ -1486,10 +1508,11 @@ export function MessagesView() {
               className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 sm:space-y-3 sm:p-4"
               onClick={() => {
                 if (reactionPickerMsgId) setReactionPickerMsgId(null);
+                if (deleteMenuMsgId) setDeleteMenuMsgId(null);
                 if (mobileTrayOpen) setMobileTrayOpen(false);
               }}
             >
-              {(!activeThread || activeThread.messages.length === 0) && (
+              {(!activeThread || visibleMessages.length === 0) && (
                 <div className="py-10 text-center sm:py-12">
                   <AvatarRing
                     src={recipient.avatarUrl}
@@ -1505,8 +1528,42 @@ export function MessagesView() {
                 </div>
               )}
 
-              {activeThread?.messages.map((msg) => {
+              {activeThread && visibleMessages.map((msg) => {
                 const isMine = isCurrentUserRef(msg.senderId);
+                const canDeleteForEveryone = isMine || isExclusiveAdmin;
+
+                if (msg.deletedForAll) {
+                  return (
+                    <div
+                      key={msg.id}
+                      id={`msg-${msg.id}`}
+                      className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                    >
+                      <div className="group relative max-w-[85%] sm:max-w-[74%]">
+                        <div className={`flex items-center gap-1.5 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}>
+                          <div className="inline-flex items-center gap-1.5 rounded-2xl border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-xs italic text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">
+                            <Ban className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                            <span>Mensagem apagada</span>
+                          </div>
+                          {activeThread && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteMessage(activeThread.id, msg.id, 'me');
+                              }}
+                              aria-label="Remover mensagem da minha visualização"
+                              title="Remover para mim"
+                              className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 opacity-75 transition-opacity hover:bg-zinc-100 hover:text-rose-500 sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-zinc-900"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
                 const sharedPost = msg.sharedPostId
                   ? posts.find((p) => p.id === msg.sharedPostId)
                   : undefined;
@@ -1830,12 +1887,13 @@ export function MessagesView() {
                           )}
                         </div>
 
-                        {/* Quick Actions (Reply & Emoji Reaction) */}
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                        {/* Quick Actions (Reply, Emoji Reaction & Delete) */}
+                        <div className="flex shrink-0 items-center gap-0.5 opacity-85 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              setDeleteMenuMsgId(null);
                               setReactionPickerMsgId((curr) =>
                                 curr === msg.id ? null : msg.id
                               );
@@ -1849,6 +1907,7 @@ export function MessagesView() {
                           <button
                             type="button"
                             onClick={() => {
+                              setDeleteMenuMsgId(null);
                               setReplyingTo(msg);
                               draftInputRef.current?.focus();
                             }}
@@ -1858,8 +1917,61 @@ export function MessagesView() {
                           >
                             <Reply className="h-3.5 w-3.5" />
                           </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setReactionPickerMsgId(null);
+                              setDeleteMenuMsgId((curr) => (curr === msg.id ? null : msg.id));
+                            }}
+                            aria-label="Excluir mensagem"
+                            title="Excluir mensagem"
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       </div>
+
+                      {/* Inline Message Deletion Scope Chooser */}
+                      {deleteMenuMsgId === msg.id && activeThread && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className={`mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-200 bg-white p-1.5 shadow-lg dark:border-zinc-800 dark:bg-zinc-950 ${
+                            isMine ? 'ml-auto justify-end' : 'justify-start'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              deleteMessage(activeThread.id, msg.id, 'me');
+                              setDeleteMenuMsgId(null);
+                            }}
+                            className="min-h-[34px] rounded-lg px-2.5 text-xs font-semibold text-zinc-800 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                          >
+                            Excluir para mim
+                          </button>
+                          {canDeleteForEveryone && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                deleteMessage(activeThread.id, msg.id, 'everyone');
+                                setDeleteMenuMsgId(null);
+                              }}
+                              className="min-h-[34px] rounded-lg bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-700"
+                            >
+                              Excluir para todos
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setDeleteMenuMsgId(null)}
+                            className="min-h-[34px] rounded-lg px-2 text-xs font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      )}
 
                       {/* Multi-emoji Reaction Picker Popover */}
                       {reactionPickerMsgId === msg.id && (

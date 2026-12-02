@@ -1,7 +1,7 @@
-import { ChevronLeft, ChevronRight, Music, Pause, Play, Send, Volume2, VolumeX, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Eye, Music, Pause, Play, Send, Volume2, VolumeX, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
-import { resolvePlayableMediaUrl } from '../utils/media';
+import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
 import { shouldCoverStory } from '../utils/contentModeration';
 import { getStoryTemplateById, parseStoryTemplateMarker } from '../utils/storyTemplates';
 import { formatRelativeTime } from '../utils/time';
@@ -52,8 +52,11 @@ export function StoryViewer() {
   const [replyText, setReplyText] = useState('');
   const [storyMuted, setStoryMuted] = useState(false);
   const [musicBlocked, setMusicBlocked] = useState(false);
+  const [showViewersModal, setShowViewersModal] = useState(false);
+  const [storyVideoError, setStoryVideoError] = useState(false);
   const [revealedStories, setRevealedStories] = useState<Record<string, boolean>>({});
   const storyMusicRef = useRef<HTMLAudioElement | null>(null);
+  const storyVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const author = activeStoryAuthorId ? getUserById(activeStoryAuthorId) : undefined;
   const canonicalTargetId = author?.id || activeStoryAuthorId;
@@ -79,16 +82,20 @@ export function StoryViewer() {
     : { cover: false, reason: '' };
   const isStoryCovered = storyCoverCheck.cover;
   const isStoryRevealed = currentStory ? Boolean(revealedStories[currentStory.id]) : false;
-  const effectivePaused = paused || (isStoryCovered && !isStoryRevealed);
+  const effectivePaused = paused || showViewersModal || (isStoryCovered && !isStoryRevealed);
 
   useEffect(() => {
     setSlideIndex(0);
     setProgress(0);
     setPaused(false);
     setMusicBlocked(false);
+    setShowViewersModal(false);
+    setStoryVideoError(false);
   }, [activeStoryAuthorId]);
 
   useEffect(() => {
+    setStoryVideoError(false);
+    setShowViewersModal(false);
     if (currentStory) {
       markStoryViewed(currentStory.id);
     }
@@ -161,8 +168,44 @@ export function StoryViewer() {
     }
   };
 
+  const currentMarkerTpl = currentStory ? parseStoryTemplateMarker(currentStory.mediaUrl) : null;
+  const currentIsTextTemplate = Boolean(
+    currentStory &&
+      (currentStory.storyType === 'text' ||
+        currentMarkerTpl !== null ||
+        !currentStory.mediaUrl)
+  );
+  const currentIsVideoStory = Boolean(
+    currentStory &&
+      !currentIsTextTemplate &&
+      (currentStory.mediaType === 'video' ||
+        isVideoAsset({ url: currentStory.mediaUrl, mediaType: currentStory.mediaType }))
+  );
+
+  useEffect(() => {
+    const vid = storyVideoRef.current;
+    if (!vid || !currentIsVideoStory || storyVideoError) return;
+    vid.muted = storyMuted;
+    if (effectivePaused) {
+      vid.pause();
+      return;
+    }
+    const p = vid.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        if (!vid.muted) {
+          vid.muted = true;
+          setStoryMuted(true);
+          vid.play().catch(() => {});
+        }
+      });
+    }
+  }, [activeStoryAuthorId, currentStory?.id, currentIsVideoStory, effectivePaused, storyMuted, storyVideoError]);
+
   useEffect(() => {
     if (!activeStoryAuthorId || !currentStory || effectivePaused) return;
+    if (currentIsVideoStory && !storyVideoError) return;
+
     let last = performance.now();
     let frameId = 0;
 
@@ -182,26 +225,52 @@ export function StoryViewer() {
 
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [activeStoryAuthorId, currentStory?.id, effectivePaused, slideIndex]);
+  }, [activeStoryAuthorId, currentStory?.id, effectivePaused, slideIndex, currentIsVideoStory, storyVideoError]);
 
   useEffect(() => {
     if (!activeStoryAuthorId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActiveStoryAuthorId(null);
-      if (e.key === 'ArrowRight') goNext();
-      if (e.key === 'ArrowLeft') goPrev();
+      if (e.key === 'Escape') {
+        if (showViewersModal) setShowViewersModal(false);
+        else setActiveStoryAuthorId(null);
+      }
+      if (!showViewersModal && e.key === 'ArrowRight') goNext();
+      if (!showViewersModal && e.key === 'ArrowLeft') goPrev();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeStoryAuthorId, slideIndex, authorStories.length]);
+  }, [activeStoryAuthorId, slideIndex, authorStories.length, showViewersModal]);
+
+  const viewerEntries = useMemo(() => {
+    if (!currentStory) return [];
+    const seen = new Set<string>();
+    const list: { id: string; user: ReturnType<typeof getUserById> }[] = [];
+    for (const rawViewerId of currentStory.viewedBy || []) {
+      const user = getUserById(rawViewerId);
+      const canonical = user?.id || rawViewerId;
+      if (!canonical || seen.has(canonical)) continue;
+      if (
+        canonical === currentUser.id ||
+        (currentUser.uid && (canonical === currentUser.uid || user?.uid === currentUser.uid))
+      ) {
+        continue;
+      }
+      seen.add(canonical);
+      list.push({ id: canonical, user });
+    }
+    return list;
+  }, [currentStory?.viewedBy, currentUser.id, currentUser.uid, getUserById]);
 
   if (!activeStoryAuthorId || !currentStory || !author) return null;
 
-  const markerTpl = parseStoryTemplateMarker(currentStory.mediaUrl);
-  const isTextTemplateStory =
-    currentStory.storyType === 'text' ||
-    markerTpl !== null ||
-    !currentStory.mediaUrl;
+  const isOwnStory =
+    author.id === currentUser.id ||
+    Boolean(
+      currentUser.uid &&
+        (author.uid === currentUser.uid || currentStory.authorUid === currentUser.uid)
+    );
+  const markerTpl = currentMarkerTpl;
+  const isTextTemplateStory = currentIsTextTemplate;
   const fallbackTpl = getStoryTemplateById(currentStory.templateId || markerTpl?.id);
   const resolvedBg = currentStory.templateBg || fallbackTpl.bgStyle;
   const resolvedTextColor = currentStory.templateTextColor || fallbackTpl.textColor;
@@ -300,11 +369,11 @@ export function StoryViewer() {
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
-            {currentStory.musicUrl && (
+            {(currentStory.musicUrl || currentIsVideoStory) && (
               <button
                 type="button"
                 onClick={() => setStoryMuted((m) => !m)}
-                aria-label={storyMuted ? 'Ativar música do story' : 'Silenciar música do story'}
+                aria-label={storyMuted ? 'Ativar áudio do story' : 'Silenciar áudio do story'}
                 className="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/10"
               >
                 {storyMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
@@ -356,6 +425,40 @@ export function StoryViewer() {
                   {currentStory.caption || 'Story de texto'}
                 </p>
               </div>
+            ) : currentIsVideoStory ? (
+              storyVideoError ? (
+                <div className="flex h-full w-full flex-col items-center justify-center bg-zinc-950 px-6 text-center text-white">
+                  <p className="text-sm font-semibold">Não foi possível reproduzir este vídeo</p>
+                  <button
+                    type="button"
+                    onClick={() => setStoryVideoError(false)}
+                    className="mt-3 rounded-xl bg-white/15 px-4 py-2 text-xs font-semibold hover:bg-white/25"
+                  >
+                    Tentar novamente
+                  </button>
+                </div>
+              ) : (
+                <video
+                  key={currentStory.id}
+                  ref={storyVideoRef}
+                  src={resolvePlayableMediaUrl(currentStory.mediaUrl)}
+                  autoPlay={!effectivePaused}
+                  muted={storyMuted}
+                  playsInline
+                  preload="auto"
+                  onError={() => setStoryVideoError(true)}
+                  onTimeUpdate={(e) => {
+                    const v = e.currentTarget;
+                    const dur =
+                      v.duration && Number.isFinite(v.duration) && v.duration > 0
+                        ? v.duration
+                        : currentStory.durationSec || 15;
+                    setProgress(Math.min(100, (v.currentTime / dur) * 100));
+                  }}
+                  onEnded={() => goNext()}
+                  className="h-full w-full object-cover"
+                />
+              )
             ) : (
               <MediaImage
                 src={currentStory.mediaUrl}
@@ -400,9 +503,9 @@ export function StoryViewer() {
           )}
         </div>
 
-        {/* Bottom Reply & Quick Reactions */}
+        {/* Bottom Reply & Quick Reactions or Interactive Viewers Button */}
         <div className="absolute right-0 bottom-0 left-0 z-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-8 pb-4">
-          {author.id !== currentUser.id ? (
+          {!isOwnStory ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-center gap-3">
                 {QUICK_EMOJIS.map((emoji) => (
@@ -437,11 +540,93 @@ export function StoryViewer() {
               </form>
             </div>
           ) : (
-            <div className="text-center text-xs text-white/80 tabular-nums">
-              Visualizado por {currentStory.viewedBy.length} {currentStory.viewedBy.length === 1 ? 'pessoa' : 'pessoas'}
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => setShowViewersModal(true)}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-white/15 px-4 text-xs font-semibold text-white backdrop-blur-sm transition-colors hover:bg-white/25 tabular-nums"
+              >
+                <Eye className="h-4 w-4" />
+                <span>
+                  Visualizado por {viewerEntries.length}{' '}
+                  {viewerEntries.length === 1 ? 'pessoa' : 'pessoas'}
+                </span>
+              </button>
             </div>
           )}
         </div>
+
+        {/* Story Viewers Sheet (Owner Only) */}
+        {isOwnStory && showViewersModal && (
+          <div
+            className="absolute inset-0 z-30 flex items-end bg-black/60 backdrop-blur-xs"
+            onClick={() => setShowViewersModal(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[68%] w-full flex-col overflow-hidden rounded-t-2xl border-t border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+                <div className="flex items-center gap-2">
+                  <Eye className="h-4 w-4 text-zinc-600 dark:text-zinc-400" />
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                    Visualizado por ({viewerEntries.length})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowViewersModal(false)}
+                  aria-label="Fechar lista de visualizações"
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                {viewerEntries.length === 0 ? (
+                  <div className="py-10 text-center">
+                    <p className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
+                      Nenhuma visualização ainda
+                    </p>
+                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      Quando outras pessoas virem este Story, aparecerão aqui.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {viewerEntries.map(({ id, user }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setShowViewersModal(false);
+                          setActiveStoryAuthorId(null);
+                          openProfile(id);
+                        }}
+                        className="flex min-h-[52px] w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                      >
+                        <AvatarRing
+                          src={user?.avatarUrl || ''}
+                          alt={user?.username || 'usuário'}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-zinc-950 dark:text-zinc-100">
+                            {user?.displayName || 'Usuário da Lumina'}
+                          </p>
+                          <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                            @{user?.username || id.slice(0, 10)}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Desktop Next Arrow */}

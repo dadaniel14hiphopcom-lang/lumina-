@@ -84,58 +84,130 @@ export interface TextPostThemeConfig {
 
 export const TEXT_POST_THEMES: TextPostThemeConfig[] = [
   {
-    id: 'clean',
-    label: 'Clássico',
+    id: 'cobalt',
+    label: 'Cobalto',
     cardClass:
-      'bg-zinc-50 border border-zinc-200/90 dark:bg-zinc-900/80 dark:border-zinc-800',
-    textClass: 'text-zinc-900 dark:text-zinc-100',
-    mutedClass: 'text-zinc-500 dark:text-zinc-400',
-    swatchClass: 'bg-zinc-100 border border-zinc-300 dark:bg-zinc-800 dark:border-zinc-600',
+      'bg-gradient-to-br from-blue-600 via-indigo-600 to-sky-500 border border-blue-400/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-blue-100',
+    swatchClass: 'bg-gradient-to-br from-blue-600 to-sky-500',
   },
   {
-    id: 'warm',
-    label: 'Âmbar',
+    id: 'sunset',
+    label: 'Sunset',
     cardClass:
-      'bg-gradient-to-br from-amber-50 via-orange-50 to-rose-50 border border-amber-200/80 dark:from-amber-950/60 dark:via-orange-950/50 dark:to-zinc-950 dark:border-amber-800/50',
-    textClass: 'text-zinc-900 dark:text-amber-50',
-    mutedClass: 'text-amber-800/70 dark:text-amber-200/70',
-    swatchClass: 'bg-gradient-to-br from-amber-200 to-orange-200',
+      'bg-gradient-to-br from-orange-500 via-rose-500 to-pink-600 border border-orange-300/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-orange-100',
+    swatchClass: 'bg-gradient-to-br from-orange-500 to-pink-600',
   },
   {
-    id: 'sky',
-    label: 'Céu',
+    id: 'violet',
+    label: 'Roxo Neon',
     cardClass:
-      'bg-gradient-to-br from-sky-50 via-blue-50 to-indigo-50 border border-sky-200/80 dark:from-sky-950/60 dark:via-blue-950/50 dark:to-zinc-950 dark:border-sky-800/50',
-    textClass: 'text-zinc-900 dark:text-sky-50',
-    mutedClass: 'text-sky-800/70 dark:text-sky-200/70',
-    swatchClass: 'bg-gradient-to-br from-sky-400 to-indigo-500',
+      'bg-gradient-to-br from-violet-600 via-purple-600 to-fuchsia-600 border border-purple-400/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-purple-100',
+    swatchClass: 'bg-gradient-to-br from-violet-600 to-fuchsia-600',
   },
   {
-    id: 'emerald',
-    label: 'Verde',
+    id: 'emerald_vivid',
+    label: 'Esmeralda',
     cardClass:
-      'bg-gradient-to-br from-emerald-50 via-teal-50 to-cyan-50 border border-emerald-200/80 dark:from-emerald-950/60 dark:via-teal-950/50 dark:to-zinc-950 dark:border-emerald-800/50',
-    textClass: 'text-zinc-900 dark:text-emerald-50',
-    mutedClass: 'text-emerald-800/70 dark:text-emerald-200/70',
-    swatchClass: 'bg-gradient-to-br from-emerald-400 to-teal-500',
+      'bg-gradient-to-br from-emerald-500 via-teal-500 to-cyan-600 border border-emerald-300/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-emerald-50',
+    swatchClass: 'bg-gradient-to-br from-emerald-500 to-cyan-600',
   },
   {
-    id: 'rose',
-    label: 'Rosa',
+    id: 'fuchsia',
+    label: 'Magenta',
     cardClass:
-      'bg-gradient-to-br from-rose-50 via-pink-50 to-fuchsia-50 border border-rose-200/80 dark:from-rose-950/60 dark:via-pink-950/50 dark:to-zinc-950 dark:border-rose-800/50',
-    textClass: 'text-zinc-900 dark:text-rose-50',
-    mutedClass: 'text-rose-800/70 dark:text-rose-200/70',
-    swatchClass: 'bg-gradient-to-br from-rose-400 to-pink-500',
+      'bg-gradient-to-br from-pink-500 via-fuchsia-600 to-rose-600 border border-pink-300/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-pink-100',
+    swatchClass: 'bg-gradient-to-br from-pink-500 to-rose-600',
+  },
+  {
+    id: 'amber_vivid',
+    label: 'Solar',
+    cardClass:
+      'bg-gradient-to-br from-amber-400 via-yellow-400 to-orange-400 border border-amber-300/70 shadow-sm',
+    textClass: 'text-zinc-950 placeholder:text-zinc-900/60',
+    mutedClass: 'text-zinc-800',
+    swatchClass: 'bg-gradient-to-br from-amber-400 to-orange-400',
+  },
+  {
+    id: 'crimson',
+    label: 'Carmesim',
+    cardClass:
+      'bg-gradient-to-br from-red-600 via-rose-600 to-orange-600 border border-red-400/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-rose-100',
+    swatchClass: 'bg-gradient-to-br from-red-600 to-orange-600',
+  },
+  {
+    id: 'teal_vivid',
+    label: 'Turquesa',
+    cardClass:
+      'bg-gradient-to-br from-cyan-500 via-sky-500 to-blue-600 border border-cyan-300/40 shadow-sm',
+    textClass: 'text-white placeholder:text-white/70',
+    mutedClass: 'text-cyan-50',
+    swatchClass: 'bg-gradient-to-br from-cyan-500 to-blue-600',
   },
   {
     id: 'slate',
     label: 'Noturno',
     cardClass:
       'bg-gradient-to-br from-zinc-900 via-zinc-950 to-slate-900 border border-zinc-800',
-    textClass: 'text-white',
+    textClass: 'text-white placeholder:text-zinc-400',
     mutedClass: 'text-zinc-400',
     swatchClass: 'bg-zinc-900 border border-zinc-700',
+  },
+  {
+    id: 'clean',
+    label: 'Clássico',
+    cardClass:
+      'bg-zinc-50 border border-zinc-200/90 dark:bg-zinc-900/80 dark:border-zinc-800',
+    textClass: 'text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400',
+    mutedClass: 'text-zinc-500 dark:text-zinc-400',
+    swatchClass: 'bg-zinc-100 border border-zinc-300 dark:bg-zinc-800 dark:border-zinc-600',
+  },
+  {
+    id: 'warm',
+    label: 'Âmbar Suave',
+    cardClass:
+      'bg-gradient-to-br from-amber-100 via-orange-100 to-rose-100 border border-amber-300/80 dark:from-amber-950/80 dark:via-orange-950/70 dark:to-zinc-950 dark:border-amber-800/50',
+    textClass: 'text-zinc-900 dark:text-amber-50 placeholder:text-amber-900/50',
+    mutedClass: 'text-amber-800/80 dark:text-amber-200/80',
+    swatchClass: 'bg-gradient-to-br from-amber-200 to-orange-300',
+  },
+  {
+    id: 'sky',
+    label: 'Céu',
+    cardClass:
+      'bg-gradient-to-br from-sky-100 via-blue-100 to-indigo-100 border border-sky-300/80 dark:from-sky-950/80 dark:via-blue-950/70 dark:to-zinc-950 dark:border-sky-800/50',
+    textClass: 'text-zinc-900 dark:text-sky-50 placeholder:text-sky-900/50',
+    mutedClass: 'text-sky-800/80 dark:text-sky-200/80',
+    swatchClass: 'bg-gradient-to-br from-sky-300 to-indigo-400',
+  },
+  {
+    id: 'emerald',
+    label: 'Menta',
+    cardClass:
+      'bg-gradient-to-br from-emerald-100 via-teal-100 to-cyan-100 border border-emerald-300/80 dark:from-emerald-950/80 dark:via-teal-950/70 dark:to-zinc-950 dark:border-emerald-800/50',
+    textClass: 'text-zinc-900 dark:text-emerald-50 placeholder:text-emerald-900/50',
+    mutedClass: 'text-emerald-800/80 dark:text-emerald-200/80',
+    swatchClass: 'bg-gradient-to-br from-emerald-300 to-teal-400',
+  },
+  {
+    id: 'rose',
+    label: 'Rosa Suave',
+    cardClass:
+      'bg-gradient-to-br from-rose-100 via-pink-100 to-fuchsia-100 border border-rose-300/80 dark:from-rose-950/80 dark:via-pink-950/70 dark:to-zinc-950 dark:border-rose-800/50',
+    textClass: 'text-zinc-900 dark:text-rose-50 placeholder:text-rose-900/50',
+    mutedClass: 'text-rose-800/80 dark:text-rose-200/80',
+    swatchClass: 'bg-gradient-to-br from-rose-300 to-pink-400',
   },
 ];
 
@@ -146,6 +218,14 @@ export const VALID_TEXT_POST_STYLES: ReadonlySet<TextPostStyle> = new Set([
   'rose',
   'emerald',
   'sky',
+  'cobalt',
+  'sunset',
+  'violet',
+  'emerald_vivid',
+  'fuchsia',
+  'amber_vivid',
+  'crimson',
+  'teal_vivid',
 ]);
 
 export function sanitizeTextPostStyle(raw?: unknown): TextPostStyle {
