@@ -1,4 +1,5 @@
 import {
+  ArrowDownToLine,
   Camera,
   Compass,
   Film,
@@ -39,6 +40,8 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
     logout,
     openAuthModal,
     showToast,
+    availableSiteUpdate,
+    setAdminRequestedTab,
   } = useSocial();
 
   const [updatingApp, setUpdatingApp] = useState(false);
@@ -121,11 +124,18 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeNav === item.id;
+              const hasAdminSiteUpdate =
+                item.id === 'admin' && Boolean(availableSiteUpdate?.hasUpdate);
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveNav(item.id)}
+                  onClick={() => {
+                    if (hasAdminSiteUpdate) {
+                      setAdminRequestedTab('updates');
+                    }
+                    setActiveNav(item.id);
+                  }}
                   className={`flex h-12 w-full items-center gap-3.5 rounded-xl px-3 text-sm transition-colors ${
                     isActive
                       ? 'bg-zinc-100 font-bold text-zinc-950 dark:bg-zinc-900 dark:text-white'
@@ -142,8 +152,21 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
                         {item.badge}
                       </span>
                     )}
+                    {hasAdminSiteUpdate && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-sky-500"
+                      />
+                    )}
                   </span>
-                  <span className="hidden truncate xl:inline">{item.label}</span>
+                  <span className="hidden min-w-0 flex-1 truncate text-left xl:inline">
+                    {item.label}
+                  </span>
+                  {hasAdminSiteUpdate && (
+                    <span className="hidden shrink-0 text-[11px] font-semibold text-sky-600 tabular-nums xl:inline dark:text-sky-400">
+                      v{availableSiteUpdate?.latestVersion}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -301,6 +324,21 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
 
         <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           <GlobalSearchBar mode="mobile" />
+          {canSeeAdminNav && availableSiteUpdate?.hasUpdate && (
+            <button
+              type="button"
+              onClick={() => {
+                setAdminRequestedTab('updates');
+                setActiveNav('admin');
+              }}
+              aria-label={`Nova versão v${availableSiteUpdate.latestVersion} disponível`}
+              title={`Nova versão v${availableSiteUpdate.latestVersion} disponível`}
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-800/60 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-950"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5 shrink-0" />
+              <span className="tabular-nums">v{availableSiteUpdate.latestVersion}</span>
+            </button>
+          )}
           {canSeeAdminNav && (
             <button
               type="button"

@@ -88,6 +88,7 @@ function formatEndpointLabel(url: string): string {
 function getProviderLabel(provider?: S3StorageProvider): string {
   if (provider === 'aws-cloudfront') return 'Amazon S3 + CloudFront';
   if (provider === 'aws-s3') return 'Amazon S3';
+  if (provider === 'google-cloud-storage') return 'Google Cloud Storage';
   if (provider === 'server-disk') return 'Servidor de mídia';
   return 'Prévia local';
 }

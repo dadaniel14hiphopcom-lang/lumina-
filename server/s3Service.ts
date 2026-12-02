@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 
 export interface AwsCredentials {
   accessKeyId: string;
@@ -9,6 +10,8 @@ export interface AwsCredentials {
 export interface AwsS3Config {
   region: string;
   bucket: string;
+  endpoint: string;
+  forcePathStyle: boolean;
   cloudFrontDomain: string;
   hasRealCloudFront: boolean;
 }
@@ -35,6 +38,7 @@ export interface S3PresignedUploadResult {
 export interface S3BucketProbeResult {
   ok: boolean;
   status: number;
+  message?: string;
 }
 
 export interface S3ObjectHeadResult {
@@ -44,7 +48,7 @@ export interface S3ObjectHeadResult {
   contentType?: string;
 }
 
-const DEFAULT_AWS_REGION = 'sa-east-1';
+const DEFAULT_AWS_REGION = 'us-east-2';
 const DEFAULT_AWS_BUCKET = 'lumina-media-prod';
 
 function awsEncodeRfc3986(input: string): string {
@@ -74,6 +78,37 @@ function getAwsSigningKey(
   return hmacSha256(kService, 'aws4_request');
 }
 
+function isBlockedEndpointHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  if (!lower) return true;
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const bare = lower.replace(/^\[|\]$/g, '');
+  if (net.isIPv4(bare)) {
+    const parts = bare.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(Number.isNaN)) return true;
+    const [a, b] = parts;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(bare)) {
+    if (bare === '::1' || bare === '::') return true;
+    if (bare.startsWith('fe80:') || bare.startsWith('fc') || bare.startsWith('fd')) return true;
+    return false;
+  }
+  return false;
+}
+
 export function sanitizeAwsRegion(raw?: string, fallback = DEFAULT_AWS_REGION): string {
   const clean = String(raw || '')
     .trim()
@@ -97,6 +132,24 @@ export function sanitizeS3Bucket(raw?: string, fallback = DEFAULT_AWS_BUCKET): s
     return clean;
   }
   return fallback;
+}
+
+export function sanitizeS3Endpoint(raw?: string, fallback = ''): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return fallback;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    if (isBlockedEndpointHost(parsed.hostname)) {
+      return fallback;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return fallback;
+  }
 }
 
 export function sanitizeCloudFrontDomain(raw?: string): string {
@@ -136,11 +189,13 @@ export function buildReelObjectKey(
   ext: string,
   kind: 'video' | 'image' | 'audio' | 'file' = 'video'
 ): string {
-  const safeExt = ext
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 8) || (kind === 'video' ? 'mp4' : kind === 'audio' ? 'weba' : kind === 'file' ? 'bin' : 'jpg');
+  const safeExt =
+    ext
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 8) ||
+    (kind === 'video' ? 'mp4' : kind === 'audio' ? 'weba' : kind === 'file' ? 'bin' : 'jpg');
   const now = new Date();
   const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
   const uniqueId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
@@ -149,7 +204,7 @@ export function buildReelObjectKey(
 }
 
 /**
- * Reads AWS credentials exclusively from server-side environment variables.
+ * Reads S3-compatible / AWS credentials exclusively from server-side environment variables.
  */
 export function getAwsCredentialsFromEnv(): AwsCredentials | null {
   const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
@@ -160,12 +215,13 @@ export function getAwsCredentialsFromEnv(): AwsCredentials | null {
 }
 
 /**
- * Resolves non-secret AWS S3 & CloudFront target parameters, prioritizing
- * server environment variables over optional admin-panel settings.
+ * Resolves non-secret S3 & CloudFront target parameters (supporting both Amazon S3
+ * virtual-hosted endpoints and S3-compatible path-style endpoints such as Supabase Storage S3).
  */
 export function resolveAwsS3Config(overrides?: {
   region?: string;
   bucket?: string;
+  endpoint?: string;
   cloudFrontDomain?: string;
   cloudFrontEnabled?: boolean;
 }): AwsS3Config {
@@ -177,10 +233,15 @@ export function resolveAwsS3Config(overrides?: {
     process.env.AWS_S3_BUCKET?.trim() || overrides?.bucket,
     DEFAULT_AWS_BUCKET
   );
+  const endpoint = sanitizeS3Endpoint(
+    process.env.AWS_S3_ENDPOINT?.trim() || overrides?.endpoint,
+    ''
+  );
   const cloudFrontDomain = sanitizeCloudFrontDomain(
     process.env.AWS_CLOUDFRONT_DOMAIN?.trim() || overrides?.cloudFrontDomain
   );
-  const cloudFrontEnabled = overrides?.cloudFrontEnabled ?? Boolean(process.env.AWS_CLOUDFRONT_DOMAIN?.trim());
+  const cloudFrontEnabled =
+    overrides?.cloudFrontEnabled ?? Boolean(process.env.AWS_CLOUDFRONT_DOMAIN?.trim());
   const hasRealCloudFront =
     cloudFrontEnabled &&
     Boolean(cloudFrontDomain) &&
@@ -190,6 +251,8 @@ export function resolveAwsS3Config(overrides?: {
   return {
     region,
     bucket,
+    endpoint,
+    forcePathStyle: Boolean(endpoint),
     cloudFrontDomain,
     hasRealCloudFront,
   };
@@ -199,14 +262,40 @@ export function isAwsS3Configured(): boolean {
   return Boolean(getAwsCredentialsFromEnv());
 }
 
-function buildS3EndpointHost(bucket: string, region: string): string {
-  return `${sanitizeS3Bucket(bucket)}.s3.${sanitizeAwsRegion(region)}.amazonaws.com`;
+function buildS3Target(
+  config: AwsS3Config,
+  objectKey?: string
+): { origin: string; host: string; canonicalUri: string } {
+  const cleanBucket = sanitizeS3Bucket(config.bucket);
+  const cleanRegion = sanitizeAwsRegion(config.region);
+
+  if (config.endpoint) {
+    const parsed = new URL(config.endpoint);
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    const bucketSeg = awsEncodeRfc3986(cleanBucket);
+    const canonicalUri = objectKey
+      ? `${basePath}/${bucketSeg}/${encodeS3ObjectKey(objectKey)}`
+      : `${basePath}/${bucketSeg}`;
+    return {
+      origin: parsed.origin,
+      host: parsed.host,
+      canonicalUri,
+    };
+  }
+
+  const host = `${cleanBucket}.s3.${cleanRegion}.amazonaws.com`;
+  return {
+    origin: `https://${host}`,
+    host,
+    canonicalUri: objectKey ? `/${encodeS3ObjectKey(objectKey)}` : '/',
+  };
 }
 
 function signS3RequestHeaders(params: {
   method: 'PUT' | 'HEAD' | 'DELETE' | 'GET';
   host: string;
   canonicalUri: string;
+  canonicalQuery?: string;
   region: string;
   payloadHash: string;
   credentials: AwsCredentials;
@@ -230,7 +319,7 @@ function signS3RequestHeaders(params: {
   const canonicalRequest = [
     params.method,
     params.canonicalUri,
-    '',
+    params.canonicalQuery || '',
     canonicalHeaders,
     signedHeaders,
     params.payloadHash,
@@ -268,7 +357,7 @@ function signS3RequestHeaders(params: {
 }
 
 /**
- * Uploads a Reel video (or media buffer) directly to Amazon S3 using SigV4.
+ * Uploads a Reel video (or media buffer) directly to S3 / Supabase Storage S3 using SigV4.
  */
 export async function uploadReelToS3(params: {
   key: string;
@@ -282,17 +371,16 @@ export async function uploadReelToS3(params: {
   }
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
-    throw new Error('Credenciais AWS não configuradas nas variáveis de ambiente.');
+    throw new Error('Credenciais S3 não configuradas nas variáveis de ambiente.');
   }
   const cfg = params.config || resolveAwsS3Config();
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const canonicalUri = `/${encodeS3ObjectKey(params.key)}`;
+  const target = buildS3Target(cfg, params.key);
   const payloadHash = sha256Hex(params.body);
 
   const headers = signS3RequestHeaders({
     method: 'PUT',
-    host,
-    canonicalUri,
+    host: target.host,
+    canonicalUri: target.canonicalUri,
     region: cfg.region,
     payloadHash,
     credentials,
@@ -303,7 +391,7 @@ export async function uploadReelToS3(params: {
     },
   });
 
-  const resp = await fetch(`https://${host}${canonicalUri}`, {
+  const resp = await fetch(`${target.origin}${target.canonicalUri}`, {
     method: 'PUT',
     headers,
     body: new Uint8Array(params.body),
@@ -334,7 +422,7 @@ export async function uploadReelToS3(params: {
 
 /**
  * Generates an AWS Signature Version 4 pre-signed GET URL for streaming
- * private S3 Reel videos (supports native browser HTTP Range seeking).
+ * S3 / Supabase Storage S3 media objects (supports HTTP Range seeking).
  */
 export function getSignedReelDownloadUrl(params: {
   key: string;
@@ -347,12 +435,11 @@ export function getSignedReelDownloadUrl(params: {
   }
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
-    throw new Error('Credenciais AWS não configuradas nas variáveis de ambiente.');
+    throw new Error('Credenciais S3 não configuradas nas variáveis de ambiente.');
   }
   const cfg = params.config || resolveAwsS3Config();
   const expiresSec = Math.min(604800, Math.max(60, Math.round(params.expiresSec ?? 3600)));
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const canonicalUri = `/${encodeS3ObjectKey(params.key)}`;
+  const target = buildS3Target(cfg, params.key);
   const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
   const dateStamp = amzDate.slice(0, 8);
   const credentialScope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
@@ -377,9 +464,9 @@ export function getSignedReelDownloadUrl(params: {
     .join('&');
   const canonicalRequest = [
     'GET',
-    canonicalUri,
+    target.canonicalUri,
     canonicalQuery,
-    `host:${host}\n`,
+    `host:${target.host}\n`,
     'host',
     'UNSIGNED-PAYLOAD',
   ].join('\n');
@@ -396,12 +483,12 @@ export function getSignedReelDownloadUrl(params: {
     .update(stringToSign, 'utf8')
     .digest('hex');
 
-  return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  return `${target.origin}${target.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
 /**
  * Generates an AWS Signature Version 4 pre-signed PUT URL so authorized
- * requests can upload a Reel video directly to Amazon S3 with a strict Content-Type.
+ * requests can upload media directly to S3 / Supabase Storage S3.
  */
 export function getSignedReelUploadUrl(params: {
   key: string;
@@ -414,13 +501,12 @@ export function getSignedReelUploadUrl(params: {
   }
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
-    throw new Error('Credenciais AWS não configuradas nas variáveis de ambiente.');
+    throw new Error('Credenciais S3 não configuradas nas variáveis de ambiente.');
   }
   const cfg = params.config || resolveAwsS3Config();
   const expiresSec = Math.min(900, Math.max(60, Math.round(params.expiresSec ?? 300)));
   const cleanContentType = params.contentType.split(';')[0].trim().toLowerCase();
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const canonicalUri = `/${encodeS3ObjectKey(params.key)}`;
+  const target = buildS3Target(cfg, params.key);
   const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
   const dateStamp = amzDate.slice(0, 8);
   const credentialScope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
@@ -440,10 +526,10 @@ export function getSignedReelUploadUrl(params: {
   const canonicalQuery = queryEntries
     .map(([k, v]) => `${awsEncodeRfc3986(k)}=${awsEncodeRfc3986(v)}`)
     .join('&');
-  const canonicalHeaders = `content-type:${cleanContentType}\nhost:${host}\n`;
+  const canonicalHeaders = `content-type:${cleanContentType}\nhost:${target.host}\n`;
   const canonicalRequest = [
     'PUT',
-    canonicalUri,
+    target.canonicalUri,
     canonicalQuery,
     canonicalHeaders,
     'content-type;host',
@@ -463,7 +549,7 @@ export function getSignedReelUploadUrl(params: {
     .digest('hex');
 
   return {
-    uploadUrl: `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`,
+    uploadUrl: `${target.origin}${target.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`,
     method: 'PUT',
     key: params.key,
     contentType: cleanContentType,
@@ -475,8 +561,8 @@ export function getSignedReelUploadUrl(params: {
 }
 
 /**
- * Resolves the canonical playback URL stored with the Reel (CloudFront CDN if configured,
- * or our same-origin signed-URL redirect endpoint for private buckets).
+ * Resolves the canonical playback URL stored with the media item (CloudFront CDN if configured,
+ * or our same-origin signed-URL redirect endpoint for private/S3-compatible buckets).
  */
 export function resolveReelPlaybackUrl(key: string, config: AwsS3Config): string {
   if (!isSafeS3ObjectKey(key)) {
@@ -497,21 +583,20 @@ export async function deleteReelFromS3(params: {
   }
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
-    throw new Error('Credenciais AWS não configuradas nas variáveis de ambiente.');
+    throw new Error('Credenciais S3 não configuradas nas variáveis de ambiente.');
   }
   const cfg = params.config || resolveAwsS3Config();
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const canonicalUri = `/${encodeS3ObjectKey(params.key)}`;
+  const target = buildS3Target(cfg, params.key);
   const headers = signS3RequestHeaders({
     method: 'DELETE',
-    host,
-    canonicalUri,
+    host: target.host,
+    canonicalUri: target.canonicalUri,
     region: cfg.region,
     payloadHash: sha256Hex(''),
     credentials,
   });
 
-  const resp = await fetch(`https://${host}${canonicalUri}`, {
+  const resp = await fetch(`${target.origin}${target.canonicalUri}`, {
     method: 'DELETE',
     headers,
     signal: AbortSignal.timeout(10_000),
@@ -528,21 +613,20 @@ export async function headS3Object(params: {
   }
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
-    throw new Error('Credenciais AWS não configuradas nas variáveis de ambiente.');
+    throw new Error('Credenciais S3 não configuradas nas variáveis de ambiente.');
   }
   const cfg = params.config || resolveAwsS3Config();
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const canonicalUri = `/${encodeS3ObjectKey(params.key)}`;
+  const target = buildS3Target(cfg, params.key);
   const headers = signS3RequestHeaders({
     method: 'HEAD',
-    host,
-    canonicalUri,
+    host: target.host,
+    canonicalUri: target.canonicalUri,
     region: cfg.region,
     payloadHash: sha256Hex(''),
     credentials,
   });
 
-  const resp = await fetch(`https://${host}${canonicalUri}`, {
+  const resp = await fetch(`${target.origin}${target.canonicalUri}`, {
     method: 'HEAD',
     headers,
     signal: AbortSignal.timeout(8_000),
@@ -556,26 +640,66 @@ export async function headS3Object(params: {
   };
 }
 
+function extractS3XmlMessage(xml: string): string | undefined {
+  const m = xml.match(/<Message>([^<]{1,240})<\/Message>/i);
+  return m?.[1]?.trim() || undefined;
+}
+
 export async function headS3Bucket(config?: AwsS3Config): Promise<S3BucketProbeResult> {
   const credentials = getAwsCredentialsFromEnv();
   if (!credentials) {
     return { ok: false, status: 401 };
   }
   const cfg = config || resolveAwsS3Config();
-  const host = buildS3EndpointHost(cfg.bucket, cfg.region);
-  const headers = signS3RequestHeaders({
+  const target = buildS3Target(cfg);
+  const headHeaders = signS3RequestHeaders({
     method: 'HEAD',
-    host,
-    canonicalUri: '/',
+    host: target.host,
+    canonicalUri: target.canonicalUri,
     region: cfg.region,
     payloadHash: sha256Hex(''),
     credentials,
   });
 
-  const resp = await fetch(`https://${host}/`, {
+  const headResp = await fetch(`${target.origin}${target.canonicalUri}`, {
     method: 'HEAD',
-    headers,
+    headers: headHeaders,
     signal: AbortSignal.timeout(8_000),
   });
-  return { ok: resp.ok, status: resp.status };
+
+  if (headResp.ok) {
+    return { ok: true, status: headResp.status };
+  }
+
+  // Some S3-compatible gateways (or path-style proxies) reject HEAD /:bucket or prefer ListObjectsV2
+  if (cfg.endpoint && (headResp.status === 400 || headResp.status === 405)) {
+    const canonicalQuery = 'list-type=2&max-keys=1';
+    const listHeaders = signS3RequestHeaders({
+      method: 'GET',
+      host: target.host,
+      canonicalUri: target.canonicalUri,
+      canonicalQuery,
+      region: cfg.region,
+      payloadHash: sha256Hex(''),
+      credentials,
+    });
+    const listResp = await fetch(`${target.origin}${target.canonicalUri}?${canonicalQuery}`, {
+      method: 'GET',
+      headers: listHeaders,
+      signal: AbortSignal.timeout(8_000),
+    });
+    const listBody = !listResp.ok ? await listResp.text().catch(() => '') : '';
+    return {
+      ok: listResp.ok,
+      status: listResp.status,
+      message: extractS3XmlMessage(listBody),
+    };
+  }
+
+  const errBody = await headResp.text().catch(() => '');
+  return {
+    ok: false,
+    status: headResp.status,
+    message: extractS3XmlMessage(errBody),
+  };
 }

@@ -98,6 +98,16 @@ import {
   buildWordPressPluginEntries,
   createBrowserZipBlob,
 } from '../utils/zipClient';
+import {
+  checkSiteUpdateChannel,
+  DEFAULT_PUBLIC_CHANNEL_PATH,
+  getConfiguredUpdateChannelUrl,
+  getEnvUpdateChannelUrl,
+  normalizeUpdateChannelUrl,
+  setConfiguredUpdateChannelUrl,
+  UpdateChannelCheckResult,
+  UpdateChannelRelease,
+} from '../utils/updateChannel';
 import { AvatarRing } from './AvatarRing';
 
 type AdminTab = 'users' | 'invites' | 'integrations' | 'updates' | 'wordpress';
@@ -107,6 +117,7 @@ interface ServerOverview {
     aws: {
       region: string;
       bucket: string;
+      endpoint?: string;
       cloudFrontDomain: string;
       sesSender: string;
       s3Enabled: boolean;
@@ -160,6 +171,8 @@ interface ServerOverview {
     site: {
       version: string;
       channel: 'stable' | 'beta';
+      updateChannelUrl?: string;
+      autoCheckUpdates?: boolean;
       announcementBanner: string;
       maintenanceMode: boolean;
       realUsersOnly: boolean;
@@ -180,6 +193,8 @@ interface ServerOverview {
   envStatus: {
     awsCredentialsConfigured: boolean;
     awsRegionEnv: boolean;
+    awsEndpointEnv?: boolean;
+    awsBucketEnv?: boolean;
     supabaseUrlEnv: boolean;
     supabaseKeysEnv: boolean;
     wordpressEnv: boolean;
@@ -190,14 +205,6 @@ interface ServerOverview {
     fcmVapidConfigured?: boolean;
     fcmSenderConfigured?: boolean;
   };
-}
-
-interface UpdateCheckResult {
-  currentVersion: string;
-  latestVersion: string;
-  hasUpdate: boolean;
-  releaseDate: string;
-  changelog: string[];
 }
 
 interface WordPressPostPreview {
@@ -254,12 +261,13 @@ const LOCAL_STATE_KEY = 'lumina_admin_local_state_v1';
 
 const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
   aws: {
-    region: 'sa-east-1',
+    region: 'us-east-2',
     bucket: 'lumina-media-prod',
+    endpoint: 'https://jpllpvfunpsqexnvjgdt.storage.supabase.co/storage/v1/s3',
     cloudFrontDomain: 'cdn.lumina.social',
     sesSender: 'no-reply@lumina.social',
     s3Enabled: true,
-    cloudFrontEnabled: true,
+    cloudFrontEnabled: false,
     sesEnabled: false,
     rekognitionEnabled: true,
     lastVerifiedAt: null,
@@ -316,6 +324,8 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
   site: {
     version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
+    updateChannelUrl: '',
+    autoCheckUpdates: true,
     announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
     maintenanceMode: false,
     realUsersOnly: true,
@@ -494,8 +504,15 @@ export function AdminPanelView() {
     activateAdminProfileSession,
     loginWithGoogle,
     loginWithGoogleRedirect,
+    availableSiteUpdate,
+    setAvailableSiteUpdate,
+    adminRequestedTab,
+    setAdminRequestedTab,
   } = useSocial();
   const effectiveAdminEmail = configuredAdminEmail || ADMIN_EMAIL;
+  const envUpdateChannelUrl =
+    normalizeUpdateChannelUrl(import.meta.env.VITE_UPDATE_CHANNEL_URL) ||
+    getEnvUpdateChannelUrl();
 
   // Auth held strictly in React memory (never localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(() => adminMemoryToken);
@@ -572,12 +589,24 @@ export function AdminPanelView() {
   }, []);
 
   // Updates tab state
-  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateChannelCheckResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [downloadingCode, setDownloadingCode] = useState(false);
   const [customTermsDraft, setCustomTermsDraft] = useState<string | null>(null);
+  const [updateChannelUrlInput, setUpdateChannelUrlInput] = useState<string>(() =>
+    getConfiguredUpdateChannelUrl()
+  );
   const updateFileRef = useRef<HTMLInputElement | null>(null);
+  const lastAutoCheckKeyRef = useRef<string>('');
+  const lastFocusCheckAtRef = useRef<number>(0);
+  const envMountCheckStartedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!adminRequestedTab) return;
+    setActiveTab(adminRequestedTab);
+    setAdminRequestedTab(null);
+  }, [adminRequestedTab, setAdminRequestedTab]);
 
   const probeServerAuth = async (): Promise<{
     serverAvailable: boolean;
@@ -1256,6 +1285,9 @@ export function AdminPanelView() {
     const res = await authFetch('/api/admin/updates/site-flags', {
       method: 'PATCH',
       body: JSON.stringify({
+        channel: mergedSite.channel,
+        updateChannelUrl: mergedSite.updateChannelUrl ?? '',
+        autoCheckUpdates: mergedSite.autoCheckUpdates !== false,
         announcementBanner: mergedSite.announcementBanner,
         maintenanceMode: mergedSite.maintenanceMode,
         realUsersOnly: mergedSite.realUsersOnly,
@@ -1877,8 +1909,9 @@ export function AdminPanelView() {
       }
 
       if (provider === 'aws') {
-        const rawRegion = (overview?.state.aws.region || 'sa-east-1').trim().toLowerCase();
+        const rawRegion = (overview?.state.aws.region || 'us-east-2').trim().toLowerCase();
         const rawBucket = (overview?.state.aws.bucket || 'lumina-media-prod').trim().toLowerCase();
+        const rawEndpoint = (overview?.state.aws.endpoint || '').trim().replace(/\/+$/, '');
         const rawCf = (overview?.state.aws.cloudFrontDomain || '')
           .trim()
           .toLowerCase()
@@ -1893,10 +1926,17 @@ export function AdminPanelView() {
 
         if (!validRegion || !validBucket) {
           const invalidMsg = !validRegion
-            ? `Região AWS inválida ("${rawRegion}"). Use ex.: sa-east-1 ou us-east-1.`
-            : `Nome de bucket S3 inválido ("${rawBucket}"). Use 3 a 63 caracteres minúsculos, números, pontos ou hífens.`;
+            ? `Região S3 inválida ("${rawRegion}"). Use ex.: us-east-2, sa-east-1 ou us-east-1.`
+            : `Nome de bucket S3 inválido ("${rawBucket}"). Use 3 a 63 caracteres minúsculos, números, pontos ou hífens (ex.: lumina-media).`;
           setAwsTestStatus(invalidMsg);
-          showToast(!validRegion ? 'Região AWS inválida' : 'Nome de bucket S3 inválido');
+          showToast(!validRegion ? 'Região S3 inválida' : 'Nome de bucket S3 inválido');
+          return;
+        }
+
+        if (rawEndpoint && !/^https:\/\/[a-z0-9.-]+/i.test(rawEndpoint)) {
+          const invalidEp = 'Informe um Endpoint S3 HTTPS válido (ex.: https://jpllpvfunpsqexnvjgdt.storage.supabase.co/storage/v1/s3).';
+          setAwsTestStatus(invalidEp);
+          showToast('Endpoint S3 inválido');
           return;
         }
 
@@ -1908,7 +1948,7 @@ export function AdminPanelView() {
             const extStatus = await fetchMediaDeliveryStatus(configuredExternalS3Api);
             if (extStatus?.awsCredentialsConfigured) {
               setAwsTestStatus(
-                `Servidor Node S3 conectado em ${configuredExternalS3Api} (s3://${extStatus.bucket} · ${extStatus.region})${
+                `Servidor Node S3 conectado em ${configuredExternalS3Api} (${extStatus.endpoint || `s3://${extStatus.bucket}`} · ${extStatus.region})${
                   extStatus.cloudFrontActive ? ' · CloudFront ativo' : ''
                 }. Uploads de imagem e vídeo usarão este servidor.`
               );
@@ -1918,7 +1958,9 @@ export function AdminPanelView() {
           }
 
           const origin = typeof window !== 'undefined' ? window.location.origin : 'este domínio';
-          const s3Url = `https://${rawBucket}.s3.${rawRegion}.amazonaws.com/`;
+          const s3Url = rawEndpoint
+            ? `${rawEndpoint}/${encodeURIComponent(rawBucket)}`
+            : `https://${rawBucket}.s3.${rawRegion}.amazonaws.com/`;
           const apiHint = configuredExternalS3Api
             ? ` (a API ${configuredExternalS3Api}/api/media/status não respondeu como conectado)`
             : probeResult.diag
@@ -1936,11 +1978,11 @@ export function AdminPanelView() {
 
           try {
             const corsRes = await fetch(s3Url, { method: 'HEAD', mode: 'cors', cache: 'no-store' });
-            if (corsRes.status === 200 || corsRes.status === 403) {
+            if (corsRes.status === 200 || corsRes.status === 403 || corsRes.status === 400) {
               setAwsTestStatus(
-                `Bucket s3://${rawBucket} (${rawRegion}) encontrado na AWS e com CORS ativo para ${origin} (HTTP ${corsRes.status})${cfNote}. Atenção: este endereço (${origin}) é estático${apiHint}; para autenticar chaves AWS_ACCESS_KEY_ID e gerar uploads assinados, rode com servidor Node.js (npm start).`
+                `Endpoint S3 ${s3Url} (${rawRegion}) alcançável para ${origin} (HTTP ${corsRes.status})${cfNote}. Atenção: este endereço (${origin}) está em modo estático${apiHint}; para assinar uploads com AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY, conecte o servidor Node.js (npm start).`
               );
-              showToast(`Bucket s3://${rawBucket} encontrado com CORS OK!`);
+              showToast(`Endpoint S3 alcançável (${rawRegion})!`);
               return;
             }
             if (corsRes.status === 404) {
@@ -2332,35 +2374,42 @@ export function AdminPanelView() {
     }
   };
 
-  const handleCheckUpdates = async () => {
-    if (!authStatus.serverAvailable) {
-      const currentVersion = overview?.state.site.version || LUMINA_CURRENT_RELEASE_VERSION;
-      const latestVersion = LUMINA_CURRENT_RELEASE_VERSION;
-      const result: UpdateCheckResult = {
-        currentVersion,
-        latestVersion,
-        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-        releaseDate: '2026-11-29',
-        changelog: LUMINA_260_RELEASE_NOTES,
-      };
-      setUpdateCheck(result);
-      showToast(
-        result.hasUpdate
-          ? `Nova versão v${result.latestVersion} disponível`
-          : 'O site já está na versão mais recente'
-      );
-      return;
-    }
+  const runUpdateChannelCheck = async (options?: {
+    silent?: boolean;
+    channelOverride?: 'stable' | 'beta';
+    channelUrlOverride?: string;
+  }) => {
+    const targetVersion =
+      overview?.state.site.version || siteMeta.version || LUMINA_CURRENT_RELEASE_VERSION;
+    const targetChannel =
+      options?.channelOverride ||
+      overview?.state.site.channel ||
+      siteMeta.channel ||
+      'stable';
+    const targetUrl =
+      options?.channelUrlOverride !== undefined
+        ? options.channelUrlOverride
+        : overview?.state.site.updateChannelUrl ||
+          updateChannelUrlInput ||
+          envUpdateChannelUrl;
 
     setCheckingUpdates(true);
     try {
-      const res = await authFetch('/api/admin/updates/check');
-      if (res.ok) {
-        const data = (await res.json()) as UpdateCheckResult;
-        setUpdateCheck(data);
+      const result = await checkSiteUpdateChannel({
+        currentVersion: targetVersion,
+        channel: targetChannel,
+        channelUrl: targetUrl,
+        serverAvailable: authStatus.serverAvailable,
+        authFetch,
+      });
+      setUpdateCheck(result);
+      setAvailableSiteUpdate(result);
+      if (result.error && !options?.silent) {
+        showToast(result.error);
+      } else if (!options?.silent) {
         showToast(
-          data.hasUpdate
-            ? `Nova versão v${data.latestVersion} disponível`
+          result.hasUpdate
+            ? `Nova atualização disponível: v${result.latestVersion}`
             : 'O site já está na versão mais recente'
         );
       }
@@ -2368,6 +2417,91 @@ export function AdminPanelView() {
       setCheckingUpdates(false);
     }
   };
+
+  useEffect(() => {
+    if (envMountCheckStartedRef.current) return;
+    if (!envUpdateChannelUrl && !updateChannelUrlInput) return;
+    envMountCheckStartedRef.current = true;
+    void runUpdateChannelCheck({
+      silent: true,
+      channelUrlOverride: updateChannelUrlInput || envUpdateChannelUrl,
+    });
+  }, [envUpdateChannelUrl, updateChannelUrlInput]);
+
+  const handleCheckUpdates = async () => {
+    await runUpdateChannelCheck({ silent: false });
+  };
+
+  const handleSwitchUpdateChannel = async (nextChannel: 'stable' | 'beta') => {
+    await persistSiteRulesAndFlags({ channel: nextChannel });
+    await runUpdateChannelCheck({ silent: true, channelOverride: nextChannel });
+    showToast(
+      nextChannel === 'beta'
+        ? 'Canal Beta ativado — verificando novas versões'
+        : 'Canal Estável ativado — verificando novas versões'
+    );
+  };
+
+  const handleSaveUpdateChannelUrl = async (overrideUrl?: string) => {
+    const raw = overrideUrl !== undefined ? overrideUrl : updateChannelUrlInput;
+    const trimmed = raw.trim();
+    if (trimmed && !normalizeUpdateChannelUrl(trimmed)) {
+      showToast('Informe uma URL válida (https://... ou /caminho.json)');
+      return;
+    }
+    const saved = setConfiguredUpdateChannelUrl(trimmed);
+    setUpdateChannelUrlInput(saved);
+    await persistSiteRulesAndFlags({ updateChannelUrl: saved });
+    await runUpdateChannelCheck({ silent: false, channelUrlOverride: saved });
+  };
+
+  useEffect(() => {
+    if (!overview?.state?.site) return;
+    if (typeof overview.state.site.updateChannelUrl === 'string') {
+      const serverUrl = overview.state.site.updateChannelUrl.trim();
+      if (serverUrl) {
+        setConfiguredUpdateChannelUrl(serverUrl);
+        setUpdateChannelUrlInput(serverUrl);
+      }
+    }
+    if (overview.state.site.autoCheckUpdates === false) return;
+    const checkKey = `${overview.state.site.version}|${overview.state.site.channel}|${
+      overview.state.site.updateChannelUrl || ''
+    }`;
+    if (lastAutoCheckKeyRef.current === checkKey) return;
+    lastAutoCheckKeyRef.current = checkKey;
+    void runUpdateChannelCheck({ silent: true });
+  }, [
+    overview?.state?.site?.version,
+    overview?.state?.site?.channel,
+    overview?.state?.site?.updateChannelUrl,
+    overview?.state?.site?.autoCheckUpdates,
+    authStatus.serverAvailable,
+  ]);
+
+  useEffect(() => {
+    if (!overview?.state?.site || overview.state.site.autoCheckUpdates === false) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusCheckAtRef.current < 60_000) return;
+      lastFocusCheckAtRef.current = now;
+      void runUpdateChannelCheck({ silent: true });
+    };
+    const timer = window.setInterval(() => {
+      void runUpdateChannelCheck({ silent: true });
+    }, 5 * 60 * 1000);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [
+    overview?.state?.site?.version,
+    overview?.state?.site?.channel,
+    overview?.state?.site?.updateChannelUrl,
+    overview?.state?.site?.autoCheckUpdates,
+    authStatus.serverAvailable,
+  ]);
 
   const applyLocalUpdatePayload = async (pkg: {
     version?: string;
@@ -2503,31 +2637,47 @@ export function AdminPanelView() {
     setUpdateCheck((uc) =>
       uc ? { ...uc, currentVersion: nextSite.version, hasUpdate: false } : uc
     );
+    setAvailableSiteUpdate((uc) =>
+      uc ? { ...uc, currentVersion: nextSite.version, hasUpdate: false } : uc
+    );
     await refreshSiteMeta();
     showToast(`Atualização v${nextSite.version} aplicada e ativa no site`);
   };
 
-  const handleApplyRemoteUpdate = async () => {
-    if (!updateCheck) return;
-    if (!authStatus.serverAvailable) {
-      await applyLocalUpdatePayload({
-        version: updateCheck.latestVersion,
-        source: 'remote',
-        notes: updateCheck.changelog,
-        configPatch: {
-          announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
-          maintenanceMode: false,
-          features: {
-            showSuggestions: true,
-            enableTextPosts: true,
-            enableStoryMusic: true,
-            enableStoryTemplates: true,
-            enableCalls: true,
-            showVersionBadge: true,
-          },
-          clearCaches: true,
+  const handleApplyChannelRelease = async (releaseOverride?: UpdateChannelRelease) => {
+    const targetVersion = releaseOverride?.version || updateCheck?.latestVersion;
+    const targetChannel = releaseOverride?.channel || updateCheck?.channel || 'stable';
+    const targetNotes = releaseOverride?.notes || updateCheck?.changelog || LUMINA_260_RELEASE_NOTES;
+    const targetPatch = releaseOverride?.configPatch || updateCheck?.configPatch;
+    if (!targetVersion) return;
+
+    const payload = {
+      version: targetVersion,
+      source: 'remote' as const,
+      channel: targetChannel,
+      notes: targetNotes,
+      configPatch: {
+        announcementBanner:
+          targetPatch?.announcementBanner ||
+          `Lumina v${targetVersion} ativa — bate-papo instantâneo, canal de atualizações e envio otimizado de mídia.`,
+        maintenanceMode: targetPatch?.maintenanceMode ?? false,
+        realUsersOnly: targetPatch?.realUsersOnly,
+        videoRules: targetPatch?.videoRules,
+        features: targetPatch?.features || {
+          showSuggestions: true,
+          enableTextPosts: true,
+          enableStoryMusic: true,
+          enableStoryTemplates: true,
+          enableCalls: true,
+          showVersionBadge: true,
         },
-      });
+        contentModeration: targetPatch?.contentModeration,
+        clearCaches: targetPatch?.clearCaches !== false,
+      },
+    };
+
+    if (!authStatus.serverAvailable) {
+      await applyLocalUpdatePayload(payload);
       return;
     }
 
@@ -2535,24 +2685,7 @@ export function AdminPanelView() {
     try {
       const res = await authFetch('/api/admin/updates/apply', {
         method: 'POST',
-        body: JSON.stringify({
-          version: updateCheck.latestVersion,
-          source: 'remote',
-          notes: updateCheck.changelog,
-          configPatch: {
-            announcementBanner: `Lumina v${updateCheck.latestVersion} ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.`,
-            maintenanceMode: false,
-            features: {
-              showSuggestions: true,
-              enableTextPosts: true,
-              enableStoryMusic: true,
-              enableStoryTemplates: true,
-              enableCalls: true,
-              showVersionBadge: true,
-            },
-            clearCaches: true,
-          },
-        }),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         const data = (await res.json()) as {
@@ -2577,7 +2710,22 @@ export function AdminPanelView() {
           fcmVapidKey: data.fcm?.vapidKey,
         });
         setUpdateCheck((prev) =>
-          prev ? { ...prev, currentVersion: data.site.version, hasUpdate: false } : prev
+          prev
+            ? {
+                ...prev,
+                currentVersion: data.site.version,
+                hasUpdate: compareSemver(prev.latestVersion, data.site.version) > 0,
+              }
+            : prev
+        );
+        setAvailableSiteUpdate((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentVersion: data.site.version,
+                hasUpdate: compareSemver(prev.latestVersion, data.site.version) > 0,
+              }
+            : prev
         );
         await refreshSiteMeta();
         showToast(`Atualização v${data.site.version} aplicada e ativa no site`);
@@ -2585,6 +2733,10 @@ export function AdminPanelView() {
     } finally {
       setApplyingUpdate(false);
     }
+  };
+
+  const handleApplyRemoteUpdate = async () => {
+    await handleApplyChannelRelease();
   };
 
   const handleUploadUpdateFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2645,23 +2797,28 @@ export function AdminPanelView() {
         syncCloud: true,
         fcmVapidKey: data.fcm?.vapidKey,
       });
-      setUpdateCheck((prev) =>
-        prev
-          ? {
-              ...prev,
-              currentVersion: data.site!.version,
-              hasUpdate: compareSemver(prev.latestVersion, data.site!.version) > 0,
-            }
-          : {
-              currentVersion: data.site!.version,
-              latestVersion: data.site!.version,
-              hasUpdate: false,
-              releaseDate: new Date().toISOString().slice(0, 10),
-              changelog: Array.isArray(parsed.notes)
-                ? parsed.notes.filter((n): n is string => typeof n === 'string')
-                : [],
-            }
-      );
+      const nextResult: UpdateChannelCheckResult = updateCheck
+        ? {
+            ...updateCheck,
+            currentVersion: data.site!.version,
+            hasUpdate: compareSemver(updateCheck.latestVersion, data.site!.version) > 0,
+          }
+        : {
+            currentVersion: data.site!.version,
+            latestVersion: data.site!.version,
+            hasUpdate: false,
+            releaseDate: new Date().toISOString().slice(0, 10),
+            channel: data.site!.channel || 'stable',
+            channelName: 'Canal Oficial Lumina',
+            changelog: Array.isArray(parsed.notes)
+              ? parsed.notes.filter((n): n is string => typeof n === 'string')
+              : [],
+            availableReleases: [],
+            checkedAt: Date.now(),
+            sourceUrl: 'upload',
+          };
+      setUpdateCheck(nextResult);
+      setAvailableSiteUpdate(nextResult);
       await refreshSiteMeta();
       showToast(`Pacote v${data.site.version} instalado e aplicado com sucesso`);
     } catch {
@@ -3368,9 +3525,10 @@ GEMINI_API_KEY=
 ADMIN_PASSCODE=
 SESSION_SECRET=
 
-# AWS S3 & CloudFront
-AWS_REGION=${quoteEnv(sanitizeEnvVal(cur.aws.region || 'sa-east-1'))}
+# AWS S3, CloudFront & Protocolo S3 (ex.: Supabase Storage S3)
+AWS_REGION=${quoteEnv(sanitizeEnvVal(cur.aws.region || 'us-east-2'))}
 AWS_S3_BUCKET=${quoteEnv(sanitizeEnvVal(cur.aws.bucket))}
+AWS_S3_ENDPOINT=${quoteEnv(sanitizeEnvVal(cur.aws.endpoint || ''))}
 AWS_CLOUDFRONT_DOMAIN=${quoteEnv(sanitizeEnvVal(cur.aws.cloudFrontDomain))}
 AWS_ACCESS_KEY_ID=
 AWS_SECRET_ACCESS_KEY=
@@ -3807,7 +3965,19 @@ ${itemsXml}
           </h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {(updateCheck?.hasUpdate || availableSiteUpdate?.hasUpdate) && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('updates')}
+              className="inline-flex h-10 items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/70"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5 shrink-0" />
+              <span className="tabular-nums">
+                Nova versão v{(updateCheck || availableSiteUpdate)?.latestVersion}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => loadOverview()}
@@ -3847,6 +4017,7 @@ ${itemsXml}
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
+          const showUpdateAlert = tab.id === 'updates' && Boolean(updateCheck?.hasUpdate);
           return (
             <button
               key={tab.id}
@@ -3862,10 +4033,40 @@ ${itemsXml}
             >
               <Icon className="h-4 w-4" />
               <span>{tab.label}</span>
+              {showUpdateAlert && (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-600 dark:text-sky-400"
+                  aria-label="Nova atualização disponível"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
+                  Nova
+                </span>
+              )}
             </button>
           );
         })}
       </div>
+
+      {updateCheck?.hasUpdate && activeTab !== 'updates' && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/35 bg-sky-50/80 px-4 py-3 dark:border-sky-500/30 dark:bg-sky-950/25">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ArrowDownToLine className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+            <p className="truncate text-xs font-semibold text-sky-950 dark:text-sky-100">
+              Nova atualização disponível:{' '}
+              <span className="font-mono tabular-nums">v{updateCheck.latestVersion}</span>
+              {' · '}
+              Canal {updateCheck.channel === 'beta' ? 'Beta' : 'Estável'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('updates')}
+            className="inline-flex h-8 shrink-0 items-center rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700"
+          >
+            Ver atualização
+          </button>
+        </div>
+      )}
 
       {/* TAB 1: USERS MANAGEMENT */}
       {activeTab === 'users' && (
@@ -5034,10 +5235,10 @@ ${itemsXml}
                 </span>
                 <div>
                   <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-                    Integração AWS Cloud
+                    Integração S3 &amp; Supabase Storage
                   </h2>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    S3 Storage · CloudFront CDN · SES E-mail · Rekognition
+                    Protocolo S3 (Amazon S3 ou Supabase Storage S3) · CloudFront CDN · Moderação
                   </p>
                 </div>
               </div>
@@ -5049,15 +5250,15 @@ ${itemsXml}
                 }`}
               >
                 {overview?.envStatus.awsCredentialsConfigured
-                  ? 'Credenciais no servidor'
-                  : 'Modo configuração'}
+                  ? 'Credenciais S3 no servidor'
+                  : 'Aguardando chaves no servidor'}
               </span>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="block space-y-1">
                 <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
-                  Região AWS
+                  Região S3
                 </span>
                 <select
                   value={state.aws.region}
@@ -5076,16 +5277,28 @@ ${itemsXml}
                   }
                   className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
                 >
+                  <option value="us-east-2">us-east-2 (Ohio / Supabase S3)</option>
                   <option value="sa-east-1">sa-east-1 (São Paulo)</option>
                   <option value="us-east-1">us-east-1 (N. Virginia)</option>
                   <option value="us-west-2">us-west-2 (Oregon)</option>
                   <option value="eu-west-1">eu-west-1 (Irlanda)</option>
+                  <option value="eu-central-1">eu-central-1 (Frankfurt)</option>
+                  {![
+                    'us-east-2',
+                    'sa-east-1',
+                    'us-east-1',
+                    'us-west-2',
+                    'eu-west-1',
+                    'eu-central-1',
+                  ].includes(state.aws.region) && (
+                    <option value={state.aws.region}>{state.aws.region}</option>
+                  )}
                 </select>
               </label>
 
               <label className="block space-y-1">
                 <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
-                  Bucket Amazon S3
+                  Nome do Bucket S3
                 </span>
                 <input
                   type="text"
@@ -5103,13 +5316,39 @@ ${itemsXml}
                         : prev
                     )
                   }
+                  placeholder="lumina-media-prod"
                   className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                />
+              </label>
+
+              <label className="block space-y-1 sm:col-span-2">
+                <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                  Ponto final S3 (Endpoint — deixe vazio para AWS S3 padrão)
+                </span>
+                <input
+                  type="url"
+                  value={state.aws.endpoint || ''}
+                  onChange={(e) =>
+                    setOverview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            state: {
+                              ...prev.state,
+                              aws: { ...prev.state.aws, endpoint: e.target.value },
+                            },
+                          }
+                        : prev
+                    )
+                  }
+                  placeholder="https://jpllpvfunpsqexnvjgdt.storage.supabase.co/storage/v1/s3"
+                  className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
                 />
               </label>
 
               <label className="block space-y-1">
                 <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
-                  Domínio CloudFront CDN
+                  Domínio CloudFront CDN (opcional)
                 </span>
                 <input
                   type="text"
@@ -5172,7 +5411,7 @@ ${itemsXml}
             {/* AWS Service Toggles */}
             <div className="grid grid-cols-2 gap-2 pt-1">
               {[
-                { key: 's3Enabled' as const, label: 'Amazon S3 Mídia' },
+                { key: 's3Enabled' as const, label: 'Armazenamento S3 Mídia' },
                 { key: 'cloudFrontEnabled' as const, label: 'CloudFront CDN' },
                 { key: 'sesEnabled' as const, label: 'Amazon SES E-mail' },
                 { key: 'rekognitionEnabled' as const, label: 'Moderação Rekognition' },
@@ -5204,15 +5443,21 @@ ${itemsXml}
               ))}
             </div>
 
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Vídeos dos Reels são enviados automaticamente para{' '}
-              <code className="font-mono">s3://{state.aws.bucket}/reels/</code> e entregues via
-              CloudFront CDN ou URLs assinadas S3 com suporte a HTTP Range (ou streaming direto do
-              servidor enquanto as chaves{' '}
-              <code className="font-mono">AWS_ACCESS_KEY_ID</code> e{' '}
-              <code className="font-mono">AWS_SECRET_ACCESS_KEY</code> não estiverem definidas nos
-              Segredos do servidor).
-            </p>
+            <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+              <p>
+                Vídeos dos Reels e mídias são enviados para{' '}
+                <code className="font-mono text-zinc-900 dark:text-zinc-200">
+                  {state.aws.endpoint
+                    ? `${state.aws.endpoint.replace(/\/+$/, '')}/${state.aws.bucket}/`
+                    : `s3://${state.aws.bucket}/reels/`}
+                </code>
+                . Defina{' '}
+                <code className="font-mono text-zinc-900 dark:text-zinc-200">AWS_ACCESS_KEY_ID</code>{' '}
+                (ID da chave S3) e{' '}
+                <code className="font-mono text-zinc-900 dark:text-zinc-200">AWS_SECRET_ACCESS_KEY</code>{' '}
+                (Chave secreta S3) nos Segredos do servidor para autenticar o protocolo S3.
+              </p>
+            </div>
 
             {awsTestStatus && (
               <p className="rounded-xl bg-zinc-100 px-3 py-2 text-xs text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
@@ -5226,7 +5471,31 @@ ${itemsXml}
                 onClick={() => saveIntegrations({ aws: state.aws })}
                 className="h-10 rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
               >
-                Salvar AWS
+                Salvar S3
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const refMatch = state.supabase.projectUrl.match(
+                    /^https:\/\/([a-z0-9-]+)\.supabase\.co/i
+                  );
+                  const sbRef = refMatch?.[1] || 'jpllpvfunpsqexnvjgdt';
+                  const sbEndpoint = `https://${sbRef}.storage.supabase.co/storage/v1/s3`;
+                  const nextAws = {
+                    ...state.aws,
+                    region: 'us-east-2',
+                    endpoint: sbEndpoint,
+                    s3Enabled: true,
+                    cloudFrontEnabled: false,
+                  };
+                  setOverview((prev) =>
+                    prev ? { ...prev, state: { ...prev.state, aws: nextAws } } : prev
+                  );
+                  void saveIntegrations({ aws: nextAws });
+                }}
+                className="h-10 rounded-xl border border-sky-200 bg-sky-50 px-3.5 text-xs font-semibold text-sky-700 hover:bg-sky-100 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/70"
+              >
+                Aplicar Supabase S3 (us-east-2)
               </button>
               <button
                 type="button"
@@ -5773,20 +6042,29 @@ ${itemsXml}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Left 2 Columns: Check, Download Source Code, Upload Update */}
           <div className="space-y-6 lg:col-span-2">
-            {/* Version & Remote Check */}
+            {/* Version & Automated Update Channel */}
             <section className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <p className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
                     Versão instalada no site
                   </p>
-                  <div className="mt-1 flex items-baseline gap-3">
+                  <div className="mt-1 flex flex-wrap items-baseline gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
                     <span className="font-mono text-2xl font-bold text-zinc-950 tabular-nums dark:text-white">
                       v{state.site.version}
                     </span>
-                    <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                      Canal {state.site.channel}
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Canal {state.site.channel === 'beta' ? 'Beta' : 'Estável'}
                     </span>
+                    {updateCheck?.checkedAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">
+                          Verificado {formatRelativeTime(updateCheck.checkedAt)}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -5800,7 +6078,7 @@ ${itemsXml}
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`}
                     />
-                    <span>Buscar novas atualizações</span>
+                    <span>Verificar agora</span>
                   </button>
 
                   <button
@@ -5832,38 +6110,243 @@ ${itemsXml}
               </div>
 
               {updateCheck && (
-                <div className="mt-5 rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/60">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <CheckCircle2
-                        className={`h-4 w-4 ${
-                          updateCheck.hasUpdate ? 'text-sky-600' : 'text-emerald-600'
-                        }`}
-                      />
-                      <span className="text-sm font-semibold text-zinc-950 dark:text-white">
-                        {updateCheck.hasUpdate
-                          ? `Atualização v${updateCheck.latestVersion} disponível (${updateCheck.releaseDate})`
-                          : `Versão v${updateCheck.currentVersion} está atualizada`}
-                      </span>
+                <div
+                  className={`mt-5 rounded-xl border p-4 ${
+                    updateCheck.hasUpdate
+                      ? 'border-sky-500/40 bg-sky-50/75 dark:border-sky-500/35 dark:bg-sky-950/25'
+                      : 'border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/60'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2
+                          className={`h-4 w-4 shrink-0 ${
+                            updateCheck.hasUpdate
+                              ? 'text-sky-600 dark:text-sky-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        />
+                        <span className="text-sm font-bold text-zinc-950 dark:text-white">
+                          {updateCheck.hasUpdate
+                            ? 'Nova atualização disponível'
+                            : `Site atualizado (v${updateCheck.currentVersion})`}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                        {updateCheck.hasUpdate ? (
+                          <>
+                            <span className="font-mono font-semibold text-zinc-900 tabular-nums dark:text-zinc-100">
+                              v{updateCheck.currentVersion} → v{updateCheck.latestVersion}
+                            </span>
+                            {' · '}
+                            <span>{updateCheck.title || `Versão ${updateCheck.latestVersion}`}</span>
+                            {' · '}
+                            <span className="tabular-nums">{updateCheck.releaseDate}</span>
+                          </>
+                        ) : (
+                          <>
+                            Nenhuma atualização pendente no canal{' '}
+                            {updateCheck.channel === 'beta' ? 'Beta' : 'Estável'} (
+                            <span className="font-mono">{updateCheck.channelName}</span>)
+                          </>
+                        )}
+                      </p>
                     </div>
                     {updateCheck.hasUpdate && (
                       <button
                         type="button"
                         disabled={applyingUpdate}
                         onClick={handleApplyRemoteUpdate}
-                        className="h-9 rounded-lg bg-sky-600 px-3.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                        className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                       >
-                        {applyingUpdate ? 'Aplicando...' : 'Aplicar atualização'}
+                        <ArrowDownToLine className="h-3.5 w-3.5" />
+                        <span>
+                          {applyingUpdate
+                            ? 'Aplicando...'
+                            : `Atualizar para v${updateCheck.latestVersion}`}
+                        </span>
                       </button>
                     )}
                   </div>
-                  <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-zinc-600 dark:text-zinc-300">
+                  {updateCheck.error && (
+                    <p className="mt-2 text-xs font-medium text-rose-600 dark:text-rose-400">
+                      {updateCheck.error}
+                    </p>
+                  )}
+                  <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-zinc-700 dark:text-zinc-300">
                     {updateCheck.changelog.map((line, i) => (
                       <li key={i}>{line}</li>
                     ))}
                   </ul>
                 </div>
               )}
+
+              {/* Site Update Channel Settings & Release Feed */}
+              <div className="mt-5 space-y-4 border-t border-zinc-100 pt-5 dark:border-zinc-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
+                      Canal de Atualização do Site
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                      Sempre que uma nova versão for publicada no canal escolhido, ela aparecerá automaticamente aqui como Nova atualização disponível.
+                    </p>
+                  </div>
+
+                  <div className="inline-flex rounded-xl bg-zinc-100 p-1 dark:bg-zinc-900">
+                    {(
+                      [
+                        { id: 'stable' as const, label: 'Estável' },
+                        { id: 'beta' as const, label: 'Beta' },
+                      ] as const
+                    ).map((ch) => {
+                      const selected = (state.site.channel || 'stable') === ch.id;
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => handleSwitchUpdateChannel(ch.id)}
+                          className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                            selected
+                              ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                              : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
+                          }`}
+                        >
+                          {ch.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 px-3.5 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                  <span>Verificar atualizações automaticamente ao abrir o Painel ADM</span>
+                  <input
+                    type="checkbox"
+                    checked={state.site.autoCheckUpdates !== false}
+                    onChange={(e) =>
+                      persistSiteRulesAndFlags({ autoCheckUpdates: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-sky-600"
+                  />
+                </label>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                    URL do manifesto do canal de atualizações (opcional)
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={updateChannelUrlInput}
+                      onChange={(e) => setUpdateChannelUrlInput(e.target.value)}
+                      placeholder={`Padrão integrado (${DEFAULT_PUBLIC_CHANNEL_PATH}) ou https://.../lumina-updates-channel.json`}
+                      className="h-10 min-w-[220px] flex-1 rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveUpdateChannelUrl()}
+                      className="h-10 rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
+                    >
+                      Salvar canal
+                    </button>
+                    {updateChannelUrlInput.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleSaveUpdateChannelUrl('')}
+                        className="h-10 rounded-xl border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                      >
+                        Restaurar padrão
+                      </button>
+                    )}
+                  </div>
+                  {envUpdateChannelUrl && (
+                    <p className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Canal via ambiente (VITE_UPDATE_CHANNEL_URL): {envUpdateChannelUrl}
+                    </p>
+                  )}
+                </div>
+
+                {updateCheck && updateCheck.availableReleases.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <p className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Versões disponíveis no canal
+                    </p>
+                    <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+                      {updateCheck.availableReleases.map((rel) => {
+                        const cmp = compareSemver(rel.version, state.site.version);
+                        const isInstalled = cmp === 0;
+                        const isNewer = cmp > 0;
+                        return (
+                          <div
+                            key={`${rel.channel}:${rel.version}`}
+                            className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-mono font-bold text-zinc-950 tabular-nums dark:text-white">
+                                  v{rel.version}
+                                </span>
+                                <span aria-hidden="true" className="text-zinc-400">
+                                  ·
+                                </span>
+                                <span className="text-zinc-500 dark:text-zinc-400">
+                                  {rel.channel === 'beta' ? 'Beta' : 'Estável'}
+                                </span>
+                                <span aria-hidden="true" className="text-zinc-400">
+                                  ·
+                                </span>
+                                <span className="text-zinc-500 tabular-nums dark:text-zinc-400">
+                                  {rel.releaseDate}
+                                </span>
+                                {isNewer && (
+                                  <>
+                                    <span aria-hidden="true" className="text-zinc-400">
+                                      ·
+                                    </span>
+                                    <span className="font-semibold text-sky-600 dark:text-sky-400">
+                                      Nova atualização disponível
+                                    </span>
+                                  </>
+                                )}
+                                {isInstalled && (
+                                  <>
+                                    <span aria-hidden="true" className="text-zinc-400">
+                                      ·
+                                    </span>
+                                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                      Instalada
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              <p className="mt-0.5 truncate text-xs text-zinc-600 dark:text-zinc-400">
+                                {rel.title || rel.notes[0]}
+                              </p>
+                            </div>
+
+                            {!isInstalled && (
+                              <button
+                                type="button"
+                                disabled={applyingUpdate}
+                                onClick={() => handleApplyChannelRelease(rel)}
+                                className={`h-8 shrink-0 rounded-lg px-3 text-xs font-semibold disabled:opacity-50 ${
+                                  isNewer
+                                    ? 'bg-sky-600 text-white hover:bg-sky-700'
+                                    : 'border border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900'
+                                }`}
+                              >
+                                {isNewer ? 'Atualizar' : 'Aplicar'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Upload Update Package */}

@@ -1,4 +1,4 @@
-import { AlertTriangle, RefreshCw, Shield, Sparkles, Type, X } from 'lucide-react';
+import { AlertTriangle, ArrowDownToLine, RefreshCw, Shield, Sparkles, Type, X } from 'lucide-react';
 import { Component, ErrorInfo, ReactNode, useEffect, useMemo, useState } from 'react';
 import { AdminPanelView } from './components/AdminPanelView';
 import { AuthView } from './components/AuthView';
@@ -148,6 +148,10 @@ function LuminaShell() {
     isExclusiveAdmin,
     setupState,
     handlePushNavigationUrl,
+    availableSiteUpdate,
+    siteUpdateDismissedVersion,
+    dismissSiteUpdateNotice,
+    setAdminRequestedTab,
   } = useSocial();
   const canSeeAdminEntry = isExclusiveAdmin;
   const [createMode, setCreateMode] = useState<'post' | 'text' | 'story' | 'reel'>('post');
@@ -233,6 +237,59 @@ function LuminaShell() {
       <Navigation onOpenCreate={() => openCreateWithMode('post')} />
 
       <OfflineIndicator />
+
+      {canSeeAdminEntry &&
+        availableSiteUpdate?.hasUpdate &&
+        siteUpdateDismissedVersion !== availableSiteUpdate.latestVersion && (
+          <div
+            role="status"
+            className="shrink-0 border-b border-sky-200 bg-sky-50/90 px-4 py-2 dark:border-sky-900/50 dark:bg-sky-950/35"
+          >
+            <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 text-xs text-sky-950 dark:text-sky-100">
+              <div className="flex min-w-0 items-center gap-2">
+                <ArrowDownToLine className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                <p className="truncate font-medium">
+                  <span className="font-semibold">Nova atualização disponível</span>
+                  <span className="mx-1.5 text-sky-400 dark:text-sky-600" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    v{siteMeta.version} → v{availableSiteUpdate.latestVersion}
+                  </span>
+                  <span
+                    className="mx-1.5 hidden text-sky-400 sm:inline dark:text-sky-600"
+                    aria-hidden="true"
+                  >
+                    ·
+                  </span>
+                  <span className="hidden text-sky-700 sm:inline dark:text-sky-300">
+                    Canal {availableSiteUpdate.channel === 'beta' ? 'Beta' : 'Estável'}
+                  </span>
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminRequestedTab('updates');
+                    setActiveNav('admin');
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-sky-700 dark:bg-sky-500 dark:text-zinc-950 dark:hover:bg-sky-400"
+                >
+                  <span>Ver atualização</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissSiteUpdateNotice(availableSiteUpdate.latestVersion)}
+                  aria-label="Dispensar aviso de nova versão"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-sky-700 transition-colors hover:bg-sky-100 dark:text-sky-300 dark:hover:bg-sky-900/50"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
       {siteMeta.announcementBanner.trim().length > 0 && (
         <div className="shrink-0 border-b border-zinc-200 bg-white px-4 py-2 text-center text-xs font-medium text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300">

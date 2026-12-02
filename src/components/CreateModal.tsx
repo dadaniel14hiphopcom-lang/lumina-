@@ -248,6 +248,8 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
     if (result.storageProvider === 'aws-cloudfront' || result.storageProvider === 'aws-s3') {
       showToast('Vídeo hospedado na Amazon AWS S3');
+    } else if (result.storageProvider === 'google-cloud-storage') {
+      showToast('Vídeo hospedado no Google Cloud Storage');
     } else if (result.storageProvider === 'server-disk') {
       showToast('Vídeo enviado para streaming de mídia');
     }

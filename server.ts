@@ -35,6 +35,7 @@ import {
   sanitizeAwsRegion,
   sanitizeCloudFrontDomain,
   sanitizeS3Bucket,
+  sanitizeS3Endpoint,
   uploadReelToS3,
 } from './server/s3Service.ts';
 import {
@@ -480,6 +481,7 @@ interface IntegrationState {
   aws: {
     region: string;
     bucket: string;
+    endpoint?: string;
     cloudFrontDomain: string;
     sesSender: string;
     s3Enabled: boolean;
@@ -533,6 +535,8 @@ interface IntegrationState {
   site: {
     version: string;
     channel: 'stable' | 'beta';
+    updateChannelUrl?: string;
+    autoCheckUpdates?: boolean;
     announcementBanner: string;
     maintenanceMode: boolean;
     realUsersOnly: boolean;
@@ -587,12 +591,15 @@ interface IntegrationState {
 
 const DEFAULT_ADMIN_STATE: IntegrationState = {
   aws: {
-    region: process.env.AWS_REGION || 'sa-east-1',
+    region: process.env.AWS_REGION || 'us-east-2',
     bucket: process.env.AWS_S3_BUCKET || 'lumina-media-prod',
+    endpoint:
+      process.env.AWS_S3_ENDPOINT ||
+      'https://jpllpvfunpsqexnvjgdt.storage.supabase.co/storage/v1/s3',
     cloudFrontDomain: process.env.AWS_CLOUDFRONT_DOMAIN || 'cdn.lumina.social',
     sesSender: 'no-reply@lumina.social',
     s3Enabled: true,
-    cloudFrontEnabled: true,
+    cloudFrontEnabled: false,
     sesEnabled: false,
     rekognitionEnabled: true,
     lastVerifiedAt: null,
@@ -652,6 +659,8 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
   site: {
     version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
+    updateChannelUrl: '',
+    autoCheckUpdates: true,
     announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
     maintenanceMode: false,
     realUsersOnly: true,
@@ -2140,6 +2149,7 @@ function resolveAwsMediaTarget(state: IntegrationState) {
   return resolveAwsS3Config({
     region: state.aws.region,
     bucket: state.aws.bucket,
+    endpoint: state.aws.endpoint,
     cloudFrontDomain: state.aws.cloudFrontDomain,
     cloudFrontEnabled: state.aws.cloudFrontEnabled,
   });
@@ -2158,7 +2168,10 @@ async function startServer() {
   app.use('/api/media', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Range');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Accept, Range, x-upload-id, x-chunk-index, x-upload-fast'
+    );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -2379,6 +2392,8 @@ async function startServer() {
       cloudFrontActive: awsReady && target.hasRealCloudFront,
       region: target.region,
       bucket: target.bucket,
+      endpoint: target.endpoint || null,
+      protocolMode: target.endpoint ? 's3-compatible-path-style' : 'aws-virtual-hosted',
       maxVideoSizeMB: state.site.videoRules.maxVideoSizeMB,
     });
   });
@@ -2434,8 +2449,10 @@ async function startServer() {
       ok: true,
       ...presigned,
       playbackUrl: resolveReelPlaybackUrl(objectKey, target),
+      storageProvider: target.hasRealCloudFront ? 'aws-cloudfront' : 'aws-s3',
       bucket: target.bucket,
       region: target.region,
+      endpoint: target.endpoint || null,
     });
   });
 
@@ -3428,6 +3445,8 @@ async function startServer() {
           process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
         ),
         awsRegionEnv: Boolean(process.env.AWS_REGION),
+        awsEndpointEnv: Boolean(process.env.AWS_S3_ENDPOINT),
+        awsBucketEnv: Boolean(process.env.AWS_S3_BUCKET),
         supabaseUrlEnv: Boolean(process.env.SUPABASE_URL),
         supabaseKeysEnv: Boolean(
           process.env.SUPABASE_ANON_KEY ||
@@ -3455,13 +3474,62 @@ async function startServer() {
     const body = req.body || {};
 
     if (body.aws && typeof body.aws === 'object') {
+      const rawRegion = String(body.aws.region ?? current.aws.region).trim();
+      const nextRegion = sanitizeAwsRegion(rawRegion, '__INVALID__');
+      if (nextRegion === '__INVALID__') {
+        res.status(400).json({
+          error: 'Região S3 inválida (ex.: us-east-2, sa-east-1, us-east-1).',
+        });
+        return;
+      }
+
+      const rawBucket = String(body.aws.bucket ?? current.aws.bucket).trim();
+      const nextBucket = sanitizeS3Bucket(rawBucket, '__INVALID__');
+      if (nextBucket === '__INVALID__') {
+        res.status(400).json({
+          error:
+            'Nome do bucket S3 inválido. Use 3 a 63 caracteres minúsculos, números, pontos ou hífens (ex.: lumina-media).',
+        });
+        return;
+      }
+
+      let nextEndpoint = current.aws.endpoint || '';
+      if (typeof body.aws.endpoint === 'string') {
+        const rawEndpoint = body.aws.endpoint.trim();
+        if (!rawEndpoint) {
+          nextEndpoint = '';
+        } else {
+          try {
+            const validated = await validateExternalUrl(rawEndpoint);
+            if (validated.protocol !== 'https:') {
+              res.status(400).json({ error: 'O Endpoint S3 deve usar HTTPS.' });
+              return;
+            }
+            const cleanEp = sanitizeS3Endpoint(
+              `${validated.origin}${validated.pathname}`,
+              '__INVALID__'
+            );
+            if (cleanEp === '__INVALID__') {
+              res.status(400).json({ error: 'Endpoint S3 inválido.' });
+              return;
+            }
+            nextEndpoint = cleanEp;
+          } catch (err) {
+            res.status(400).json({
+              error: err instanceof Error ? err.message : 'Endpoint S3 inválido.',
+            });
+            return;
+          }
+        }
+      }
+
       current.aws = {
         ...current.aws,
-        region: sanitizeIdentifier(String(body.aws.region || ''), current.aws.region),
-        bucket: sanitizeHost(String(body.aws.bucket || ''), current.aws.bucket),
-        cloudFrontDomain: sanitizeHost(
-          String(body.aws.cloudFrontDomain || ''),
-          current.aws.cloudFrontDomain
+        region: nextRegion,
+        bucket: nextBucket,
+        endpoint: nextEndpoint,
+        cloudFrontDomain: sanitizeCloudFrontDomain(
+          String(body.aws.cloudFrontDomain ?? current.aws.cloudFrontDomain)
         ),
         sesSender: String(body.aws.sesSender || current.aws.sesSender).slice(0, 120),
         s3Enabled: Boolean(body.aws.s3Enabled),
@@ -3630,7 +3698,7 @@ async function startServer() {
         if (sanitizeAwsRegion(awsInput.region, '__INVALID__') === '__INVALID__') {
           res.status(400).json({
             ok: false,
-            error: 'Região AWS inválida (ex.: sa-east-1, us-east-1).',
+            error: 'Região S3 inválida (ex.: us-east-2, sa-east-1, us-east-1).',
           });
           return;
         }
@@ -3640,9 +3708,40 @@ async function startServer() {
           res.status(400).json({
             ok: false,
             error:
-              'Nome do bucket S3 inválido. Use 3 a 63 caracteres minúsculos, números, pontos ou hífens.',
+              'Nome do bucket S3 inválido. Use 3 a 63 caracteres minúsculos, números, pontos ou hífens (ex.: lumina-media).',
           });
           return;
+        }
+      }
+
+      let resolvedEndpointOverride = state.aws.endpoint || '';
+      if (awsInput && typeof awsInput.endpoint === 'string') {
+        const rawEp = awsInput.endpoint.trim();
+        if (!rawEp) {
+          resolvedEndpointOverride = '';
+        } else {
+          try {
+            const validatedEp = await validateExternalUrl(rawEp);
+            if (validatedEp.protocol !== 'https:') {
+              res.status(400).json({ ok: false, error: 'O Endpoint S3 deve usar HTTPS.' });
+              return;
+            }
+            const cleanEp = sanitizeS3Endpoint(
+              `${validatedEp.origin}${validatedEp.pathname}`,
+              '__INVALID__'
+            );
+            if (cleanEp === '__INVALID__') {
+              res.status(400).json({ ok: false, error: 'Endpoint S3 inválido.' });
+              return;
+            }
+            resolvedEndpointOverride = cleanEp;
+          } catch (err) {
+            res.status(400).json({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Endpoint S3 inválido.',
+            });
+            return;
+          }
         }
       }
 
@@ -3659,6 +3758,7 @@ async function startServer() {
                 typeof awsInput.bucket === 'string'
                   ? sanitizeS3Bucket(awsInput.bucket, state.aws.bucket)
                   : state.aws.bucket,
+              endpoint: resolvedEndpointOverride,
               cloudFrontDomain:
                 typeof awsInput.cloudFrontDomain === 'string'
                   ? sanitizeCloudFrontDomain(awsInput.cloudFrontDomain)
@@ -3676,36 +3776,45 @@ async function startServer() {
       state.aws.lastVerifiedAt = Date.now();
       writeAdminState(state);
 
+      const endpointLabel = target.endpoint
+        ? `Protocolo S3 (${target.endpoint} · ${target.region} · bucket "${target.bucket}")`
+        : `${target.region} · s3://${target.bucket}`;
+
       if (!awsCreds) {
         res.json({
           ok: true,
           reachable: false,
-          statusLabel: `Servidor conectado, mas as chaves AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY não estão nos Segredos do servidor (${target.region} · s3://${target.bucket}). Modo local de disco permanece ativo.`,
+          statusLabel: `Configuração salva (${endpointLabel}), mas as chaves AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY ainda não estão definidas nos Segredos do servidor.`,
         });
         return;
       }
 
       try {
         const probe = await headS3Bucket(target);
+        const detailNote = probe.message ? ` (${probe.message})` : '';
         res.json({
           ok: true,
           reachable: probe.ok,
           httpStatus: probe.status,
           statusLabel: probe.ok
-            ? `Amazon S3 conectado em s3://${target.bucket} (${target.region})${
-                target.hasRealCloudFront ? ` · CloudFront: ${target.cloudFrontDomain}` : ' · Entrega com URL assinada S3'
+            ? `${target.endpoint ? 'Supabase Storage / S3 conectado' : 'Amazon S3 conectado'} em ${endpointLabel}${
+                target.hasRealCloudFront
+                  ? ` · CloudFront: ${target.cloudFrontDomain}`
+                  : ' · URLs assinadas S3 ativas'
               }`
             : probe.status === 403
-            ? `Credenciais AWS detectadas, mas o bucket s3://${target.bucket} retornou HTTP 403 (verifique permissões IAM s3:PutObject/GetObject/ListBucket).`
+            ? `Credenciais S3 detectadas, mas o bucket "${target.bucket}" retornou HTTP 403${detailNote}. Verifique as chaves S3 e permissões do bucket.`
+            : probe.status === 404
+            ? `Credenciais S3 válidas, mas o bucket "${target.bucket}" não foi encontrado em ${target.endpoint || 'AWS S3'} (HTTP 404). Crie o bucket "${target.bucket}" no Storage ou ajuste o nome exato do bucket.`
             : probe.status === 301
-            ? `Bucket s3://${target.bucket} existe em outra região AWS (ajuste a Região AWS e salve).`
-            : `Bucket s3://${target.bucket} retornou HTTP ${probe.status}.`,
+            ? `Bucket "${target.bucket}" existe em outra região (ajuste a Região S3 e salve).`
+            : `Endpoint S3 respondeu HTTP ${probe.status}${detailNote}.`,
         });
       } catch {
         res.json({
           ok: true,
           reachable: false,
-          statusLabel: `Credenciais AWS configuradas, mas não foi possível alcançar s3://${target.bucket} (${target.region}).`,
+          statusLabel: `Credenciais S3 configuradas, mas não foi possível alcançar ${endpointLabel}.`,
         });
       }
       return;
@@ -4270,17 +4379,86 @@ async function startServer() {
     });
   });
 
+  const readUpdateChannelManifest = () => {
+    const channelPath = path.join(ROOT_DIR, 'public', 'lumina-updates-channel.json');
+    try {
+      if (fs.existsSync(channelPath)) {
+        const raw = JSON.parse(fs.readFileSync(channelPath, 'utf8')) as {
+          channelName?: string;
+          updatedAt?: string;
+          channels?: Record<string, any>;
+          releases?: any[];
+        };
+        if (raw && (raw.channels || Array.isArray(raw.releases))) {
+          return raw;
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+    return {
+      channelName: 'Canal Oficial Lumina',
+      updatedAt: '2026-12-02T12:00:00Z',
+      channels: {
+        stable: {
+          version: LUMINA_CURRENT_RELEASE_VERSION,
+          channel: 'stable',
+          releaseDate: '2026-11-29',
+          title: `Lumina v${LUMINA_CURRENT_RELEASE_VERSION}`,
+          notes: LUMINA_260_RELEASE_NOTES,
+        },
+      },
+      releases: [
+        {
+          version: LUMINA_CURRENT_RELEASE_VERSION,
+          channel: 'stable',
+          releaseDate: '2026-11-29',
+          title: `Lumina v${LUMINA_CURRENT_RELEASE_VERSION}`,
+          notes: LUMINA_260_RELEASE_NOTES,
+        },
+      ],
+    };
+  };
+
+  // Public site update channel feed
+  app.get('/api/updates/channel', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(readUpdateChannelManifest());
+  });
+
   // Check for available site updates
-  app.get('/api/admin/updates/check', requireAdminAuth, (_req, res) => {
+  app.get('/api/admin/updates/check', requireAdminAuth, (req, res) => {
     const state = readAdminState();
-    const latestAvailable = LUMINA_CURRENT_RELEASE_VERSION;
+    const requestedChannel =
+      req.query.channel === 'beta' || req.query.channel === 'stable'
+        ? (req.query.channel as 'stable' | 'beta')
+        : state.site.channel || 'stable';
+    const manifest = readUpdateChannelManifest();
+    const allReleases = Array.isArray(manifest.releases) ? manifest.releases : [];
+    const matching = allReleases
+      .filter((r) => (requestedChannel === 'beta' ? true : r?.channel !== 'beta'))
+      .sort((a, b) => compareSemver(String(b?.version || ''), String(a?.version || '')));
+    const picked =
+      matching[0] ||
+      manifest.channels?.[requestedChannel] ||
+      manifest.channels?.stable || {
+        version: LUMINA_CURRENT_RELEASE_VERSION,
+        releaseDate: '2026-11-29',
+        notes: LUMINA_260_RELEASE_NOTES,
+      };
+    const latestAvailable = String(picked?.version || LUMINA_CURRENT_RELEASE_VERSION);
     const hasUpdate = compareSemver(latestAvailable, state.site.version) > 0;
     res.json({
       currentVersion: state.site.version,
       latestVersion: latestAvailable,
       hasUpdate,
-      releaseDate: '2026-11-29',
-      changelog: LUMINA_260_RELEASE_NOTES,
+      releaseDate: String(picked?.releaseDate || '2026-11-29'),
+      title: typeof picked?.title === 'string' ? picked.title : undefined,
+      channel: requestedChannel,
+      channelName: manifest.channelName || 'Canal Oficial Lumina',
+      changelog: Array.isArray(picked?.notes) ? picked.notes : LUMINA_260_RELEASE_NOTES,
+      configPatch: picked?.configPatch,
+      availableReleases: allReleases,
     });
   });
 
@@ -4478,9 +4656,25 @@ async function startServer() {
     res.json({ ok: true, site: state.site, fcm: state.fcm, clearCaches });
   });
 
-  // Update site banner / maintenance mode / realUsersOnly / video rules / feature flags / content moderation
+  // Update site banner / maintenance mode / realUsersOnly / video rules / feature flags / content moderation / update channel
   app.patch('/api/admin/updates/site-flags', requireAdminAuth, (req, res) => {
     const state = readAdminState();
+    if (req.body?.channel === 'stable' || req.body?.channel === 'beta') {
+      state.site.channel = req.body.channel;
+    }
+    if (typeof req.body?.updateChannelUrl === 'string') {
+      const trimmedUrl = req.body.updateChannelUrl.trim().slice(0, 500);
+      if (
+        !trimmedUrl ||
+        trimmedUrl.startsWith('/') ||
+        /^https?:\/\//i.test(trimmedUrl)
+      ) {
+        state.site.updateChannelUrl = trimmedUrl;
+      }
+    }
+    if (typeof req.body?.autoCheckUpdates === 'boolean') {
+      state.site.autoCheckUpdates = req.body.autoCheckUpdates;
+    }
     if (typeof req.body?.announcementBanner === 'string') {
       state.site.announcementBanner = req.body.announcementBanner.slice(0, 220);
     }

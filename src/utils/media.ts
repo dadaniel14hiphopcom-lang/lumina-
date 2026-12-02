@@ -15,17 +15,28 @@ export function isVideoAsset(media?: Partial<MediaAsset> | null): boolean {
 export function resolvePlayableMediaUrl(rawUrl?: string): string {
   const url = (rawUrl || '').trim();
   if (!url) return '';
-  if (url.startsWith('/') || url.startsWith('data:') || url.startsWith('blob:')) {
+  if (url.startsWith('data:') || url.startsWith('blob:')) {
+    return url;
+  }
+  const configuredBase = getConfiguredS3ApiBaseUrl();
+  if (url.startsWith('/')) {
+    if (url.startsWith('/api/media/') && configuredBase) {
+      return `${configuredBase}${url}`;
+    }
     return url;
   }
   try {
     const parsed = new URL(url);
+    const configuredOrigin = configuredBase ? new URL(configuredBase).origin : '';
     if (
       parsed.pathname.startsWith('/api/media/') &&
       typeof window !== 'undefined' &&
-      parsed.origin !== window.location.origin
+      parsed.origin !== window.location.origin &&
+      (!configuredOrigin || parsed.origin !== configuredOrigin)
     ) {
-      return `${parsed.pathname}${parsed.search}`;
+      return configuredBase
+        ? `${configuredBase}${parsed.pathname}${parsed.search}`
+        : `${parsed.pathname}${parsed.search}`;
     }
   } catch {
     // Keep original URL
@@ -61,18 +72,20 @@ export async function diagnoseVideoPlaybackError(
 
 export interface MediaStatusInfo {
   uploadAvailable: boolean;
-  storageProvider: 'aws-s3' | 'server-disk';
+  storageProvider: 'aws-s3' | 'google-cloud-storage' | 'server-disk';
   awsCredentialsConfigured: boolean;
   s3Enabled: boolean;
   cloudFrontActive: boolean;
   region: string;
   bucket: string;
+  endpoint?: string | null;
+  protocolMode?: 's3-compatible-path-style' | 'aws-virtual-hosted';
   maxVideoSizeMB?: number;
 }
 
 export interface MediaUploadResult {
   url: string;
-  storageProvider: 'aws-cloudfront' | 'aws-s3' | 'server-disk';
+  storageProvider: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
   fallbackNeeded: false;
 }
 
@@ -286,13 +299,15 @@ function isStaticSpaFallbackRaw(status: number, contentType: string): boolean {
 async function uploadMediaChunked(
   blob: Blob,
   contentType: string,
-  onProgress?: MediaUploadProgressCallback
+  onProgress?: MediaUploadProgressCallback,
+  apiBaseUrl?: string
 ): Promise<MediaUploadResult | MediaUploadFallback> {
-  onProgress?.(2, 'Iniciando envio para a nuvem...', 0, blob.size);
+  const baseUrl = normalizeApiBaseUrl(apiBaseUrl) || getConfiguredS3ApiBaseUrl();
+  onProgress?.(2, 'Iniciando envio para o servidor de mídia...', 0, blob.size);
 
   let initRes: Response;
   try {
-    initRes = await fetch('/api/media/upload-init', {
+    initRes = await fetch(`${baseUrl}/api/media/upload-init`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contentType, sizeBytes: blob.size }),
@@ -327,7 +342,7 @@ async function uploadMediaChunked(
     const slice = blob.slice(start, end);
 
     const chunkXhr = await sendXhrBinary(
-      '/api/media/upload-chunk',
+      `${baseUrl}/api/media/upload-chunk`,
       slice,
       {
         'Content-Type': 'application/octet-stream',
@@ -362,9 +377,9 @@ async function uploadMediaChunked(
     }
   }
 
-  onProgress?.(95, 'Salvando vídeo no armazenamento AWS S3...', blob.size, blob.size);
+  onProgress?.(95, 'Finalizando e preparando streaming do vídeo...', blob.size, blob.size);
 
-  const completeRes = await fetch('/api/media/upload-complete', {
+  const completeRes = await fetch(`${baseUrl}/api/media/upload-complete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ uploadId: initData.uploadId }),
@@ -373,7 +388,7 @@ async function uploadMediaChunked(
   const completeData = (await completeRes.json().catch(() => ({}))) as {
     ok?: boolean;
     url?: string;
-    storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'server-disk';
+    storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
     error?: string;
   };
   if (!completeRes.ok || !completeData.ok || !completeData.url) {
@@ -383,9 +398,12 @@ async function uploadMediaChunked(
     );
   }
 
+  const finalUrl =
+    baseUrl && completeData.url.startsWith('/') ? `${baseUrl}${completeData.url}` : completeData.url;
+
   onProgress?.(100, 'Upload concluído!', blob.size, blob.size);
   return {
-    url: completeData.url,
+    url: finalUrl,
     storageProvider: completeData.storageProvider || 'server-disk',
     fallbackNeeded: false,
   };
@@ -395,17 +413,18 @@ export async function uploadMediaToCloud(
   blob: Blob,
   fileName?: string,
   onProgress?: MediaUploadProgressCallback,
-  options?: { fastChat?: boolean }
+  options?: { fastChat?: boolean; apiBaseUrl?: string }
 ): Promise<MediaUploadResult | MediaUploadFallback> {
   const contentType = inferMediaMimeType(blob, fileName);
+  const baseUrl = normalizeApiBaseUrl(options?.apiBaseUrl) || getConfiguredS3ApiBaseUrl();
 
   // Videos/files larger than 8 MB use chunked upload to avoid reverse-proxy payload caps
   // while keeping normal chat files/clips fast in a single HTTP request.
   if (blob.size > 8_000_000) {
-    return uploadMediaChunked(blob, contentType, onProgress);
+    return uploadMediaChunked(blob, contentType, onProgress, baseUrl);
   }
 
-  onProgress?.(5, 'Enviando arquivo para a nuvem...', 0, blob.size);
+  onProgress?.(5, 'Enviando arquivo para o servidor de mídia...', 0, blob.size);
 
   const headers: Record<string, string> = { 'Content-Type': contentType };
   if (options?.fastChat) {
@@ -415,7 +434,7 @@ export async function uploadMediaToCloud(
   let xhrRes: XhrUploadResponse;
   try {
     xhrRes = await sendXhrBinary(
-      '/api/media/upload',
+      `${baseUrl}/api/media/upload`,
       blob,
       headers,
       (loaded, total) => {
@@ -437,7 +456,7 @@ export async function uploadMediaToCloud(
       return JSON.parse(xhrRes.text || '{}') as {
         ok?: boolean;
         url?: string;
-        storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'server-disk';
+        storageProvider?: 'aws-cloudfront' | 'aws-s3' | 'google-cloud-storage' | 'server-disk';
         error?: string;
       };
     } catch {
@@ -447,7 +466,7 @@ export async function uploadMediaToCloud(
 
   if (xhrRes.status === 413) {
     if (!data.error) {
-      return uploadMediaChunked(blob, contentType, onProgress);
+      return uploadMediaChunked(blob, contentType, onProgress, baseUrl);
     }
     throw new Error(data.error);
   }
@@ -459,9 +478,11 @@ export async function uploadMediaToCloud(
     );
   }
 
+  const finalUrl = baseUrl && data.url.startsWith('/') ? `${baseUrl}${data.url}` : data.url;
+
   onProgress?.(100, 'Upload concluído!', blob.size, blob.size);
   return {
-    url: data.url,
+    url: finalUrl,
     storageProvider: data.storageProvider || 'server-disk',
     fallbackNeeded: false,
   };

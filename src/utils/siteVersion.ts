@@ -31,21 +31,35 @@ export const DEFAULT_SITE_FEATURES_CONST: SiteFeaturesConfig = {
 };
 
 export function compareSemver(a?: string, b?: string): number {
-  const parse = (raw?: string): [number, number, number] => {
-    if (typeof raw !== 'string') return [0, 0, 0];
-    const clean = raw.trim().replace(/^v/i, '').split('-')[0] || '';
-    const parts = clean.split('.').map((p) => {
+  const parse = (raw?: string) => {
+    if (typeof raw !== 'string') {
+      return { nums: [0, 0, 0] as [number, number, number], pre: '' };
+    }
+    const trimmed = raw.trim().replace(/^v/i, '');
+    const dashIdx = trimmed.indexOf('-');
+    const core = dashIdx >= 0 ? trimmed.slice(0, dashIdx) : trimmed;
+    const pre = dashIdx >= 0 ? trimmed.slice(dashIdx + 1).toLowerCase() : '';
+    const parts = core.split('.').map((p) => {
       const n = Number.parseInt(p, 10);
       return Number.isFinite(n) && n >= 0 ? n : 0;
     });
-    return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+    return {
+      nums: [parts[0] || 0, parts[1] || 0, parts[2] || 0] as [number, number, number],
+      pre,
+    };
   };
-  const [aMaj, aMin, aPatch] = parse(a);
-  const [bMaj, bMin, bPatch] = parse(b);
-  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1;
-  if (aMin !== bMin) return aMin > bMin ? 1 : -1;
-  if (aPatch !== bPatch) return aPatch > bPatch ? 1 : -1;
-  return 0;
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa.nums[i] !== pb.nums[i]) {
+      return pa.nums[i] > pb.nums[i] ? 1 : -1;
+    }
+  }
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  if (pa.pre === pb.pre) return 0;
+  return pa.pre > pb.pre ? 1 : -1;
 }
 
 export function shouldAcceptSiteMeta(

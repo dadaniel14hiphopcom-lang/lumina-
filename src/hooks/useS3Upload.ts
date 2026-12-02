@@ -6,7 +6,12 @@ import {
   uploadMediaToCloud,
 } from '../utils/media';
 
-export type S3StorageProvider = 'aws-cloudfront' | 'aws-s3' | 'server-disk' | 'local-inline';
+export type S3StorageProvider =
+  | 'aws-cloudfront'
+  | 'aws-s3'
+  | 'google-cloud-storage'
+  | 'server-disk'
+  | 'local-inline';
 
 export interface S3UploadResult {
   url: string;
@@ -43,6 +48,7 @@ interface PresignResponse {
   key?: string;
   bucket?: string;
   region?: string;
+  storageProvider?: S3StorageProvider;
   requiredHeaders?: Record<string, string>;
   error?: string;
 }
@@ -250,11 +256,13 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           });
 
           if (putRes.status >= 200 && putRes.status < 300) {
-            const storageProvider: S3StorageProvider = presignJson.playbackUrl.includes(
-              '.amazonaws.com'
-            )
-              ? 'aws-s3'
-              : 'aws-cloudfront';
+            const storageProvider: S3StorageProvider =
+              presignJson.storageProvider ||
+              (presignJson.playbackUrl.startsWith('/api/media/s3/') ||
+              presignJson.playbackUrl.includes('.amazonaws.com') ||
+              presignJson.playbackUrl.includes('.storage.supabase.co')
+                ? 'aws-s3'
+                : 'aws-cloudfront');
             const result: S3UploadResult = {
               url: presignJson.playbackUrl,
               key: presignJson.key,
@@ -286,8 +294,9 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           throw new Error(presignJson.error);
         }
 
-        // 2. Fallback to same-origin Node server chunked upload when S3 env vars are not set on server.ts (503)
-        if (!baseUrl && fallbackToChunkedServer) {
+        // 2. Fallback to Node server upload/chunked streaming (/api/media/upload -> /api/media/upload-init)
+        // when S3 keys are not configured on the server (503) or direct presign is unavailable
+        if (fallbackToChunkedServer) {
           const cloudRes = await uploadMediaToCloud(
             file,
             resolvedName,
@@ -296,7 +305,8 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
               if (nextStage) setStage(nextStage);
               if (typeof loaded === 'number') setLoadedBytes(loaded);
               if (typeof total === 'number') setTotalBytes(total);
-            }
+            },
+            { apiBaseUrl: baseUrl || undefined }
           );
 
           if (!cloudRes.fallbackNeeded) {
@@ -331,9 +341,9 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         }
 
         const serverHint = baseUrl
-          ? `Não foi possível assinar o upload em ${baseUrl}/api/media/presign-upload. Verifique se o servidor Node está rodando e com as chaves AWS no .env.`
-          : 'Este endereço estático não possui servidor Node (/api) para assinar uploads acima de 3,5 MB. Conecte a URL do servidor Node S3 no Painel Admin.';
-        throw new Error(presignJson?.error || serverHint);
+          ? `Não foi possível enviar o arquivo via servidor em ${baseUrl}/api/media/upload. Verifique se o servidor Node está acessível e configurado.`
+          : 'Este endereço estático não possui servidor Node (/api) para receber arquivos acima de 3,5 MB. Conecte a URL do servidor Node no Painel Admin.';
+        throw new Error(serverHint);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setError(null);

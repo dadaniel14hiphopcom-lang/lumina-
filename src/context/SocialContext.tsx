@@ -145,6 +145,11 @@ import {
   shouldAcceptSiteMeta,
 } from '../utils/siteVersion';
 import {
+  checkSiteUpdateChannel,
+  getConfiguredUpdateChannelUrl,
+  UpdateChannelCheckResult,
+} from '../utils/updateChannel';
+import {
   SEED_NOTIFICATIONS,
   SEED_POSTS,
   SEED_STORIES,
@@ -800,6 +805,14 @@ interface SocialContextValue {
   siteMeta: SiteMeta;
   setSiteMeta: (meta: SiteMeta) => void;
   refreshSiteMeta: () => Promise<void>;
+  availableSiteUpdate: UpdateChannelCheckResult | null;
+  setAvailableSiteUpdate: React.Dispatch<React.SetStateAction<UpdateChannelCheckResult | null>>;
+  siteUpdateDismissedVersion: string | null;
+  dismissSiteUpdateNotice: (version: string) => void;
+  adminRequestedTab: 'users' | 'invites' | 'integrations' | 'updates' | 'wordpress' | null;
+  setAdminRequestedTab: React.Dispatch<
+    React.SetStateAction<'users' | 'invites' | 'integrations' | 'updates' | 'wordpress' | null>
+  >;
   refreshPublicUsersFromSupabase: () => Promise<UserProfile[]>;
   mergeExternalUsers: (incoming: UserProfile[]) => void;
   demoMigrationStatus: {
@@ -1453,6 +1466,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const [serverSyncAvailable, setServerSyncAvailable] = useState(false);
   const [siteMetaReady, setSiteMetaReady] = useState(false);
   const [runtimeConfigVersion, setRuntimeConfigVersion] = useState(0);
+  const [availableSiteUpdate, setAvailableSiteUpdate] =
+    useState<UpdateChannelCheckResult | null>(null);
+  const [siteUpdateDismissedVersion, setSiteUpdateDismissedVersion] = useState<string | null>(null);
+  const [adminRequestedTab, setAdminRequestedTab] = useState<
+    'users' | 'invites' | 'integrations' | 'updates' | 'wordpress' | null
+  >(null);
   const [configuredAdminEmail, setConfiguredAdminEmail] = useState<string>(() =>
     getConfiguredStaticAdminEmail()
   );
@@ -3838,6 +3857,48 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       setActiveNav('feed');
     }
   }, [activeNav, isExclusiveAdmin]);
+
+  // Keep availableSiteUpdate synchronized whenever installed siteMeta.version advances
+  useEffect(() => {
+    setAvailableSiteUpdate((prev) => {
+      if (!prev) return prev;
+      const stillHasUpdate = compareSemver(prev.latestVersion, siteMeta.version) > 0;
+      if (prev.currentVersion === siteMeta.version && prev.hasUpdate === stillHasUpdate) {
+        return prev;
+      }
+      return {
+        ...prev,
+        currentVersion: siteMeta.version,
+        hasUpdate: stillHasUpdate,
+      };
+    });
+  }, [siteMeta.version]);
+
+  // Background check of VITE_UPDATE_CHANNEL_URL for admin users so header notification is immediate
+  useEffect(() => {
+    if (!isExclusiveAdmin) return;
+    const channelUrl = getConfiguredUpdateChannelUrl();
+    if (!channelUrl) return;
+    let active = true;
+    void checkSiteUpdateChannel({
+      currentVersion: siteMeta.version,
+      channel: siteMeta.channel || 'stable',
+      channelUrl,
+      serverAvailable: setupState.serverAvailable,
+    }).then((result) => {
+      if (!active) return;
+      if (!result.error || result.hasUpdate) {
+        setAvailableSiteUpdate(result);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isExclusiveAdmin, siteMeta.version, siteMeta.channel, setupState.serverAvailable]);
+
+  const dismissSiteUpdateNotice = (version: string) => {
+    setSiteUpdateDismissedVersion(version);
+  };
 
   const visibleUsers = useMemo(() => {
     const nonRestricted = state.users.filter((u) => !u.restricted || u.id === state.currentUserId);
@@ -8662,6 +8723,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         siteMeta,
         setSiteMeta: handleSetSiteMeta,
         refreshSiteMeta,
+        availableSiteUpdate,
+        setAvailableSiteUpdate,
+        siteUpdateDismissedVersion,
+        dismissSiteUpdateNotice,
+        adminRequestedTab,
+        setAdminRequestedTab,
         refreshPublicUsersFromSupabase,
         mergeExternalUsers,
         demoMigrationStatus,
