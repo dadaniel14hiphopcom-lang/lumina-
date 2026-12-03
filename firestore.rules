@@ -50,7 +50,7 @@ service cloud.firestore {
         'followers', 'following', 'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'uid', 'username', 'displayName', 'avatarUrl', 'coverUrl', 'bio', 'website',
+        'id', 'uid', 'username', 'displayName', 'avatarUrl', 'coverUrl', 'bio', 'website', 'birthDate',
         'verified', 'isOnline', 'lastActiveAtMs', 'isDemoSeed', 'restricted', 'boosted',
         'followers', 'following', 'createdAtMs', 'createdAt', 'updatedAt'
       ]) &&
@@ -62,6 +62,7 @@ service cloud.firestore {
       (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 550000)) &&
       data.bio is string && data.bio.size() <= 220 &&
       (!('website' in data) || (data.website is string && data.website.size() <= 200)) &&
+      (!('birthDate' in data) || (data.birthDate is string && data.birthDate.size() == 10 && data.birthDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))) &&
       data.verified is bool &&
       data.isOnline is bool &&
       (!('lastActiveAtMs' in data) || (data.lastActiveAtMs is number && data.lastActiveAtMs >= 0)) &&
@@ -437,7 +438,7 @@ service cloud.firestore {
             incoming().boosted == existing().boosted &&
             incoming().restricted == existing().restricted &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'username', 'displayName', 'avatarUrl', 'coverUrl', 'bio', 'website', 'isOnline', 'lastActiveAtMs', 'following', 'updatedAt'
+              'username', 'displayName', 'avatarUrl', 'coverUrl', 'bio', 'website', 'birthDate', 'isOnline', 'lastActiveAtMs', 'following', 'updatedAt'
             ])
           ) ||
           (

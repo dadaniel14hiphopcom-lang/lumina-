@@ -25,6 +25,7 @@ export interface UserProfile {
   bio: string;
   email?: string;
   website?: string;
+  birthDate?: string;
   verified?: boolean;
   isOnline?: boolean;
   lastActiveAtMs?: number;
@@ -187,6 +188,15 @@ export interface StoryItem {
 export type CallType = 'audio' | 'video';
 
 export type CallStatus = 'ringing' | 'connecting' | 'connected' | 'ended';
+
+export type CallQualityMode = 'low-latency' | 'hd' | 'saver';
+
+export interface CallNetworkStats {
+  rttMs?: number;
+  packetLossPct?: number;
+  quality: 'excellent' | 'good' | 'fair' | 'poor';
+  adaptingVideo: boolean;
+}
 
 export interface CallSignalPayload {
   callId: string;

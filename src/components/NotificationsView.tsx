@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { formatRelativeTime } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
+import { BirthdayRemindersCard } from './BirthdayRemindersCard';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 
@@ -146,6 +147,9 @@ export function NotificationsView() {
           )}
         </div>
       </div>
+
+      {/* Lembretes de Aniversário */}
+      <BirthdayRemindersCard variant="notifications" />
 
       {/* Web Push (Firebase Cloud Messaging) Card */}
       <section className="mb-6 space-y-3.5 rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">

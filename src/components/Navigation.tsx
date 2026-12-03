@@ -19,6 +19,7 @@ import { useSocial } from '../context/SocialContext';
 import { subscribeNeedRefresh, triggerPWAAppUpdate } from '../lib/pwaUpdate';
 import { NavSection } from '../types';
 import { AvatarRing } from './AvatarRing';
+import { useUpcomingBirthdayReminders } from './BirthdayRemindersCard';
 import { GlobalSearchBar } from './GlobalSearchBar';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -64,11 +65,13 @@ export function Navigation({ onOpenCreate }: NavigationProps) {
 
   const canSeeAdminNav = isExclusiveAdmin;
 
+  const { unseenCount: unseenBirthdayCount } = useUpcomingBirthdayReminders(7);
+
   const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
 
-  const unreadNotifs = notifications.filter(
-    (n) => myIds.has(n.recipientId) && !n.read
-  ).length;
+  const unreadNotifs =
+    notifications.filter((n) => myIds.has(n.recipientId) && !n.read).length +
+    unseenBirthdayCount;
 
   const unreadDMs = threads.filter(
     (t) =>

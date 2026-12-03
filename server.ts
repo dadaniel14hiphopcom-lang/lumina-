@@ -5182,6 +5182,9 @@ async function startServer() {
     const email =
       typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rawBirthDate =
+      typeof req.body?.birthDate === 'string' ? req.body.birthDate.trim() : '';
+    const birthDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBirthDate) ? rawBirthDate : undefined;
 
     if (!code) {
       res.status(400).json({ error: 'Código de convite obrigatório.' });
@@ -5238,6 +5241,7 @@ async function startServer() {
         email: resolvedEmail,
         password: password || undefined,
         bio: bio || 'Novo membro convidado na Lumina.',
+        birthDate,
         avatarUrl,
         coverUrl,
         verified: invite.grantVerified,
@@ -5280,6 +5284,9 @@ async function startServer() {
       typeof req.body?.coverUrl === 'string' && isSafePreviewMediaUrl(req.body.coverUrl)
         ? req.body.coverUrl.trim()
         : undefined;
+    const rawBirthDate =
+      typeof req.body?.birthDate === 'string' ? req.body.birthDate.trim() : '';
+    const birthDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBirthDate) ? rawBirthDate : undefined;
 
     if (cleanUsername.length < 3 || cleanUsername !== rawUsername) {
       res.status(400).json({
@@ -5384,6 +5391,7 @@ async function startServer() {
       avatarUrl: avatarUrl || '/og-preview.jpg',
       coverUrl: coverUrl || '/og-preview.jpg',
       bio: resolvedBio,
+      ...(birthDate ? { birthDate } : {}),
       verified: grantVerified,
       isOnline: true,
       isDemoSeed: false,
@@ -5421,6 +5429,7 @@ async function startServer() {
         email,
         password,
         bio: resolvedBio,
+        birthDate,
         avatarUrl,
         coverUrl,
         verified: grantVerified,
@@ -7484,6 +7493,27 @@ async function startServer() {
     res.json({ ok: true, blockedIds: Array.from(merged) });
   });
 
+  // WebRTC ICE/STUN/TURN configuration for low-latency peer-to-peer calls
+  app.get('/api/social/calls/ice-config', (_req, res) => {
+    const iceServers: RTCIceServer[] = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+    ];
+    const turnUrl = (process.env.TURN_URL || '').trim();
+    const turnUser = (process.env.TURN_USERNAME || '').trim();
+    const turnCred = (process.env.TURN_CREDENTIAL || '').trim();
+    if (turnUrl) {
+      iceServers.push({
+        urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean),
+        ...(turnUser ? { username: turnUser } : {}),
+        ...(turnCred ? { credential: turnCred } : {}),
+      });
+    }
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.json({ ok: true, iceServers });
+  });
+
   // WebRTC audio/video call signaling REST endpoints (with WS broadcast + HTTP poll fallback)
   app.post('/api/social/calls/signal', express.json({ limit: '512kb' }), (req, res) => {
     const signal = req.body?.signal as Record<string, unknown> | undefined;
@@ -7555,11 +7585,16 @@ async function startServer() {
       return;
     }
     const patch = (req.body || {}) as Record<string, unknown>;
+    const rawBirthDate =
+      typeof patch.birthDate === 'string' ? patch.birthDate.trim() : '';
+    const validBirthDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBirthDate) ? rawBirthDate : undefined;
+    const hasBirthDatePatch = 'birthDate' in patch;
+
     const current = readSharedSocialState();
     if (current) {
       const updatedUsers = current.users.map((u) => {
         if (String(u.id || '') !== userId) return u;
-        return {
+        const nextUser: Record<string, unknown> = {
           ...u,
           ...(typeof patch.displayName === 'string' ? { displayName: patch.displayName } : {}),
           ...(typeof patch.username === 'string' ? { username: patch.username } : {}),
@@ -7570,6 +7605,14 @@ async function startServer() {
           ...(Array.isArray(patch.followers) ? { followers: patch.followers } : {}),
           ...(Array.isArray(patch.following) ? { following: patch.following } : {}),
         };
+        if (hasBirthDatePatch) {
+          if (validBirthDate) {
+            nextUser.birthDate = validBirthDate;
+          } else {
+            delete nextUser.birthDate;
+          }
+        }
+        return nextUser;
       });
       writeSharedSocialState({
         ...current,
@@ -7588,6 +7631,7 @@ async function startServer() {
         username: typeof patch.username === 'string' ? patch.username : undefined,
         bio: typeof patch.bio === 'string' ? patch.bio : undefined,
         website: typeof patch.website === 'string' ? patch.website : undefined,
+        birthDate: hasBirthDatePatch ? validBirthDate || '' : undefined,
         avatarUrl: typeof patch.avatarUrl === 'string' ? patch.avatarUrl : undefined,
         coverUrl: typeof patch.coverUrl === 'string' ? patch.coverUrl : undefined,
         followers: Array.isArray(patch.followers) ? (patch.followers as string[]) : undefined,

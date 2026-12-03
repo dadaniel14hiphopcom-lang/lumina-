@@ -3023,6 +3023,7 @@ create table if not exists ${schema}.lumina_users (
   cover_url text,
   bio text default '',
   website text default '',
+  birth_date text,
   verified boolean default false,
   boosted boolean default false,
   restricted boolean default false,
@@ -3042,6 +3043,7 @@ alter table ${schema}.lumina_users add column if not exists avatar_url text;
 alter table ${schema}.lumina_users add column if not exists cover_url text;
 alter table ${schema}.lumina_users add column if not exists bio text default '';
 alter table ${schema}.lumina_users add column if not exists website text default '';
+alter table ${schema}.lumina_users add column if not exists birth_date text;
 alter table ${schema}.lumina_users add column if not exists verified boolean default false;
 alter table ${schema}.lumina_users add column if not exists boosted boolean default false;
 alter table ${schema}.lumina_users add column if not exists restricted boolean default false;

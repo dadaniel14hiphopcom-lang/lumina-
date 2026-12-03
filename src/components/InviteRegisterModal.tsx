@@ -1,5 +1,6 @@
 import {
   BadgeCheck,
+  Cake,
   Cloud,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
 import { ASSETS, STUDIO_SAMPLE_IMAGES } from '../data/seed';
+import { getTodayIsoDateLocal, sanitizeBirthDate } from '../utils/birthday';
 import { compressImageFile } from '../utils/media';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -39,6 +41,7 @@ export function InviteRegisterModal() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [birthDate, setBirthDate] = useState('');
   const [bio, setBio] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string>(ASSETS.avatarClara);
   const [coverUrl, setCoverUrl] = useState<string>(ASSETS.postArchitecture);
@@ -65,6 +68,7 @@ export function InviteRegisterModal() {
       if (pendingInviteMeta?.invitedName) setDisplayName(pendingInviteMeta.invitedName);
       setPassword('');
       setConfirmPassword('');
+      setBirthDate('');
       setLoginPassword('');
       setError(null);
     }
@@ -108,6 +112,11 @@ export function InviteRegisterModal() {
       setError('As senhas digitadas não coincidem.');
       return;
     }
+    const validBirthDate = sanitizeBirthDate(birthDate);
+    if (!validBirthDate) {
+      setError('Informe uma data de aniversário válida (1900 até hoje).');
+      return;
+    }
     setSubmitting(true);
     try {
       const result = await registerRealUser({
@@ -117,6 +126,7 @@ export function InviteRegisterModal() {
         email,
         password,
         bio,
+        birthDate: validBirthDate,
         avatarUrl,
         coverUrl,
       });
@@ -501,6 +511,27 @@ export function InviteRegisterModal() {
                 </div>
               </label>
             </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                Data de aniversário 🎂 *
+              </span>
+              <div className="flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 dark:border-zinc-800 dark:bg-zinc-900">
+                <Cake className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <input
+                  type="date"
+                  required
+                  min="1900-01-01"
+                  max={getTodayIsoDateLocal()}
+                  value={birthDate}
+                  onChange={(e) => setBirthDate(e.target.value)}
+                  className="h-10 w-full bg-transparent text-sm text-zinc-950 focus:outline-none dark:text-white"
+                />
+              </div>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                Seus seguidores receberão um lembrete quando seu aniversário estiver próximo.
+              </p>
+            </label>
 
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">

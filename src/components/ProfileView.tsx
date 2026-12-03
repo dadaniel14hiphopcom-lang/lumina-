@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   BadgeCheck,
   Bookmark,
+  Cake,
   CheckCircle2,
   Cloud,
   Eye,
@@ -33,6 +34,13 @@ import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { ADMIN_EMAIL } from '../lib/firebase';
 import { lookupCachedProfileInstant } from '../lib/userProfileCache';
 import { ASSETS, STUDIO_SAMPLE_IMAGES } from '../data/seed';
+import {
+  formatBirthDateDayMonth,
+  formatBirthdayCountdownLabel,
+  getDaysUntilBirthday,
+  getTodayIsoDateLocal,
+  sanitizeBirthDate,
+} from '../utils/birthday';
 import {
   compressImageFile,
   isVideoAsset,
@@ -147,6 +155,7 @@ export function ProfileView() {
   const [editHandle, setEditHandle] = useState(targetUser.username);
   const [editBio, setEditBio] = useState(targetUser.bio);
   const [editWebsite, setEditWebsite] = useState(targetUser.website || '');
+  const [editBirthDate, setEditBirthDate] = useState(targetUser.birthDate || '');
   const [editAvatar, setEditAvatar] = useState(targetUser.avatarUrl);
   const [editCover, setEditCover] = useState(targetUser.coverUrl || ASSETS.postArchitecture);
 
@@ -216,6 +225,7 @@ export function ProfileView() {
     setEditHandle(targetUser.username);
     setEditBio(targetUser.bio);
     setEditWebsite(targetUser.website || '');
+    setEditBirthDate(targetUser.birthDate || '');
     setEditAvatar(targetUser.avatarUrl);
     setEditCover(targetUser.coverUrl || ASSETS.postArchitecture);
     setEditTab(initialTab);
@@ -241,11 +251,17 @@ export function ProfileView() {
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedBirth = editBirthDate.trim();
+    if (trimmedBirth && !sanitizeBirthDate(trimmedBirth)) {
+      showToast('Informe uma data de aniversário válida.');
+      return;
+    }
     updateProfile({
       displayName: editName.trim() || targetUser.displayName,
       username: editHandle.toLowerCase().replace(/[^a-z0-9._]/g, '') || targetUser.username,
       bio: editBio.trim(),
       website: editWebsite.trim() || undefined,
+      birthDate: trimmedBirth ? sanitizeBirthDate(trimmedBirth) : undefined,
       avatarUrl: editAvatar,
       coverUrl: editCover,
     });
@@ -728,6 +744,41 @@ export function ProfileView() {
                 <span>{targetUser.website}</span>
               </button>
             )}
+            {(() => {
+              const cleanBirth = sanitizeBirthDate(targetUser.birthDate);
+              if (!cleanBirth) return null;
+              const daysUntil = getDaysUntilBirthday(cleanBirth);
+              const dayMonth = formatBirthDateDayMonth(cleanBirth);
+              const isNear = daysUntil !== null && daysUntil <= 7;
+              return (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-xs ${
+                      isNear
+                        ? 'font-semibold text-amber-700 dark:text-amber-300'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    <Cake className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    <span>
+                      Aniversário em {dayMonth}
+                      {isNear && daysUntil !== null
+                        ? ` · ${formatBirthdayCountdownLabel(daysUntil)}`
+                        : ''}
+                    </span>
+                  </span>
+                  {!isOwnProfile && isNear && isAuthenticated && (
+                    <button
+                      type="button"
+                      onClick={() => openChatWithUser(targetUser.id)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-800 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
+                    >
+                      Dar os parabéns 🎂
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </header>
@@ -1188,6 +1239,26 @@ export function ProfileView() {
                     placeholder="seusite.com.br"
                     className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                   />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                    Data de aniversário 🎂
+                  </span>
+                  <div className="flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 dark:border-zinc-800 dark:bg-zinc-900">
+                    <Cake className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    <input
+                      type="date"
+                      min="1900-01-01"
+                      max={getTodayIsoDateLocal()}
+                      value={editBirthDate}
+                      onChange={(e) => setEditBirthDate(e.target.value)}
+                      className="h-10 w-full bg-transparent text-sm text-zinc-900 focus:outline-none dark:text-zinc-100"
+                    />
+                  </div>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Visível no perfil e usado para avisar seus seguidores perto da data.
+                  </p>
                 </label>
 
                 <button

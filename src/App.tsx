@@ -2,6 +2,7 @@ import { AlertTriangle, ArrowDownToLine, RefreshCw, Shield, Sparkles, Type, X } 
 import { Component, ErrorInfo, ReactNode, useEffect, useMemo, useState } from 'react';
 import { AdminPanelView } from './components/AdminPanelView';
 import { AuthView } from './components/AuthView';
+import { BirthdayRemindersCard } from './components/BirthdayRemindersCard';
 import { CallOverlay } from './components/CallOverlay';
 import { CreateModal } from './components/CreateModal';
 import { ExploreView } from './components/ExploreView';
@@ -78,6 +79,8 @@ function FeedStage({
             </button>
           </div>
         )}
+
+        {isAuthenticated && <BirthdayRemindersCard variant="feed" />}
 
         {/* Subtle Feed Scope Switch */}
         <div className="flex items-center justify-between px-3 sm:px-0">

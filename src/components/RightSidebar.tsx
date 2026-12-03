@@ -16,6 +16,7 @@ import React, { useMemo, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
+import { BirthdayRemindersCard } from './BirthdayRemindersCard';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { SuggestedUsers } from './SuggestedUsers';
 
@@ -215,6 +216,9 @@ export function RightSidebar() {
             </div>
           </div>
         )}
+
+        {/* Próximos aniversários de quem você segue */}
+        <BirthdayRemindersCard variant="sidebar" />
 
         {/* Em alta (Trending Users above Suggestions) */}
         {trendingUsers.length > 0 && (

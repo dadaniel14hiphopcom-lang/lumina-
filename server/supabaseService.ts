@@ -12,6 +12,8 @@ export interface SupabaseRuntimeConfig {
   rlsEnforced: boolean;
 }
 
+const SELECT_USERS_FULL =
+  'id,auth_uid,username,display_name,bio,website,birth_date,avatar_url,cover_url,verified,boosted,restricted,followers,following,updated_at,created_at';
 const SELECT_USERS_EXTENDED =
   'id,auth_uid,username,display_name,bio,website,avatar_url,cover_url,verified,boosted,restricted,followers,following,updated_at,created_at';
 const SELECT_USERS_CORE =
@@ -58,6 +60,7 @@ export interface SupabaseUserSyncPayload {
   password?: string;
   bio?: string;
   website?: string;
+  birthDate?: string;
   avatarUrl?: string;
   coverUrl?: string;
   verified?: boolean;
@@ -543,9 +546,15 @@ export async function registerOrSyncUserToSupabase(
     updated_at: nowIso,
   };
 
+  const cleanBirthDate =
+    typeof user.birthDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(user.birthDate.trim())
+      ? user.birthDate.trim()
+      : undefined;
+
   const extendedAnonRow: Record<string, unknown> = {
     ...baseAnonRow,
     ...(typeof user.website === 'string' ? { website: user.website.slice(0, 200) } : {}),
+    ...(cleanBirthDate ? { birth_date: cleanBirthDate } : {}),
     ...(Array.isArray(user.followers) ? { followers: user.followers.slice(0, 2000) } : {}),
     ...(Array.isArray(user.following) ? { following: user.following.slice(0, 2000) } : {}),
   };
@@ -589,6 +598,7 @@ export async function registerOrSyncUserToSupabase(
       updated_at: nowIso,
     };
     if (typeof user.website === 'string') patchFull.website = user.website.slice(0, 200);
+    if (cleanBirthDate) patchFull.birth_date = cleanBirthDate;
     if (Array.isArray(user.followers)) patchFull.followers = user.followers.slice(0, 2000);
     if (Array.isArray(user.following)) patchFull.following = user.following.slice(0, 2000);
 
@@ -606,6 +616,7 @@ export async function registerOrSyncUserToSupabase(
     if (pRes.status === 400) {
       const pCore = { ...patchFull };
       delete pCore.website;
+      delete pCore.birth_date;
       delete pCore.followers;
       delete pCore.following;
       pRes = await fetch(new URL(`/rest/v1/lumina_users?${filterQuery}`, origin).toString(), {
@@ -734,6 +745,7 @@ export async function updateUserInSupabase(
     matchUid: string;
     bio: string;
     website: string;
+    birthDate: string;
     avatarUrl: string;
     coverUrl: string;
     verified: boolean;
@@ -757,6 +769,10 @@ export async function updateUserInSupabase(
     }
     if (typeof patch.bio === 'string') fullBody.bio = patch.bio.slice(0, 220);
     if (typeof patch.website === 'string') fullBody.website = patch.website.slice(0, 200);
+    if (typeof patch.birthDate === 'string') {
+      const cleanBd = patch.birthDate.trim();
+      fullBody.birth_date = /^\d{4}-\d{2}-\d{2}$/.test(cleanBd) ? cleanBd : null;
+    }
     if (typeof patch.avatarUrl === 'string') {
       const safe = compactAssetForDb(patch.avatarUrl, 220_000);
       if (safe) fullBody.avatar_url = safe;
@@ -832,6 +848,7 @@ export async function updateUserInSupabase(
     if (res.status === 400) {
       const coreBody = { ...fullBody };
       delete coreBody.website;
+      delete coreBody.birth_date;
       delete coreBody.followers;
       delete coreBody.following;
       const retry = await fetch(
@@ -1218,6 +1235,10 @@ function mapSupabaseUserRow(r: Record<string, unknown>): Record<string, unknown>
     displayName: String(r.display_name || username || ''),
     bio: String(r.bio || 'Novo usuário real na Lumina.'),
     website: typeof r.website === 'string' && r.website.trim() ? r.website.trim() : undefined,
+    birthDate:
+      typeof r.birth_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.birth_date.trim())
+        ? r.birth_date.trim()
+        : undefined,
     avatarUrl:
       typeof r.avatar_url === 'string' && r.avatar_url.trim()
         ? r.avatar_url.trim()
@@ -1321,6 +1342,7 @@ export async function fetchPublicRealUsersFromSupabase(
     const origin = await resolveValidatedSupabaseOrigin(config.projectUrl);
     const schema = sanitizeSchemaName(config.schemaName);
     const queries = [
+      `/rest/v1/lumina_users?select=${SELECT_USERS_FULL}&or=(is_real_user.eq.true,is_real_user.is.null)&or=(restricted.eq.false,restricted.is.null)&order=created_at.desc&limit=250`,
       `/rest/v1/lumina_users?select=${SELECT_USERS_EXTENDED}&or=(is_real_user.eq.true,is_real_user.is.null)&or=(restricted.eq.false,restricted.is.null)&order=created_at.desc&limit=250`,
       `/rest/v1/lumina_users?select=${SELECT_USERS_CORE}&or=(is_real_user.eq.true,is_real_user.is.null)&or=(restricted.eq.false,restricted.is.null)&order=created_at.desc&limit=250`,
       `/rest/v1/lumina_users?select=${SELECT_USERS_CORE}&order=created_at.desc&limit=250`,
@@ -1370,7 +1392,7 @@ export async function fetchPublicUserByUsernameFromSupabase(
     ];
 
     for (const filter of filterClauses) {
-      for (const cols of [SELECT_USERS_EXTENDED, SELECT_USERS_CORE]) {
+      for (const cols of [SELECT_USERS_FULL, SELECT_USERS_EXTENDED, SELECT_USERS_CORE]) {
         const res = await fetch(
           new URL(`/rest/v1/lumina_users?select=${cols}&${filter}&limit=1`, origin).toString(),
           {

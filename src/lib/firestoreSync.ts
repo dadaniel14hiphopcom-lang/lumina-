@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -31,6 +32,7 @@ import {
   StoryItem,
   UserProfile,
 } from '../types';
+import { sanitizeBirthDate } from '../utils/birthday';
 import { normalizeContentModeration } from '../utils/contentModeration';
 import { normalizeStoryVideoRules } from '../utils/siteVersion';
 import { sanitizeTextPostStyle, VALID_TEXT_POST_STYLES } from '../utils/storyTemplates';
@@ -108,6 +110,12 @@ export async function upsertOwnProfileInCloud(
     const safeCover = sanitizeCoverForCloud(profile.coverUrl);
     if (safeCover) baseCommon.coverUrl = safeCover;
     if (profile.website) baseCommon.website = profile.website.slice(0, 200);
+    const cleanBirthDate = sanitizeBirthDate(profile.birthDate);
+    if (cleanBirthDate) {
+      baseCommon.birthDate = cleanBirthDate;
+    } else if (snap.exists() && 'birthDate' in profile && !profile.birthDate) {
+      baseCommon.birthDate = deleteField();
+    }
 
     if (!snap.exists()) {
       await setDoc(ref, {
@@ -270,6 +278,8 @@ export async function adminUpdateProfileFlagsInCloud(
     const safeCover = sanitizeCoverForCloud(profile.coverUrl);
     if (safeCover) createPayload.coverUrl = safeCover;
     if (profile.website) createPayload.website = profile.website.slice(0, 200);
+    const cleanBirthDate = sanitizeBirthDate(profile.birthDate);
+    if (cleanBirthDate) createPayload.birthDate = cleanBirthDate;
     await setDoc(doc(db, 'profiles', createDocId), createPayload);
     return true;
   } catch (error) {
@@ -418,6 +428,7 @@ export async function fetchProfileByUsernameFromCloud(
       coverUrl: typeof data.coverUrl === 'string' ? data.coverUrl : undefined,
       bio: String(data.bio || ''),
       website: typeof data.website === 'string' ? data.website : undefined,
+      birthDate: sanitizeBirthDate(data.birthDate),
       verified: Boolean(data.verified),
       isOnline: Boolean(data.isOnline),
       lastActiveAtMs:
@@ -470,6 +481,7 @@ function mapDocToProfile(idFallback: string, data: Record<string, unknown>): Use
     coverUrl: typeof data.coverUrl === 'string' ? data.coverUrl : undefined,
     bio: String(data.bio || ''),
     website: typeof data.website === 'string' ? data.website : undefined,
+    birthDate: sanitizeBirthDate(data.birthDate),
     verified: Boolean(data.verified),
     isOnline: Boolean(data.isOnline),
     lastActiveAtMs:
@@ -743,6 +755,8 @@ export async function migrateDemoDataToCloud(
       const safeCover = sanitizeCoverForCloud(u.coverUrl);
       if (safeCover) payload.coverUrl = safeCover;
       if (u.website) payload.website = u.website.slice(0, 200);
+      const cleanBirthDate = sanitizeBirthDate(u.birthDate);
+      if (cleanBirthDate) payload.birthDate = cleanBirthDate;
       await setDoc(ref, payload);
       profilesMigrated += 1;
     } catch (error) {
@@ -1327,6 +1341,7 @@ export function subscribeToCloudState(
             coverUrl: typeof data.coverUrl === 'string' ? data.coverUrl : undefined,
             bio: String(data.bio || ''),
             website: typeof data.website === 'string' ? data.website : undefined,
+            birthDate: sanitizeBirthDate(data.birthDate),
             verified: Boolean(data.verified),
             isOnline: Boolean(data.isOnline),
             lastActiveAtMs:

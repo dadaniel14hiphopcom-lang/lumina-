@@ -1,4 +1,5 @@
 import {
+  Gauge,
   Maximize2,
   Mic,
   MicOff,
@@ -12,12 +13,33 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
+import type { CallQualityMode } from '../types';
 import { AvatarRing } from './AvatarRing';
 
 function formatCallDuration(totalSec: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = Math.floor(totalSec % 60);
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+const QUALITY_LABELS: Record<CallQualityMode, string> = {
+  'low-latency': 'Fluido',
+  hd: 'HD',
+  saver: 'Economia',
+};
+
+const NEXT_QUALITY_MODE: Record<CallQualityMode, CallQualityMode> = {
+  'low-latency': 'hd',
+  hd: 'saver',
+  saver: 'low-latency',
+};
+
+function disableMediaRemotePlayback(el: HTMLMediaElement) {
+  try {
+    (el as HTMLMediaElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+  } catch {
+    // Ignore unsupported disableRemotePlayback
+  }
 }
 
 export function CallOverlay() {
@@ -28,6 +50,8 @@ export function CallOverlay() {
     isCallMicMuted,
     isCallCameraOff,
     callFacingMode,
+    callQualityMode,
+    callNetworkStats,
     getUserById,
     acceptIncomingCall,
     rejectIncomingCall,
@@ -36,6 +60,7 @@ export function CallOverlay() {
     toggleCallCamera,
     switchCallCamera,
     toggleMinimizeCall,
+    setCallQualityMode,
   } = useSocial();
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -76,32 +101,49 @@ export function CallOverlay() {
       !isCallCameraOff
   );
 
-  // Bind local MediaStream
+  // Bind local MediaStream without resetting the decoder/capture pipeline unnecessarily
   useEffect(() => {
     const el = localVideoRef.current;
     if (!el) return;
-    el.srcObject = localCallStream || null;
-    if (localCallStream) {
+    disableMediaRemotePlayback(el);
+    const target = localCallStream || null;
+    if (el.srcObject !== target) {
+      el.srcObject = target;
+    }
+    if (localCallStream && el.paused) {
       el.play().catch(() => {});
     }
   }, [localCallStream, localHasLiveVideo, activeCall?.minimized, isCallCameraOff]);
 
-  // Bind remote MediaStream (both video element and persistent audio element)
+  // Bind remote MediaStream (guard srcObject changes so minimize/expand avoids ~150ms audio hiccups)
   useEffect(() => {
     const videoEl = remoteVideoRef.current;
     if (videoEl) {
-      videoEl.srcObject = remoteCallStream || null;
-      if (remoteCallStream) {
+      disableMediaRemotePlayback(videoEl);
+      const targetVideo = remoteCallStream || null;
+      if (videoEl.srcObject !== targetVideo) {
+        videoEl.srcObject = targetVideo;
+      }
+      if (remoteCallStream && videoEl.paused) {
         videoEl.play().catch(() => {});
       }
     }
 
     const audioEl = remoteAudioRef.current;
     if (audioEl) {
-      audioEl.srcObject = remoteCallStream || null;
+      disableMediaRemotePlayback(audioEl);
+      const targetAudio = remoteCallStream || null;
+      const streamChanged = audioEl.srcObject !== targetAudio;
+      if (streamChanged) {
+        audioEl.srcObject = targetAudio;
+      }
       audioEl.muted = false;
       audioEl.volume = 1;
-      if (remoteCallStream && remoteCallStream.getAudioTracks().length > 0) {
+      if (
+        remoteCallStream &&
+        remoteCallStream.getAudioTracks().length > 0 &&
+        (streamChanged || audioEl.paused)
+      ) {
         const p = audioEl.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
@@ -292,13 +334,14 @@ export function CallOverlay() {
 
   // 3. Full-Viewport Call Stage (Audio & Video)
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Em chamada com ${peerName}`}
-      className="fixed inset-0 z-50 flex h-[100dvh] flex-col justify-between overflow-hidden bg-zinc-950 text-white"
-    >
+    <>
       {persistentRemoteAudio}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Em chamada com ${peerName}`}
+        className="fixed inset-0 z-50 flex h-[100dvh] flex-col justify-between overflow-hidden bg-zinc-950 text-white"
+      >
 
       {/* Remote Video Stream Background */}
       {activeCall.callType === 'video' && remoteHasLiveVideo && (
@@ -339,9 +382,18 @@ export function CallOverlay() {
           )}
           <button
             type="button"
+            onClick={() => void setCallQualityMode(NEXT_QUALITY_MODE[callQualityMode])}
+            aria-label={`Qualidade da chamada: ${QUALITY_LABELS[callQualityMode]}. Toque para alternar`}
+            className="flex h-11 min-h-[44px] items-center gap-1.5 rounded-full bg-white/15 px-3.5 text-xs font-semibold text-white backdrop-blur-sm transition-colors hover:bg-white/25"
+          >
+            <Gauge className="h-4 w-4 shrink-0" />
+            <span>{QUALITY_LABELS[callQualityMode]}</span>
+          </button>
+          <button
+            type="button"
             onClick={toggleMinimizeCall}
             aria-label="Minimizar chamada"
-            className="flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-white backdrop-blur-sm transition-colors hover:bg-white/25"
+            className="flex h-11 w-11 min-h-[44px] items-center justify-center rounded-full bg-white/15 text-white backdrop-blur-sm transition-colors hover:bg-white/25"
           >
             <Minimize2 className="h-5 w-5" />
           </button>
@@ -350,6 +402,12 @@ export function CallOverlay() {
 
       {/* Center Stage (Avatar when audio call or remote video not active yet) */}
       <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center">
+        {activeCall.callType === 'video' && callNetworkStats?.adaptingVideo && (
+          <p className="mb-3 rounded-full bg-black/55 px-3.5 py-1.5 text-xs font-medium text-zinc-200 backdrop-blur-sm">
+            Ajustando vídeo para manter áudio fluido
+          </p>
+        )}
+
         {audioPlaybackBlocked && (
           <button
             type="button"
@@ -447,6 +505,7 @@ export function CallOverlay() {
           <PhoneOff className="h-6 w-6" />
         </button>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

@@ -13,6 +13,7 @@
         "coverUrl": { "type": "string", "maxLength": 550000 },
         "bio": { "type": "string", "maxLength": 220 },
         "website": { "type": "string", "maxLength": 200 },
+        "birthDate": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         "verified": { "type": "boolean" },
         "isOnline": { "type": "boolean" },
         "isDemoSeed": { "type": "boolean" },

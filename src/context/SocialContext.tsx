@@ -84,11 +84,18 @@ import {
   upsertCachedProfiles,
 } from '../lib/userProfileCache';
 import {
+  applyLowLatencyCallTuning,
   connectRealtimeSocket,
   createCallPeerConnection,
+  getLowLatencyMediaConstraints,
+  optimizeSdpForLowLatency,
+  preferLowLatencyVideoCodecs,
+  preloadCallIceServers,
   type RealtimeSocketHandle,
+  startCallAdaptiveController,
   startCallRingtone,
   stopCallRingtone,
+  tagMediaStreamLowLatencyHints,
 } from '../lib/realtimeCalls';
 import {
   DEFAULT_WEB_PUSH_PREFERENCES,
@@ -115,7 +122,15 @@ import {
   unlockNotificationAudio,
 } from '../lib/notificationSounds';
 import {
+  getBirthdayReminderKey,
+  getUpcomingFollowedBirthdays,
+  loadSeenBirthdayKeys,
+  sanitizeBirthDate,
+} from '../utils/birthday';
+import {
   ActiveCallSession,
+  CallNetworkStats,
+  CallQualityMode,
   CallSignalPayload,
   CallType,
   ContentModerationConfig,
@@ -976,6 +991,7 @@ interface SocialContextValue {
     email: string;
     password: string;
     bio: string;
+    birthDate?: string;
     avatarUrl?: string;
     coverUrl?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
@@ -985,6 +1001,7 @@ interface SocialContextValue {
     email: string;
     password: string;
     bio: string;
+    birthDate?: string;
     inviteCode?: string;
     avatarUrl?: string;
     coverUrl?: string;
@@ -1015,13 +1032,14 @@ interface SocialContextValue {
     username: string;
     displayName: string;
     bio: string;
+    birthDate?: string;
     email?: string;
     avatarUrl?: string;
     coverUrl?: string;
   }) => void;
   updateProfile: (
     updates: Partial<
-      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'avatarUrl' | 'coverUrl' | 'email'>
+      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'birthDate' | 'avatarUrl' | 'coverUrl' | 'email'>
     >
   ) => void;
 
@@ -1128,6 +1146,8 @@ interface SocialContextValue {
   isCallMicMuted: boolean;
   isCallCameraOff: boolean;
   callFacingMode: 'user' | 'environment';
+  callQualityMode: CallQualityMode;
+  callNetworkStats: CallNetworkStats | null;
   startCall: (peerId: string, callType: CallType) => Promise<void>;
   acceptIncomingCall: () => Promise<void>;
   rejectIncomingCall: () => void;
@@ -1136,6 +1156,7 @@ interface SocialContextValue {
   toggleCallCamera: () => Promise<void>;
   switchCallCamera: () => Promise<void>;
   toggleMinimizeCall: () => void;
+  setCallQualityMode: (mode: CallQualityMode) => Promise<void>;
 
   markNotificationsRead: () => void;
   toggleNotificationRead: (notifId: string, forceRead?: boolean) => void;
@@ -1319,6 +1340,7 @@ function mergeUsersSmart(
         coverUrl: remote.coverUrl || existing.coverUrl,
         bio: remote.bio || existing.bio,
         website: remote.website || existing.website,
+        birthDate: remote.birthDate || existing.birthDate,
         email: existing.email || remote.email,
       };
     }
@@ -1684,7 +1706,13 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   const [isCallMicMuted, setIsCallMicMuted] = useState(false);
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
   const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
+  const [callQualityMode, setCallQualityModeState] = useState<CallQualityMode>('low-latency');
+  const callQualityModeRef = useRef<CallQualityMode>('low-latency');
+  callQualityModeRef.current = callQualityMode;
+  const [callNetworkStats, setCallNetworkStats] = useState<CallNetworkStats | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const adaptiveStopRef = useRef<(() => void) | null>(null);
+  const iceRestartInFlightRef = useRef(false);
   const pendingIncomingOfferRef = useRef<CallSignalPayload | null>(null);
   const pendingIceCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const callRingTimeoutRef = useRef<number | null>(null);
@@ -1695,6 +1723,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   siteMetaRef.current = siteMeta;
 
   useEffect(() => {
+    void preloadCallIceServers();
     notifSoundBaselineRef.current.ready = true;
     const onFirstGesture = () => {
       unlockNotificationAudio();
@@ -1737,6 +1766,26 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       playNotificationSound(latest.type);
     }
   };
+
+  const birthdayChimePlayedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!state.isAuthenticated) return;
+    const me = state.users.find((u) => u.id === state.currentUserId);
+    if (!me || me.isDemoSeed) return;
+    const todaysBirthdays = getUpcomingFollowedBirthdays(state.users, me, 0);
+    if (todaysBirthdays.length === 0) return;
+    const seen = loadSeenBirthdayKeys();
+    const unseenToday = todaysBirthdays.filter(
+      (entry) => !seen.has(getBirthdayReminderKey(entry.user.id, entry.targetYear))
+    );
+    if (unseenToday.length === 0) return;
+    const sig = `${me.id}:${new Date().toDateString()}`;
+    if (birthdayChimePlayedRef.current === sig) return;
+    birthdayChimePlayedRef.current = sig;
+    if (notificationSoundEnabledRef.current) {
+      playNotificationSound('follow');
+    }
+  }, [state.isAuthenticated, state.currentUserId, state.users]);
 
   const getActiveAdminFlagOverrides = (): AdminUserFlagOverrideMap => {
     const now = Date.now();
@@ -4614,6 +4663,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     username: string;
     displayName: string;
     bio: string;
+    birthDate?: string;
     email?: string;
     avatarUrl?: string;
     coverUrl?: string;
@@ -4621,6 +4671,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     const cleanHandle =
       data.username.toLowerCase().replace(/[^a-z0-9._]/g, '') || `usuario.${Date.now()}`;
     const newId = `user_${Date.now()}`;
+    const cleanBirthDate = sanitizeBirthDate(data.birthDate);
     const newUser: UserProfile = {
       id: newId,
       username: cleanHandle,
@@ -4628,6 +4679,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       avatarUrl: data.avatarUrl || SEED_USERS[0].avatarUrl,
       coverUrl: data.coverUrl || SEED_USERS[0].coverUrl,
       bio: data.bio.trim() || 'Novo perfil real na Lumina.',
+      ...(cleanBirthDate ? { birthDate: cleanBirthDate } : {}),
       email: data.email?.trim() || undefined,
       verified: false,
       isOnline: true,
@@ -4687,9 +4739,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     email: string;
     password: string;
     bio: string;
+    birthDate?: string;
     avatarUrl?: string;
     coverUrl?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanBirthDate = sanitizeBirthDate(payload.birthDate);
     const cleanCode = payload.code.trim().toUpperCase();
     if (!cleanCode) {
       return { ok: false, error: 'Informe o código de convite recebido.' };
@@ -4746,6 +4800,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             username: cleanHandle,
             displayName: payload.displayName.trim() || cleanHandle,
             bio: payload.bio.trim() || undefined,
+            birthDate: cleanBirthDate,
             avatarUrl: payload.avatarUrl,
             coverUrl: payload.coverUrl,
             email: cleanEmail || undefined,
@@ -4782,6 +4837,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           username: cleanHandle,
           displayName: payload.displayName.trim() || cleanHandle,
           bio: payload.bio.trim() || undefined,
+          birthDate: cleanBirthDate,
           avatarUrl: payload.avatarUrl,
           coverUrl: payload.coverUrl,
           email: cleanEmail || localMatch?.email || pendingInviteMeta?.email,
@@ -4819,6 +4875,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         email: resolvedEmailForSb,
         password,
         bio: payload.bio.trim() || 'Novo membro convidado na Lumina.',
+        birthDate: cleanBirthDate,
         avatarUrl: payload.avatarUrl,
         coverUrl: payload.coverUrl,
       }).catch(() => null);
@@ -4835,6 +4892,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       avatarUrl: payload.avatarUrl || SEED_USERS[0].avatarUrl,
       coverUrl: payload.coverUrl || SEED_USERS[0].coverUrl,
       bio: payload.bio.trim() || 'Novo membro convidado na Lumina.',
+      ...(cleanBirthDate ? { birthDate: cleanBirthDate } : {}),
       email: resolvedEmail,
       verified: grantVerified,
       isOnline: true,
@@ -4891,10 +4949,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     email: string;
     password: string;
     bio: string;
+    birthDate?: string;
     inviteCode?: string;
     avatarUrl?: string;
     coverUrl?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanBirthDate = sanitizeBirthDate(payload.birthDate);
+    if (payload.birthDate && !cleanBirthDate) {
+      return { ok: false, error: 'Informe uma data de aniversário válida.' };
+    }
     const cleanCode = (payload.inviteCode || '').trim().toUpperCase();
     if (cleanCode) {
       return registerWithInvite({
@@ -4904,6 +4967,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         email: payload.email,
         password: payload.password,
         bio: payload.bio,
+        birthDate: cleanBirthDate,
         avatarUrl: payload.avatarUrl,
         coverUrl: payload.coverUrl,
       });
@@ -4948,6 +5012,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           email: cleanEmail,
           password,
           bio: payload.bio.trim(),
+          birthDate: cleanBirthDate,
           avatarUrl: payload.avatarUrl,
           coverUrl: payload.coverUrl,
         }),
@@ -4988,6 +5053,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
           email: cleanEmail,
           password,
           bio: payload.bio.trim(),
+          birthDate: cleanBirthDate,
           avatarUrl: payload.avatarUrl,
           coverUrl: payload.coverUrl,
         });
@@ -5027,6 +5093,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       avatarUrl: payload.avatarUrl || SEED_USERS[0].avatarUrl,
       coverUrl: payload.coverUrl || SEED_USERS[0].coverUrl,
       bio: payload.bio.trim() || 'Novo usuário real na Lumina.',
+      ...(cleanBirthDate ? { birthDate: cleanBirthDate } : {}),
       email: cleanEmail,
       verified: resolvedVerified,
       isOnline: true,
@@ -5578,7 +5645,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     patch: Partial<
       Pick<
         UserProfile,
-        'displayName' | 'username' | 'bio' | 'website' | 'avatarUrl' | 'coverUrl' | 'followers' | 'following'
+        'displayName' | 'username' | 'bio' | 'website' | 'birthDate' | 'avatarUrl' | 'coverUrl' | 'followers' | 'following'
       >
     >
   ) => {
@@ -5813,11 +5880,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const updateProfile = (
     updates: Partial<
-      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'avatarUrl' | 'coverUrl' | 'email'>
+      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'birthDate' | 'avatarUrl' | 'coverUrl' | 'email'>
     >
   ) => {
     if (!requireAuthForAction()) return;
-    const updatedUser: UserProfile = { ...currentUser, ...updates };
+    const normalizedUpdates = { ...updates };
+    if ('birthDate' in normalizedUpdates) {
+      normalizedUpdates.birthDate = sanitizeBirthDate(normalizedUpdates.birthDate);
+    }
+    const updatedUser: UserProfile = { ...currentUser, ...normalizedUpdates };
     setState((prev) => ({
       ...prev,
       users: prev.users.map((u) =>
@@ -5829,7 +5900,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
     if (!updatedUser.isDemoSeed) {
       void upsertCachedProfiles([updatedUser]);
-      persistUserPatchRemote(updatedUser.id, updates);
+      persistUserPatchRemote(updatedUser.id, normalizedUpdates);
     }
     showToast('Perfil atualizado');
   };
@@ -7679,6 +7750,15 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const cleanupCallResources = () => {
     stopCallRingtone();
+    if (adaptiveStopRef.current) {
+      try {
+        adaptiveStopRef.current();
+      } catch {
+        // Ignore adaptive stop error
+      }
+      adaptiveStopRef.current = null;
+    }
+    iceRestartInFlightRef.current = false;
     if (callRingTimeoutRef.current !== null) {
       window.clearTimeout(callRingTimeoutRef.current);
       callRingTimeoutRef.current = null;
@@ -7704,6 +7784,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     activeCallRef.current = null;
     setLocalCallStream(null);
     setRemoteCallStream(null);
+    setCallNetworkStats(null);
     setIsCallMicMuted(false);
     setIsCallCameraOff(false);
     setActiveCall(null);
@@ -7723,24 +7804,115 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     return name === 'NotAllowedError' || name === 'PermissionDeniedError';
   };
 
+  const applyOptimizedLocalDescription = async (
+    pc: RTCPeerConnection,
+    rawDesc: RTCSessionDescriptionInit,
+    qualityMode: CallQualityMode
+  ): Promise<RTCSessionDescriptionInit> => {
+    const optimized = optimizeSdpForLowLatency(rawDesc, qualityMode);
+    try {
+      await pc.setLocalDescription(optimized);
+      return pc.localDescription
+        ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+        : optimized;
+    } catch {
+      await pc.setLocalDescription(rawDesc);
+      return pc.localDescription
+        ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+        : rawDesc;
+    }
+  };
+
+  const ensureCallAdaptiveLoop = (pc: RTCPeerConnection) => {
+    if (adaptiveStopRef.current) return;
+    adaptiveStopRef.current = startCallAdaptiveController({
+      pc,
+      getQualityMode: () => callQualityModeRef.current,
+      onStats: (stats) => {
+        setCallNetworkStats(stats);
+      },
+    });
+  };
+
+  const renegotiateActiveCall = async (
+    callId: string,
+    reason: 'ice-restart' | 'renegotiate'
+  ): Promise<void> => {
+    const pc = pcRef.current;
+    const session = activeCallRef.current;
+    if (!pc || !session || session.callId !== callId) return;
+    if (reason === 'ice-restart' && iceRestartInFlightRef.current) return;
+    if (pc.signalingState !== 'stable') return;
+
+    if (reason === 'ice-restart') {
+      iceRestartInFlightRef.current = true;
+    }
+    try {
+      preferLowLatencyVideoCodecs(pc);
+      const rawOffer = await pc.createOffer(
+        reason === 'ice-restart' ? { iceRestart: true } : undefined
+      );
+      const finalOffer = await applyOptimizedLocalDescription(
+        pc,
+        rawOffer,
+        callQualityModeRef.current
+      );
+      const peer = getUserById(session.peerId);
+      sendCallSignal({
+        callId: session.callId,
+        type: 'call:invite',
+        fromUserId: currentUser.id,
+        fromUid: currentUser.uid,
+        toUserId: session.peerId,
+        toUid: session.peerUid || peer?.uid,
+        callType: session.callType,
+        threadId: session.threadId,
+        reason,
+        sdp: finalOffer,
+        createdAt: Date.now(),
+      });
+    } catch {
+      // Ignore transient renegotiation failures
+    } finally {
+      if (reason === 'ice-restart') {
+        window.setTimeout(() => {
+          iceRestartInFlightRef.current = false;
+        }, 4500);
+      }
+    }
+  };
+
   const acquireCallMedia = async (
     callType: CallType,
-    facing: 'user' | 'environment'
+    facing: 'user' | 'environment',
+    qualityMode: CallQualityMode = callQualityModeRef.current
   ): Promise<{ stream: MediaStream; cameraUnavailable: boolean; micUnavailable: boolean }> => {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Navegador sem suporte a chamadas de áudio/vídeo.');
     }
+    const lowLatencyConstraints = getLowLatencyMediaConstraints(callType, facing, qualityMode);
+    const lowLatencyAudioOnly = getLowLatencyMediaConstraints('audio', facing, qualityMode);
+
     if (callType === 'video') {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
-        });
+        const stream = await navigator.mediaDevices.getUserMedia(lowLatencyConstraints);
+        tagMediaStreamLowLatencyHints(stream);
         return { stream, cameraUnavailable: false, micUnavailable: false };
       } catch (err) {
         if (isPermissionDeniedError(err)) throw err;
         try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({
+            audio: lowLatencyAudioOnly.audio,
+            video: { facingMode: facing },
+          });
+          tagMediaStreamLowLatencyHints(fallbackStream);
+          return { stream: fallbackStream, cameraUnavailable: false, micUnavailable: false };
+        } catch (fallbackErr) {
+          if (isPermissionDeniedError(fallbackErr)) throw fallbackErr;
+        }
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia(lowLatencyAudioOnly);
+          tagMediaStreamLowLatencyHints(audioOnly);
           return { stream: audioOnly, cameraUnavailable: true, micUnavailable: false };
         } catch (audioErr) {
           if (isPermissionDeniedError(audioErr)) throw audioErr;
@@ -7756,7 +7928,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       }
     }
     try {
-      const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const audioStream = await navigator.mediaDevices.getUserMedia(lowLatencyAudioOnly);
+      tagMediaStreamLowLatencyHints(audioStream);
       return { stream: audioStream, cameraUnavailable: false, micUnavailable: false };
     } catch (err) {
       if (isHardwareMissingError(err)) {
@@ -7850,9 +8023,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
+      await preloadCallIceServers().catch(() => {});
+      const qualityMode = callQualityModeRef.current;
       const { stream, cameraUnavailable, micUnavailable } = await acquireCallMedia(
         callType,
-        callFacingMode
+        callFacingMode,
+        qualityMode
       );
       if (micUnavailable) {
         showToast('Microfone não encontrado — chamada iniciada em modo escuta');
@@ -7874,6 +8050,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       const threadId = canonicalThreadIdForPair(currentUser.id, canonicalPeerId);
 
       const pc = createCallPeerConnection({
+        qualityMode,
         onIceCandidate: (candidate) => {
           sendCallSignal({
             callId,
@@ -7889,12 +8066,19 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         onRemoteTrack: (remoteStream) => {
           setRemoteCallStream(remoteStream);
         },
+        onIceDisconnectedTimeout: () => {
+          void renegotiateActiveCall(callId, 'ice-restart');
+        },
         onConnectionStateChange: (connState) => {
           if (connState === 'connected') {
+            iceRestartInFlightRef.current = false;
             stopCallRingtone();
             if (callRingTimeoutRef.current !== null) {
               window.clearTimeout(callRingTimeoutRef.current);
               callRingTimeoutRef.current = null;
+            }
+            if (pcRef.current) {
+              ensureCallAdaptiveLoop(pcRef.current);
             }
             setActiveCall((prev) =>
               prev && prev.callId === callId
@@ -7916,11 +8100,14 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         pc.addTransceiver('video', { direction: 'recvonly' });
       }
 
-      const offer = await pc.createOffer({
+      preferLowLatencyVideoCodecs(pc);
+      void applyLowLatencyCallTuning(pc, qualityMode);
+
+      const rawOffer = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: callType === 'video',
       });
-      await pc.setLocalDescription(offer);
+      const optimizedOffer = await applyOptimizedLocalDescription(pc, rawOffer, qualityMode);
 
       const outgoingSession: ActiveCallSession = {
         callId,
@@ -7951,7 +8138,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toUid: target?.uid,
         callType,
         threadId,
-        sdp: offer,
+        sdp: optimizedOffer,
         createdAt: Date.now(),
       });
 
@@ -7983,10 +8170,68 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const { stream, cameraUnavailable, micUnavailable } = await acquireCallMedia(
-        session.callType,
-        callFacingMode
-      );
+      const qualityMode = callQualityModeRef.current;
+      // Start camera/mic hardware warmup concurrently with ICE config + remote SDP setup
+      const mediaPromise = acquireCallMedia(session.callType, callFacingMode, qualityMode);
+      await preloadCallIceServers().catch(() => {});
+
+      const peer = getUserById(session.peerId);
+      const pc = createCallPeerConnection({
+        qualityMode,
+        onIceCandidate: (candidate) => {
+          sendCallSignal({
+            callId: session.callId,
+            type: 'call:ice',
+            fromUserId: currentUser.id,
+            fromUid: currentUser.uid,
+            toUserId: session.peerId,
+            toUid: session.peerUid || peer?.uid,
+            candidate,
+            createdAt: Date.now(),
+          });
+        },
+        onRemoteTrack: (remoteStream) => {
+          setRemoteCallStream(remoteStream);
+        },
+        onIceDisconnectedTimeout: () => {
+          void renegotiateActiveCall(session.callId, 'ice-restart');
+        },
+        onConnectionStateChange: (connState) => {
+          if (connState === 'connected') {
+            iceRestartInFlightRef.current = false;
+            if (pcRef.current) {
+              ensureCallAdaptiveLoop(pcRef.current);
+            }
+            setActiveCall((prev) =>
+              prev && prev.callId === session.callId
+                ? { ...prev, status: 'connected', startedAt: prev.startedAt || Date.now() }
+                : prev
+            );
+          } else if (connState === 'failed') {
+            showToast('Conexão de chamada interrompida');
+            endActiveCall('completed');
+          }
+        },
+      });
+      pcRef.current = pc;
+
+      await pc.setRemoteDescription(new RTCSessionDescription(offerSignal.sdp));
+      const queuedIce = pendingIceCandidatesRef.current.get(session.callId) || [];
+      for (const ice of queuedIce) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(ice));
+        } catch {
+          // Ignore stale ICE
+        }
+      }
+      pendingIceCandidatesRef.current.delete(session.callId);
+
+      const { stream, cameraUnavailable, micUnavailable } = await mediaPromise;
+      if (pc.signalingState === 'closed' || activeCallRef.current?.callId !== session.callId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       if (micUnavailable) {
         showToast('Microfone não encontrado — atendendo em modo escuta');
         setIsCallMicMuted(true);
@@ -8003,58 +8248,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       localCallStreamRef.current = stream;
       setLocalCallStream(stream);
 
-      const peer = getUserById(session.peerId);
-      const pc = createCallPeerConnection({
-        onIceCandidate: (candidate) => {
-          sendCallSignal({
-            callId: session.callId,
-            type: 'call:ice',
-            fromUserId: currentUser.id,
-            fromUid: currentUser.uid,
-            toUserId: session.peerId,
-            toUid: session.peerUid || peer?.uid,
-            candidate,
-            createdAt: Date.now(),
-          });
-        },
-        onRemoteTrack: (remoteStream) => {
-          setRemoteCallStream(remoteStream);
-        },
-        onConnectionStateChange: (connState) => {
-          if (connState === 'connected') {
-            setActiveCall((prev) =>
-              prev && prev.callId === session.callId
-                ? { ...prev, status: 'connected', startedAt: prev.startedAt || Date.now() }
-                : prev
-            );
-          } else if (connState === 'failed') {
-            showToast('Conexão de chamada interrompida');
-            endActiveCall('completed');
-          }
-        },
-      });
-      pcRef.current = pc;
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-      if (stream.getAudioTracks().length === 0) {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-      }
-      if (session.callType === 'video' && stream.getVideoTracks().length === 0) {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-      }
+      preferLowLatencyVideoCodecs(pc);
+      void applyLowLatencyCallTuning(pc, qualityMode);
 
-      await pc.setRemoteDescription(new RTCSessionDescription(offerSignal.sdp));
-      const queuedIce = pendingIceCandidatesRef.current.get(session.callId) || [];
-      for (const ice of queuedIce) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(ice));
-        } catch {
-          // Ignore stale ICE
-        }
-      }
-      pendingIceCandidatesRef.current.delete(session.callId);
-
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const rawAnswer = await pc.createAnswer();
+      const optimizedAnswer = await applyOptimizedLocalDescription(pc, rawAnswer, qualityMode);
 
       setActiveCall((prev) =>
         prev && prev.callId === session.callId
@@ -8070,7 +8269,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toUserId: session.peerId,
         toUid: session.peerUid || peer?.uid,
         callType: session.callType,
-        sdp: answer,
+        sdp: optimizedAnswer,
         createdAt: Date.now(),
       });
     } catch (err) {
@@ -8125,17 +8324,34 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       setIsCallCameraOff(nextOff);
     } else if (!nextOff) {
       try {
-        const camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: callFacingMode },
-        });
+        const preferred = getLowLatencyMediaConstraints(
+          'video',
+          callFacingMode,
+          callQualityModeRef.current
+        );
+        let camStream: MediaStream;
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia({ video: preferred.video });
+        } catch {
+          camStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: callFacingMode },
+          });
+        }
+        tagMediaStreamLowLatencyHints(camStream);
         const newTrack = camStream.getVideoTracks()[0];
         if (newTrack) {
           stream.addTrack(newTrack);
-          const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
+          const pc = pcRef.current;
+          const sender = pc?.getSenders().find((s) => s.track?.kind === 'video');
           if (sender) {
             await sender.replaceTrack(newTrack);
-          } else {
-            pcRef.current?.addTrack(newTrack, stream);
+          } else if (pc) {
+            pc.addTrack(newTrack, stream);
+            preferLowLatencyVideoCodecs(pc);
+            void renegotiateActiveCall(session.callId, 'renegotiate');
+          }
+          if (pc) {
+            void applyLowLatencyCallTuning(pc, callQualityModeRef.current);
           }
           setLocalCallStream(new MediaStream(stream.getTracks()));
           setIsCallCameraOff(false);
@@ -8164,9 +8380,20 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (!stream || !session) return;
     const nextFacing = callFacingMode === 'user' ? 'environment' : 'user';
     try {
-      const nextCam = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: nextFacing },
-      });
+      const preferred = getLowLatencyMediaConstraints(
+        'video',
+        nextFacing,
+        callQualityModeRef.current
+      );
+      let nextCam: MediaStream;
+      try {
+        nextCam = await navigator.mediaDevices.getUserMedia({ video: preferred.video });
+      } catch {
+        nextCam = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: nextFacing },
+        });
+      }
+      tagMediaStreamLowLatencyHints(nextCam);
       const newTrack = nextCam.getVideoTracks()[0];
       if (!newTrack) return;
       const oldTrack = stream.getVideoTracks()[0];
@@ -8179,11 +8406,33 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         oldTrack.stop();
       }
       stream.addTrack(newTrack);
+      if (pcRef.current) {
+        void applyLowLatencyCallTuning(pcRef.current, callQualityModeRef.current);
+      }
       setLocalCallStream(new MediaStream(stream.getTracks()));
       setCallFacingMode(nextFacing);
       setIsCallCameraOff(false);
     } catch {
       showToast('Não foi possível alternar a câmera neste dispositivo');
+    }
+  };
+
+  const setCallQualityMode = async (mode: CallQualityMode) => {
+    callQualityModeRef.current = mode;
+    setCallQualityModeState(mode);
+    const stream = localCallStreamRef.current;
+    if (stream) {
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && videoTrack.readyState === 'live') {
+        const videoConstraints = getLowLatencyMediaConstraints('video', callFacingMode, mode)
+          .video as MediaTrackConstraints | undefined;
+        if (videoConstraints) {
+          await videoTrack.applyConstraints(videoConstraints).catch(() => {});
+        }
+      }
+    }
+    if (pcRef.current) {
+      await applyLowLatencyCallTuning(pcRef.current, mode);
     }
   };
 
@@ -8197,7 +8446,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     const iceDedupePart = sig.candidate
       ? `${sig.candidate.candidate || ''}:${sig.candidate.sdpMid ?? ''}:${sig.candidate.sdpMLineIndex ?? ''}`
       : '';
-    const dedupeKey = `${sig.callId}:${sig.type}:${sig.candidate ? iceDedupePart : sig.createdAt}`;
+    const dedupeKey = `${sig.callId}:${sig.type}:${sig.reason || ''}:${sig.candidate ? iceDedupePart : sig.createdAt}`;
     if (seenCallSignalsRef.current.has(dedupeKey)) return;
     seenCallSignalsRef.current.add(dedupeKey);
     if (seenCallSignalsRef.current.size > 200) {
@@ -8232,6 +8481,61 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (sig.type === 'call:invite') {
+      // Handle seamless in-call ICE restart / renegotiation without breaking Firestore rules
+      if (
+        activeCallRef.current?.callId === sig.callId &&
+        (sig.reason === 'ice-restart' || sig.reason === 'renegotiate') &&
+        sig.sdp &&
+        pcRef.current
+      ) {
+        const pc = pcRef.current;
+        void (async () => {
+          try {
+            if (pc.signalingState !== 'stable') {
+              await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+            }
+            await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp!));
+            const queuedIce = pendingIceCandidatesRef.current.get(sig.callId) || [];
+            for (const ice of queuedIce) {
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(ice));
+              } catch {
+                // Ignore stale ICE
+              }
+            }
+            pendingIceCandidatesRef.current.delete(sig.callId);
+            preferLowLatencyVideoCodecs(pc);
+            const rawAnswer = await pc.createAnswer();
+            const optimizedAnswer = await applyOptimizedLocalDescription(
+              pc,
+              rawAnswer,
+              callQualityModeRef.current
+            );
+            void applyLowLatencyCallTuning(pc, callQualityModeRef.current);
+            const peer = getUserById(sig.fromUserId);
+            sendCallSignal({
+              callId: sig.callId,
+              type: 'call:answer',
+              fromUserId: currentUser.id,
+              fromUid: currentUser.uid,
+              toUserId: sig.fromUserId,
+              toUid: sig.fromUid || peer?.uid,
+              callType: activeCallRef.current?.callType || sig.callType,
+              reason: sig.reason,
+              sdp: optimizedAnswer,
+              createdAt: Date.now(),
+            });
+          } catch {
+            // Keep existing media path if renegotiation fails
+          }
+        })();
+        return;
+      }
+
+      if (activeCallRef.current && activeCallRef.current.callId === sig.callId) {
+        return;
+      }
+
       if (activeCallRef.current && activeCallRef.current.callId !== sig.callId) {
         sendCallSignal({
           callId: sig.callId,
@@ -8317,10 +8621,14 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     if (!currentSession || currentSession.callId !== sig.callId) return;
 
     if (sig.type === 'call:answer' && sig.sdp && pcRef.current) {
-      stopCallRingtone();
-      if (callRingTimeoutRef.current !== null) {
-        window.clearTimeout(callRingTimeoutRef.current);
-        callRingTimeoutRef.current = null;
+      const isInCallRenegotiation =
+        sig.reason === 'ice-restart' || sig.reason === 'renegotiate';
+      if (!isInCallRenegotiation) {
+        stopCallRingtone();
+        if (callRingTimeoutRef.current !== null) {
+          window.clearTimeout(callRingTimeoutRef.current);
+          callRingTimeoutRef.current = null;
+        }
       }
       void (async () => {
         try {
@@ -8334,13 +8642,20 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
             }
           }
           pendingIceCandidatesRef.current.delete(sig.callId);
-          setActiveCall((prev) =>
-            prev && prev.callId === sig.callId
-              ? { ...prev, status: 'connecting', startedAt: prev.startedAt || Date.now() }
-              : prev
-          );
+          if (pcRef.current) {
+            void applyLowLatencyCallTuning(pcRef.current, callQualityModeRef.current);
+          }
+          if (!isInCallRenegotiation) {
+            setActiveCall((prev) =>
+              prev && prev.callId === sig.callId
+                ? { ...prev, status: 'connecting', startedAt: prev.startedAt || Date.now() }
+                : prev
+            );
+          }
         } catch {
-          endActiveCall('missed');
+          if (!isInCallRenegotiation) {
+            endActiveCall('missed');
+          }
         }
       })();
       return;
@@ -9416,6 +9731,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         isCallMicMuted,
         isCallCameraOff,
         callFacingMode,
+        callQualityMode,
+        callNetworkStats,
         startCall,
         acceptIncomingCall,
         rejectIncomingCall,
@@ -9424,6 +9741,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         toggleCallCamera,
         switchCallCamera,
         toggleMinimizeCall,
+        setCallQualityMode,
         markNotificationsRead,
         toggleNotificationRead,
         clearNotifications,
