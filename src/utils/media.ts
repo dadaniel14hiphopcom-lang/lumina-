@@ -456,7 +456,10 @@ async function uploadMediaChunked(
 
   onProgress?.(
     100,
-    completeData.storageProvider === 'shardcloud-cdn'
+    completeData.storageProvider === 'aws-s3' ||
+      completeData.storageProvider === 'aws-cloudfront'
+      ? 'Upload concluído no Storage S3!'
+      : completeData.storageProvider === 'shardcloud-cdn'
       ? 'Salvo no CDN da ShardCloud!'
       : 'Upload concluído!',
     blob.size,
@@ -561,7 +564,11 @@ export async function uploadMediaToCloud(
 
   onProgress?.(
     100,
-    data.storageProvider === 'shardcloud-cdn' ? 'Salvo no CDN da ShardCloud!' : 'Upload concluído!',
+    data.storageProvider === 'aws-s3' || data.storageProvider === 'aws-cloudfront'
+      ? 'Upload concluído no Storage S3!'
+      : data.storageProvider === 'shardcloud-cdn'
+      ? 'Salvo no CDN da ShardCloud!'
+      : 'Upload concluído!',
     blob.size,
     blob.size
   );

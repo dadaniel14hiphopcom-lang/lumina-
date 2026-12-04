@@ -52,7 +52,24 @@ interface PresignResponse {
   region?: string;
   storageProvider?: S3StorageProvider;
   requiredHeaders?: Record<string, string>;
+  directUploadSupported?: boolean;
+  directUploadReason?: string;
   error?: string;
+}
+
+class S3DirectCorsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'S3DirectCorsError';
+  }
+}
+
+function getCorsBlockedMessage(): string {
+  const originHint =
+    typeof window !== 'undefined' && window.location?.origin
+      ? ` a partir de ${window.location.origin}`
+      : '';
+  return `Falha de conexão/CORS ao enviar diretamente para o Amazon S3${originHint}. Verifique a regra CORS do bucket (Permissões > CORS).`;
 }
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
@@ -89,16 +106,16 @@ function putFileToPresignedUrl(params: {
 
     xhr.onload = () => {
       params.registerXhr(null);
+      if (xhr.status === 0) {
+        reject(new S3DirectCorsError(getCorsBlockedMessage()));
+        return;
+      }
       resolve({ status: xhr.status, text: xhr.responseText || '' });
     };
 
     xhr.onerror = () => {
       params.registerXhr(null);
-      reject(
-        new Error(
-          'Falha de conexão/CORS ao enviar diretamente para o Amazon S3. Verifique a regra CORS do bucket.'
-        )
-      );
+      reject(new S3DirectCorsError(getCorsBlockedMessage()));
     };
 
     xhr.onabort = () => {
@@ -221,10 +238,11 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             ? ((await presignRes.json().catch(() => ({}))) as PresignResponse)
             : null;
 
-        let s3AttemptFailed = false;
+        let browserCorsBlocked = false;
+        let s3RejectedHttp = false;
         let s3FailureMessage: string | null = null;
 
-        // 1. Direct upload to AWS / Supabase S3 using SigV4 pre-signed PUT URL
+        // 1. Direct upload to AWS S3 using SigV4 pre-signed PUT URL (when supported by endpoint CORS)
         if (
           presignRes &&
           presignRes.ok &&
@@ -232,81 +250,96 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           presignJson.uploadUrl &&
           presignJson.playbackUrl
         ) {
-          setProgress(8);
-          setStage('Enviando arquivo diretamente para o Storage S3...');
+          if (presignJson.directUploadSupported === false) {
+            // S3-compatible gateways such as Supabase Storage S3 do not support browser CORS PUT;
+            // route straight through the Node server (/api/media/upload -> uploadReelToS3).
+            setProgress(10);
+            setStage('Enviando via servidor seguro para o Storage S3...');
+          } else {
+            setProgress(8);
+            setStage('Enviando arquivo diretamente para o Storage S3...');
 
-          const putHeaders: Record<string, string> = {
-            'Content-Type': contentType,
-            ...(presignJson.requiredHeaders || {}),
-          };
+            const putHeaders: Record<string, string> = {
+              'Content-Type': contentType,
+              ...(presignJson.requiredHeaders || {}),
+            };
 
-          try {
-            const putRes = await putFileToPresignedUrl({
-              uploadUrl: presignJson.uploadUrl,
-              file,
-              headers: putHeaders,
-              registerXhr: (xhr) => {
-                activeXhrRef.current = xhr;
-              },
-              onProgress: (loaded, total) => {
-                const effectiveTotal = total > 0 ? total : file.size;
-                const pct =
-                  effectiveTotal > 0
-                    ? Math.min(99, Math.max(8, Math.round((loaded / effectiveTotal) * 99)))
-                    : 50;
-                setLoadedBytes(loaded);
-                setTotalBytes(effectiveTotal);
-                setProgress(pct);
-                setStage('Enviando arquivo para o bucket S3...');
-              },
-            });
+            try {
+              const putRes = await putFileToPresignedUrl({
+                uploadUrl: presignJson.uploadUrl,
+                file,
+                headers: putHeaders,
+                registerXhr: (xhr) => {
+                  activeXhrRef.current = xhr;
+                },
+                onProgress: (loaded, total) => {
+                  const effectiveTotal = total > 0 ? total : file.size;
+                  const pct =
+                    effectiveTotal > 0
+                      ? Math.min(99, Math.max(8, Math.round((loaded / effectiveTotal) * 99)))
+                      : 50;
+                  setLoadedBytes(loaded);
+                  setTotalBytes(effectiveTotal);
+                  setProgress(pct);
+                  setStage('Enviando arquivo para o bucket S3...');
+                },
+              });
 
-            if (putRes.status >= 200 && putRes.status < 300) {
-              const storageProvider: S3StorageProvider =
-                presignJson.storageProvider ||
-                (presignJson.playbackUrl.startsWith('/api/media/s3/') ||
-                presignJson.playbackUrl.includes('.amazonaws.com') ||
-                presignJson.playbackUrl.includes('.storage.supabase.co')
-                  ? 'aws-s3'
-                  : 'aws-cloudfront');
-              const result: S3UploadResult = {
-                url: presignJson.playbackUrl,
-                key: presignJson.key,
-                bucket: presignJson.bucket,
-                region: presignJson.region,
-                storageProvider,
-              };
-              setProgress(100);
-              setLoadedBytes(file.size);
-              setTotalBytes(file.size);
-              setStage('Upload concluído no Storage S3!');
-              setLastResult(result);
-              return result;
+              if (putRes.status >= 200 && putRes.status < 300) {
+                const storageProvider: S3StorageProvider =
+                  presignJson.storageProvider ||
+                  (presignJson.playbackUrl.startsWith('/api/media/s3/') ||
+                  presignJson.playbackUrl.includes('.amazonaws.com') ||
+                  presignJson.playbackUrl.includes('.storage.supabase.co')
+                    ? 'aws-s3'
+                    : 'aws-cloudfront');
+                const result: S3UploadResult = {
+                  url: presignJson.playbackUrl,
+                  key: presignJson.key,
+                  bucket: presignJson.bucket,
+                  region: presignJson.region,
+                  storageProvider,
+                };
+                setProgress(100);
+                setLoadedBytes(file.size);
+                setTotalBytes(file.size);
+                setStage('Upload concluído no Storage S3!');
+                setLastResult(result);
+                return result;
+              }
+
+              s3RejectedHttp = true;
+              s3FailureMessage = `Storage S3 recusou o envio (HTTP ${putRes.status}).`;
+            } catch (putErr) {
+              if (putErr instanceof DOMException && putErr.name === 'AbortError') {
+                throw putErr;
+              }
+              if (putErr instanceof S3DirectCorsError) {
+                browserCorsBlocked = true;
+              } else {
+                s3RejectedHttp = true;
+              }
+              s3FailureMessage =
+                putErr instanceof Error
+                  ? putErr.message
+                  : 'Falha ao enviar diretamente para o Storage S3.';
             }
 
-            s3AttemptFailed = true;
-            s3FailureMessage = `Storage S3 recusou o envio (HTTP ${putRes.status}).`;
-          } catch (putErr) {
-            if (putErr instanceof DOMException && putErr.name === 'AbortError') {
-              throw putErr;
+            if (!fallbackToChunkedServer) {
+              throw new Error(
+                s3FailureMessage ||
+                  'Falha ao enviar para o Storage S3 e o fallback para o servidor está desativado.'
+              );
             }
-            s3AttemptFailed = true;
-            s3FailureMessage =
-              putErr instanceof Error
-                ? putErr.message
-                : 'Falha ao enviar diretamente para o Storage S3.';
-          }
 
-          if (!fallbackToChunkedServer) {
-            throw new Error(
-              s3FailureMessage ||
-                'Falha ao enviar para o Storage S3 e o fallback para o servidor está desativado.'
+            setProgress(12);
+            setLoadedBytes(0);
+            setStage(
+              browserCorsBlocked
+                ? 'CORS do bucket bloqueou envio direto — enviando via servidor para o S3...'
+                : 'Storage S3 indisponível — usando CDN da ShardCloud...'
             );
           }
-
-          setProgress(12);
-          setLoadedBytes(0);
-          setStage('Supabase S3 indisponível — usando CDN da ShardCloud...');
         }
 
         // Handle explicit file-validation rejections from the Node API (400 / 413 / 415)
@@ -319,10 +352,12 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         }
 
         if (presignRes && presignRes.status >= 500) {
-          s3AttemptFailed = true;
+          s3RejectedHttp = true;
         }
 
-        // 2. Fallback to ShardCloud Node CDN / server chunked streaming (/api/media/upload -> /api/media/upload-init)
+        // 2. Upload via Node API (/api/media/upload -> /api/media/upload-init):
+        //    When only browser CORS blocked direct PUT (browserCorsBlocked), preferCdnFallback stays false
+        //    so Node uploadReelToS3 still stores the file in S3 (with automatic ShardCloud fallback if S3 fails).
         if (fallbackToChunkedServer) {
           const cloudRes = await uploadMediaToCloud(
             file,
@@ -335,7 +370,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             },
             {
               apiBaseUrl: baseUrl || undefined,
-              preferCdnFallback: s3AttemptFailed,
+              preferCdnFallback: s3RejectedHttp,
             }
           );
 
@@ -343,13 +378,16 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             const result: S3UploadResult = {
               url: cloudRes.url,
               storageProvider: cloudRes.storageProvider,
-              fallbackFromS3: Boolean(cloudRes.fallbackFromS3 || s3AttemptFailed),
+              fallbackFromS3: Boolean(cloudRes.fallbackFromS3),
             };
             setProgress(100);
             setLoadedBytes(file.size);
             setTotalBytes(file.size);
             setStage(
-              cloudRes.storageProvider === 'shardcloud-cdn'
+              cloudRes.storageProvider === 'aws-s3' ||
+                cloudRes.storageProvider === 'aws-cloudfront'
+                ? 'Upload concluído no Storage S3!'
+                : cloudRes.storageProvider === 'shardcloud-cdn'
                 ? 'Salvo no CDN da ShardCloud!'
                 : 'Upload concluído!'
             );
@@ -378,7 +416,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         const serverHint = baseUrl
           ? `Não foi possível enviar o arquivo via servidor em ${baseUrl}/api/media/upload. Verifique se o servidor Node está acessível e configurado.`
           : 'Este endereço estático não possui servidor Node (/api) para receber arquivos acima de 3,5 MB. Conecte a URL do servidor Node no Painel Admin.';
-        throw new Error(serverHint);
+        throw new Error(s3FailureMessage ? `${s3FailureMessage} ${serverHint}` : serverHint);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setError(null);

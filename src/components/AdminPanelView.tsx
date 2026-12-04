@@ -2270,11 +2270,36 @@ export function AdminPanelView() {
         );
       }
       if (provider === 'aws') {
-        setAwsTestStatus(data.statusLabel || 'Conectado');
+        let finalLabel = data.statusLabel || 'Conectado';
+        const rawBucket = (overview?.state.aws.bucket || 'lumina-media-prod').trim();
+        const rawRegion = (overview?.state.aws.region || 'us-east-2').trim();
+        const rawEndpoint = (overview?.state.aws.endpoint || '').trim();
+        const origin = typeof window !== 'undefined' ? window.location.origin : 'este domínio';
+        if (data.reachable) {
+          if (!rawEndpoint) {
+            try {
+              const corsRes = await fetch(`https://${rawBucket}.s3.${rawRegion}.amazonaws.com/`, {
+                method: 'HEAD',
+                mode: 'cors',
+                cache: 'no-store',
+              });
+              if (corsRes.status === 200 || corsRes.status === 403 || corsRes.status === 400) {
+                finalLabel += ` · CORS direto do navegador ativo (${origin})`;
+              }
+            } catch {
+              finalLabel += ` · CORS direto não liberado para ${origin} (aplique "CORS S3 (.json)" no bucket; enquanto isso, uploads vão via servidor Node para o S3)`;
+            }
+          } else if (/storage\.supabase\.co/i.test(rawEndpoint)) {
+            finalLabel += ' · Uploads enviados com segurança via servidor Node (sem bloqueio CORS)';
+          }
+        }
+        setAwsTestStatus(finalLabel);
         showToast(
           data.reachable
-            ? 'Amazon S3 conectado!'
-            : 'Verificação AWS concluída — confira os detalhes no card'
+            ? rawEndpoint
+              ? 'Storage S3 conectado!'
+              : 'Amazon S3 conectado!'
+            : 'Verificação S3 concluída — confira os detalhes no card'
         );
       }
       if (provider === 'supabase') setSupabaseTestStatus(data.statusLabel || 'Conectado');
@@ -3517,32 +3542,39 @@ notify pgrst, 'reload schema';
     showToast('Política IAM da AWS baixada');
   };
 
-  const handleDownloadAwsCors = () => {
-    const bucket = overview?.state.aws.bucket || 'lumina-media-prod';
-    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-    const origins = Array.from(
-      new Set(
-        [
-          currentOrigin,
-          'https://lumina-rede-social.appwrite.network',
-          'http://localhost:3000',
-        ].filter(Boolean)
-      )
-    );
+  const getAwsCorsJsonText = () => {
     const corsRules = [
       {
         AllowedHeaders: ['*'],
-        AllowedMethods: ['GET', 'HEAD', 'PUT', 'POST'],
-        AllowedOrigins: origins,
-        ExposeHeaders: ['ETag'],
+        AllowedMethods: ['GET', 'HEAD', 'PUT', 'POST', 'DELETE'],
+        AllowedOrigins: ['*'],
+        ExposeHeaders: ['ETag', 'Content-Length', 'Content-Type', 'Accept-Ranges'],
         MaxAgeSeconds: 3600,
       },
     ];
+    return JSON.stringify(corsRules, null, 2);
+  };
+
+  const handleDownloadAwsCors = () => {
+    const bucket = overview?.state.aws.bucket || 'lumina-media-prod';
     triggerBlobDownload(
-      new Blob([JSON.stringify(corsRules, null, 2)], { type: 'application/json' }),
+      new Blob([getAwsCorsJsonText()], { type: 'application/json' }),
       `aws-s3-cors-${bucket}.json`
     );
     showToast('Regra CORS do S3 baixada — cole em Permissões > CORS no bucket');
+  };
+
+  const handleCopyAwsCors = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(getAwsCorsJsonText());
+        showToast('Regra CORS do S3 copiada — cole em Permissões > CORS no bucket AWS');
+        return;
+      }
+    } catch {
+      // Fallback to download
+    }
+    handleDownloadAwsCors();
   };
 
   const handleDownloadFirebaseHostingConfig = () => {
@@ -5719,7 +5751,7 @@ ${itemsXml}
               ))}
             </div>
 
-            <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+            <div className="space-y-1.5 rounded-xl border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
               <p>
                 Vídeos dos Reels e mídias são enviados para{' '}
                 <code className="font-mono text-zinc-900 dark:text-zinc-200">
@@ -5732,6 +5764,11 @@ ${itemsXml}
                 (ID da chave S3) e{' '}
                 <code className="font-mono text-zinc-900 dark:text-zinc-200">AWS_SECRET_ACCESS_KEY</code>{' '}
                 (Chave secreta S3) nos Segredos do servidor para autenticar o protocolo S3.
+              </p>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {state.aws.endpoint && /storage\.supabase\.co/i.test(state.aws.endpoint)
+                  ? 'No Supabase Storage S3, os envios passam automaticamente pelo servidor Node (/api/media/upload) sem exigir regra CORS no bucket.'
+                  : 'Para envio direto do navegador ao Amazon S3, cole a regra "CORS S3 (.json)" em Permissões > CORS no Console AWS (se o CORS bloquear, a Lumina envia via servidor Node automaticamente).'}
               </p>
             </div>
 
@@ -5796,6 +5833,14 @@ ${itemsXml}
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>CORS S3 (.json)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyAwsCors()}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copiar CORS</span>
               </button>
             </div>
           </section>

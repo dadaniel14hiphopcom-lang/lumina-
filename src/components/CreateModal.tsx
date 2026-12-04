@@ -732,8 +732,11 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
             };
           }
 
-          const isRemoteHttp = /^https?:\/\//i.test(item.url);
-          if (!filterCss && isRemoteHttp) {
+          const isAlreadyHostedUrl =
+            /^https?:\/\//i.test(item.url) ||
+            item.url.startsWith('/api/media/') ||
+            item.url.startsWith('/cdn/media/');
+          if (!filterCss && isAlreadyHostedUrl) {
             return {
               url: item.url,
               mediaType: 'image' as const,

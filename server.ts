@@ -2330,10 +2330,14 @@ async function startServer() {
   });
   app.use(['/api/media', '/cdn/media'], (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, HEAD, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, Accept, Range, x-upload-id, x-chunk-index, x-upload-fast, x-prefer-cdn-fallback'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, ETag'
     );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -2614,6 +2618,9 @@ async function startServer() {
     }
 
     const target = resolveAwsMediaTarget(state);
+    const isSupabaseS3Gateway = Boolean(
+      target.endpoint && /storage\.supabase\.co/i.test(target.endpoint)
+    );
     const objectKey = buildReelObjectKey(spec.ext, spec.kind);
     const presigned = getSignedReelUploadUrl({
       key: objectKey,
@@ -2630,6 +2637,13 @@ async function startServer() {
       bucket: target.bucket,
       region: target.region,
       endpoint: target.endpoint || null,
+      directUploadSupported: !isSupabaseS3Gateway,
+      ...(isSupabaseS3Gateway
+        ? {
+            directUploadReason:
+              'Gateway S3 do Supabase exige envio autenticado via servidor Node (/api/media/upload) para evitar bloqueio CORS.',
+          }
+        : {}),
     });
   });
 
