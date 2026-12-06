@@ -13,7 +13,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { PostCategory } from '../types';
-import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { isVideoAsset } from '../utils/media';
 import { shouldCoverPost } from '../utils/contentModeration';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
@@ -21,6 +21,7 @@ import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { SensitiveContentCover } from './SensitiveContentCover';
+import { VideoGridThumbnail } from './VideoGridThumbnail';
 
 const FILTER_TABS: ('Tudo' | PostCategory)[] = [
   'Tudo',
@@ -283,11 +284,9 @@ export function ExploreView() {
                       <span className={`text-[10px] ${textTheme.mutedClass}`}>Texto</span>
                     </div>
                   ) : isVideoAsset(post.media[0]) ? (
-                    <video
-                      src={resolvePlayableMediaUrl(post.media[0]?.url)}
-                      muted
-                      playsInline
-                      preload="metadata"
+                    <VideoGridThumbnail
+                      src={post.media[0]?.url}
+                      filterCss={post.media[0]?.filterCss}
                       className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                     />
                   ) : (

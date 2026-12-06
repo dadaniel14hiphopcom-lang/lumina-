@@ -3,6 +3,7 @@ import {
   getConfiguredS3ApiBaseUrl,
   inferMediaMimeType,
   normalizeApiBaseUrl,
+  optimizeImageBlob,
   uploadMediaToCloud,
 } from '../utils/media';
 
@@ -10,6 +11,7 @@ export type S3StorageProvider =
   | 'aws-cloudfront'
   | 'aws-s3'
   | 'google-cloud-storage'
+  | 'cloudflare-cdn'
   | 'shardcloud-cdn'
   | 'server-disk'
   | 'local-inline';
@@ -21,12 +23,16 @@ export interface S3UploadResult {
   region?: string;
   storageProvider: S3StorageProvider;
   fallbackFromS3?: boolean;
+  originalBytes?: number;
+  finalBytes?: number;
+  savedPercent?: number;
 }
 
 export interface UseS3UploadOptions {
   apiBaseUrl?: string;
   fallbackToChunkedServer?: boolean;
   fallbackToInlineMaxBytes?: number;
+  optimizeImages?: boolean;
   onError?: (message: string) => void;
 }
 
@@ -141,6 +147,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
 
   const fallbackToChunkedServer = options?.fallbackToChunkedServer ?? true;
   const fallbackToInlineMaxBytes = options?.fallbackToInlineMaxBytes ?? 0;
+  const optimizeImages = options?.optimizeImages ?? true;
   const onErrorRef = useRef(options?.onError);
   onErrorRef.current = options?.onError;
 
@@ -179,15 +186,15 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
 
   const uploadFile = useCallback(
     async (file: Blob, fileName?: string): Promise<S3UploadResult | null> => {
-      const resolvedName =
+      const initialName =
         fileName || (typeof File !== 'undefined' && file instanceof File ? file.name : undefined);
-      const contentType = inferMediaMimeType(file, resolvedName);
+      const initialContentType = inferMediaMimeType(file, initialName);
       const baseUrl = normalizeApiBaseUrl(options?.apiBaseUrl) || getConfiguredS3ApiBaseUrl();
 
       if (
-        !contentType.startsWith('image/') &&
-        !contentType.startsWith('video/') &&
-        !contentType.startsWith('audio/')
+        !initialContentType.startsWith('image/') &&
+        !initialContentType.startsWith('video/') &&
+        !initialContentType.startsWith('audio/')
       ) {
         const msg = 'Selecione um arquivo de imagem, vídeo ou áudio válido.';
         setError(msg);
@@ -205,14 +212,37 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
+      const originalInputBytes = file.size;
+      let payloadBlob = file;
+      let resolvedName = initialName;
+      let contentType = initialContentType;
+
       setError(null);
       setIsUploading(true);
-      setProgress(4);
-      setStage('Solicitando URL assinada na API...');
+      setProgress(2);
       setLoadedBytes(0);
       setTotalBytes(file.size);
 
       try {
+        if (
+          optimizeImages &&
+          initialContentType.startsWith('image/') &&
+          initialContentType !== 'image/gif'
+        ) {
+          setStage('Comprimindo imagem sem perda de qualidade...');
+          const optimized = await optimizeImageBlob(file, initialName);
+          if (controller.signal.aborted) {
+            throw new DOMException('Envio cancelado pelo usuário.', 'AbortError');
+          }
+          payloadBlob = optimized.blob;
+          contentType = optimized.contentType || initialContentType;
+          resolvedName = optimized.fileName || initialName;
+          setTotalBytes(payloadBlob.size);
+        }
+
+        setProgress(4);
+        setStage('Solicitando URL assinada na API...');
+
         let presignRes: Response | null = null;
         try {
           presignRes = await fetch(`${baseUrl}/api/media/presign-upload`, {
@@ -220,7 +250,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               contentType,
-              sizeBytes: file.size,
+              sizeBytes: payloadBlob.size,
               fileName: resolvedName,
             }),
             signal: controller.signal,
@@ -251,10 +281,14 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           presignJson.playbackUrl
         ) {
           if (presignJson.directUploadSupported === false) {
-            // S3-compatible gateways such as Supabase Storage S3 do not support browser CORS PUT;
-            // route straight through the Node server (/api/media/upload -> uploadReelToS3).
+            // S3-compatible gateways (e.g. Supabase S3) or videos awaiting server compression
+            // route cleanly through the Node server (/api/media/upload -> uploadReelToS3).
             setProgress(10);
-            setStage('Enviando via servidor seguro para o Storage S3...');
+            setStage(
+              contentType.startsWith('video/')
+                ? 'Enviando vídeo para compressão de alta qualidade e Storage S3...'
+                : 'Enviando via servidor seguro para o Storage S3...'
+            );
           } else {
             setProgress(8);
             setStage('Enviando arquivo diretamente para o Storage S3...');
@@ -267,13 +301,13 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             try {
               const putRes = await putFileToPresignedUrl({
                 uploadUrl: presignJson.uploadUrl,
-                file,
+                file: payloadBlob,
                 headers: putHeaders,
                 registerXhr: (xhr) => {
                   activeXhrRef.current = xhr;
                 },
                 onProgress: (loaded, total) => {
-                  const effectiveTotal = total > 0 ? total : file.size;
+                  const effectiveTotal = total > 0 ? total : payloadBlob.size;
                   const pct =
                     effectiveTotal > 0
                       ? Math.min(99, Math.max(8, Math.round((loaded / effectiveTotal) * 99)))
@@ -293,16 +327,23 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
                   presignJson.playbackUrl.includes('.storage.supabase.co')
                     ? 'aws-s3'
                     : 'aws-cloudfront');
+                const savedPercent =
+                  originalInputBytes > payloadBlob.size && originalInputBytes > 0
+                    ? Math.round(((originalInputBytes - payloadBlob.size) / originalInputBytes) * 100)
+                    : 0;
                 const result: S3UploadResult = {
                   url: presignJson.playbackUrl,
                   key: presignJson.key,
                   bucket: presignJson.bucket,
                   region: presignJson.region,
                   storageProvider,
+                  originalBytes: originalInputBytes,
+                  finalBytes: payloadBlob.size,
+                  savedPercent,
                 };
                 setProgress(100);
-                setLoadedBytes(file.size);
-                setTotalBytes(file.size);
+                setLoadedBytes(payloadBlob.size);
+                setTotalBytes(payloadBlob.size);
                 setStage('Upload concluído no Storage S3!');
                 setLastResult(result);
                 return result;
@@ -360,7 +401,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         //    so Node uploadReelToS3 still stores the file in S3 (with automatic ShardCloud fallback if S3 fails).
         if (fallbackToChunkedServer) {
           const cloudRes = await uploadMediaToCloud(
-            file,
+            payloadBlob,
             resolvedName,
             (pct, nextStage, loaded, total) => {
               setProgress(pct);
@@ -375,18 +416,32 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           );
 
           if (!cloudRes.fallbackNeeded) {
+            const finalBytes = cloudRes.sizeBytes ?? payloadBlob.size;
+            const reportedOriginalBytes = Math.max(
+              originalInputBytes,
+              cloudRes.originalSizeBytes ?? originalInputBytes
+            );
+            const savedPercent =
+              reportedOriginalBytes > finalBytes && reportedOriginalBytes > 0
+                ? Math.round(((reportedOriginalBytes - finalBytes) / reportedOriginalBytes) * 100)
+                : 0;
             const result: S3UploadResult = {
               url: cloudRes.url,
               storageProvider: cloudRes.storageProvider,
               fallbackFromS3: Boolean(cloudRes.fallbackFromS3),
+              originalBytes: reportedOriginalBytes,
+              finalBytes,
+              savedPercent,
             };
             setProgress(100);
-            setLoadedBytes(file.size);
-            setTotalBytes(file.size);
+            setLoadedBytes(payloadBlob.size);
+            setTotalBytes(payloadBlob.size);
             setStage(
               cloudRes.storageProvider === 'aws-s3' ||
                 cloudRes.storageProvider === 'aws-cloudfront'
                 ? 'Upload concluído no Storage S3!'
+                : cloudRes.storageProvider === 'cloudflare-cdn'
+                ? 'Distribuído no CDN da Cloudflare!'
                 : cloudRes.storageProvider === 'shardcloud-cdn'
                 ? 'Salvo no CDN da ShardCloud!'
                 : 'Upload concluído!'
@@ -397,17 +452,24 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         }
 
         // 3. Static-only fallback for small media if enabled by caller
-        if (fallbackToInlineMaxBytes > 0 && file.size <= fallbackToInlineMaxBytes) {
+        if (fallbackToInlineMaxBytes > 0 && payloadBlob.size <= fallbackToInlineMaxBytes) {
           setProgress(85);
           setStage('Processando mídia localmente...');
-          const dataUrl = await readBlobAsDataUrl(file);
+          const dataUrl = await readBlobAsDataUrl(payloadBlob);
+          const savedPercent =
+            originalInputBytes > payloadBlob.size && originalInputBytes > 0
+              ? Math.round(((originalInputBytes - payloadBlob.size) / originalInputBytes) * 100)
+              : 0;
           const result: S3UploadResult = {
             url: dataUrl,
             storageProvider: 'local-inline',
+            originalBytes: originalInputBytes,
+            finalBytes: payloadBlob.size,
+            savedPercent,
           };
           setProgress(100);
-          setLoadedBytes(file.size);
-          setTotalBytes(file.size);
+          setLoadedBytes(payloadBlob.size);
+          setTotalBytes(payloadBlob.size);
           setStage('Pronto!');
           setLastResult(result);
           return result;
@@ -435,7 +497,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         setIsUploading(false);
       }
     },
-    [options?.apiBaseUrl, fallbackToChunkedServer, fallbackToInlineMaxBytes]
+    [options?.apiBaseUrl, fallbackToChunkedServer, fallbackToInlineMaxBytes, optimizeImages]
   );
 
   return {

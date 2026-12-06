@@ -1,7 +1,11 @@
-import { ChevronLeft, ChevronRight, Eye, Music, Pause, Play, Send, Volume2, VolumeX, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Eye, Loader2, Music, Pause, Play, Send, Volume2, VolumeX, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
-import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import {
+  diagnoseVideoPlaybackError,
+  isVideoAsset,
+  resolvePlayableMediaUrl,
+} from '../utils/media';
 import { shouldCoverStory } from '../utils/contentModeration';
 import { getStoryTemplateById, parseStoryTemplateMarker } from '../utils/storyTemplates';
 import { formatRelativeTime } from '../utils/time';
@@ -54,6 +58,9 @@ export function StoryViewer() {
   const [musicBlocked, setMusicBlocked] = useState(false);
   const [showViewersModal, setShowViewersModal] = useState(false);
   const [storyVideoError, setStoryVideoError] = useState(false);
+  const [storyVideoErrorMsg, setStoryVideoErrorMsg] = useState('');
+  const [storyVideoBuffering, setStoryVideoBuffering] = useState(false);
+  const [storyVideoRetryKey, setStoryVideoRetryKey] = useState(0);
   const [revealedStories, setRevealedStories] = useState<Record<string, boolean>>({});
   const storyMusicRef = useRef<HTMLAudioElement | null>(null);
   const storyVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -95,6 +102,8 @@ export function StoryViewer() {
 
   useEffect(() => {
     setStoryVideoError(false);
+    setStoryVideoErrorMsg('');
+    setStoryVideoBuffering(false);
     setShowViewersModal(false);
     if (currentStory) {
       markStoryViewed(currentStory.id);
@@ -188,7 +197,11 @@ export function StoryViewer() {
     vid.muted = storyMuted;
     if (effectivePaused) {
       vid.pause();
+      setStoryVideoBuffering(false);
       return;
+    }
+    if (vid.readyState < 3) {
+      setStoryVideoBuffering(true);
     }
     const p = vid.play();
     if (p && typeof p.catch === 'function') {
@@ -200,7 +213,7 @@ export function StoryViewer() {
         }
       });
     }
-  }, [activeStoryAuthorId, currentStory?.id, currentIsVideoStory, effectivePaused, storyMuted, storyVideoError]);
+  }, [activeStoryAuthorId, currentStory?.id, currentIsVideoStory, effectivePaused, storyMuted, storyVideoError, storyVideoRetryKey]);
 
   useEffect(() => {
     if (!activeStoryAuthorId || !currentStory || effectivePaused) return;
@@ -429,35 +442,74 @@ export function StoryViewer() {
               storyVideoError ? (
                 <div className="flex h-full w-full flex-col items-center justify-center bg-zinc-950 px-6 text-center text-white">
                   <p className="text-sm font-semibold">Não foi possível reproduzir este vídeo</p>
+                  {storyVideoErrorMsg && (
+                    <p className="mt-1.5 text-xs text-zinc-400">{storyVideoErrorMsg}</p>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setStoryVideoError(false)}
+                    onClick={() => {
+                      setStoryVideoError(false);
+                      setStoryVideoErrorMsg('');
+                      setStoryVideoBuffering(true);
+                      setStoryVideoRetryKey((k) => k + 1);
+                    }}
                     className="mt-3 rounded-xl bg-white/15 px-4 py-2 text-xs font-semibold hover:bg-white/25"
                   >
                     Tentar novamente
                   </button>
                 </div>
               ) : (
-                <video
-                  key={currentStory.id}
-                  ref={storyVideoRef}
-                  src={resolvePlayableMediaUrl(currentStory.mediaUrl)}
-                  autoPlay={!effectivePaused}
-                  muted={storyMuted}
-                  playsInline
-                  preload="auto"
-                  onError={() => setStoryVideoError(true)}
-                  onTimeUpdate={(e) => {
-                    const v = e.currentTarget;
-                    const dur =
-                      v.duration && Number.isFinite(v.duration) && v.duration > 0
-                        ? v.duration
-                        : currentStory.durationSec || 15;
-                    setProgress(Math.min(100, (v.currentTime / dur) * 100));
-                  }}
-                  onEnded={() => goNext()}
-                  className="h-full w-full object-cover"
-                />
+                <div className="relative h-full w-full bg-black">
+                  <video
+                    key={`${currentStory.id}_${storyVideoRetryKey}`}
+                    ref={storyVideoRef}
+                    src={resolvePlayableMediaUrl(currentStory.mediaUrl)}
+                    autoPlay={!effectivePaused}
+                    muted={storyMuted}
+                    playsInline
+                    preload="auto"
+                    onLoadStart={() => {
+                      if (!effectivePaused) setStoryVideoBuffering(true);
+                    }}
+                    onWaiting={() => {
+                      if (!effectivePaused) setStoryVideoBuffering(true);
+                    }}
+                    onStalled={() => {
+                      if (!effectivePaused) setStoryVideoBuffering(true);
+                    }}
+                    onCanPlay={() => setStoryVideoBuffering(false)}
+                    onPlaying={() => setStoryVideoBuffering(false)}
+                    onPause={() => setStoryVideoBuffering(false)}
+                    onError={() => {
+                      setStoryVideoBuffering(false);
+                      setStoryVideoError(true);
+                      diagnoseVideoPlaybackError(resolvePlayableMediaUrl(currentStory.mediaUrl))
+                        .then((msg) => setStoryVideoErrorMsg(msg))
+                        .catch(() => {});
+                    }}
+                    onTimeUpdate={(e) => {
+                      const v = e.currentTarget;
+                      if (storyVideoBuffering && v.readyState >= 3) {
+                        setStoryVideoBuffering(false);
+                      }
+                      const dur =
+                        v.duration && Number.isFinite(v.duration) && v.duration > 0
+                          ? v.duration
+                          : currentStory.durationSec || 15;
+                      setProgress(Math.min(100, (v.currentTime / dur) * 100));
+                    }}
+                    onEnded={() => goNext()}
+                    className="h-full w-full object-cover"
+                  />
+                  {!effectivePaused && storyVideoBuffering && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
+                      <div className="flex items-center gap-2 rounded-full bg-black/65 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-xs">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Carregando vídeo...</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )
             ) : (
               <MediaImage

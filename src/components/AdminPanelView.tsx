@@ -179,6 +179,21 @@ interface ServerOverview {
       vapidKey: string;
       enabled: boolean;
     };
+    cloudflare?: {
+      enabled: boolean;
+      deliveryMode: 'proxy-cdn' | 'r2-s3';
+      siteDomain: string;
+      cdnMediaDomain: string;
+      pagesProjectName: string;
+      accountId: string;
+      zoneId: string;
+      r2Bucket: string;
+      r2PublicDomain: string;
+      cacheTtlSeconds: number;
+      edgeCacheEnabled: boolean;
+      lastVerifiedAt: number | null;
+      lastStatus: string | null;
+    };
     site: {
       version: string;
       channel: 'stable' | 'beta';
@@ -209,6 +224,10 @@ interface ServerOverview {
     awsEndpointEnv?: boolean;
     awsBucketEnv?: boolean;
     shardCloudCdnUrlEnv?: boolean;
+    cloudflareTokenConfigured?: boolean;
+    cloudflareZoneEnv?: boolean;
+    cloudflareAccountEnv?: boolean;
+    cloudflareCdnEnv?: boolean;
     supabaseUrlEnv: boolean;
     supabaseKeysEnv: boolean;
     wordpressEnv: boolean;
@@ -341,6 +360,21 @@ const DEFAULT_LOCAL_STATE: ServerOverview['state'] = {
         : '',
     enabled: true,
   },
+  cloudflare: {
+    enabled: false,
+    deliveryMode: 'proxy-cdn',
+    siteDomain: '',
+    cdnMediaDomain: '',
+    pagesProjectName: 'lumina-social',
+    accountId: '',
+    zoneId: '',
+    r2Bucket: 'lumina-media',
+    r2PublicDomain: '',
+    cacheTtlSeconds: 86400,
+    edgeCacheEnabled: true,
+    lastVerifiedAt: null,
+    lastStatus: null,
+  },
   site: {
     version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
@@ -428,6 +462,17 @@ function loadLocalAdminState(): ServerOverview['state'] {
               ? parsed.fcm.vapidKey.trim()
               : DEFAULT_LOCAL_STATE.fcm?.vapidKey || '',
           enabled: parsed.fcm?.enabled !== false,
+        },
+        cloudflare: {
+          ...DEFAULT_LOCAL_STATE.cloudflare!,
+          ...(parsed.cloudflare || {}),
+          deliveryMode:
+            parsed.cloudflare?.deliveryMode === 'r2-s3' ? 'r2-s3' : 'proxy-cdn',
+          cacheTtlSeconds: Math.min(
+            31_536_000,
+            Math.max(60, Math.round(Number(parsed.cloudflare?.cacheTtlSeconds) || 86400))
+          ),
+          edgeCacheEnabled: parsed.cloudflare?.edgeCacheEnabled !== false,
         },
         site: (() => {
           const parsedSite = parsed.site;
@@ -603,6 +648,8 @@ export function AdminPanelView() {
 
   // Integrations test feedback
   const [awsTestStatus, setAwsTestStatus] = useState<string | null>(null);
+  const [cloudflareTestStatus, setCloudflareTestStatus] = useState<string | null>(null);
+  const [purgingCloudflareCache, setPurgingCloudflareCache] = useState(false);
   const [hostingCdnStatusMsg, setHostingCdnStatusMsg] = useState<string | null>(null);
   const [cleaningHostingCdn, setCleaningHostingCdn] = useState(false);
   const [refreshingHostingCdn, setRefreshingHostingCdn] = useState(false);
@@ -1426,7 +1473,10 @@ export function AdminPanelView() {
 
   const saveIntegrations = async (
     patch: Partial<
-      Pick<ServerOverview['state'], 'aws' | 'hostingCdn' | 'supabase' | 'wordpress' | 'gcp' | 'fcm'>
+      Pick<
+        ServerOverview['state'],
+        'aws' | 'hostingCdn' | 'cloudflare' | 'supabase' | 'wordpress' | 'gcp' | 'fcm'
+      >
     >
   ) => {
     let normalizedPatch = patch;
@@ -1513,6 +1563,12 @@ export function AdminPanelView() {
           fcm: normalizedPatch.fcm
             ? { ...(prev.state.fcm || { vapidKey: '', enabled: true }), ...normalizedPatch.fcm }
             : prev.state.fcm,
+          cloudflare: normalizedPatch.cloudflare
+            ? {
+                ...(prev.state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!),
+                ...normalizedPatch.cloudflare,
+              }
+            : prev.state.cloudflare,
         };
         saveLocalAdminState(nextState);
         if (normalizedPatch.fcm) {
@@ -1538,6 +1594,8 @@ export function AdminPanelView() {
       showToast(
         normalizedPatch.aws
           ? 'Configurações da AWS salvas localmente neste domínio'
+          : normalizedPatch.cloudflare
+          ? 'Configurações da Cloudflare salvas localmente neste domínio'
           : normalizedPatch.hostingCdn
           ? 'Configurações do CDN ShardCloud salvas localmente neste domínio'
           : normalizedPatch.gcp || normalizedPatch.fcm
@@ -1620,7 +1678,9 @@ export function AdminPanelView() {
       await refreshSiteMeta();
       void refreshPublicUsersFromSupabase();
       showToast(
-        normalizedPatch.hostingCdn
+        normalizedPatch.cloudflare
+          ? 'Cloudflare Hospedagem & CDN atualizado no servidor'
+          : normalizedPatch.hostingCdn
           ? 'CDN ShardCloud atualizado no servidor'
           : 'Configurações salvas no servidor'
       );
@@ -1882,7 +1942,7 @@ export function AdminPanelView() {
   };
 
   const testIntegration = async (
-    provider: 'aws' | 'supabase' | 'wordpress' | 'gcp',
+    provider: 'aws' | 'cloudflare' | 'supabase' | 'wordpress' | 'gcp',
     url?: string
   ) => {
     const probeResult = authStatus.serverAvailable
@@ -2064,7 +2124,8 @@ export function AdminPanelView() {
           .toLowerCase()
           .replace(/^https?:\/\//, '')
           .replace(/\/+$/, '');
-        const validRegion = /^[a-z]{2}(-[a-z0-9]+)+-\d+$/.test(rawRegion);
+        const validRegion =
+          rawRegion === 'auto' || /^[a-z]{2}(-[a-z0-9]+)+-\d+$/.test(rawRegion);
         const validBucket =
           rawBucket.length >= 3 &&
           rawBucket.length <= 63 &&
@@ -2170,6 +2231,40 @@ export function AdminPanelView() {
         return;
       }
 
+      if (provider === 'cloudflare') {
+        const cf = overview?.state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!;
+        const targetHost = (cf.cdnMediaDomain || cf.siteDomain || '')
+          .trim()
+          .toLowerCase()
+          .replace(/^https?:\/\//, '')
+          .split('/')[0];
+        if (!targetHost) {
+          const msg =
+            'Informe o Domínio do site ou o Domínio CDN na Cloudflare para verificar.';
+          setCloudflareTestStatus(msg);
+          showToast(msg);
+          return;
+        }
+        setTestingKey('cloudflare');
+        try {
+          await fetch(`https://${targetHost}/`, {
+            method: 'HEAD',
+            mode: 'no-cors',
+            cache: 'no-store',
+          });
+          const msg = `Domínio ${targetHost} alcançável via HTTPS. Para validar Token API, Zona e Purge de Cache CDN, execute o servidor Node.js (npm start).`;
+          setCloudflareTestStatus(msg);
+          showToast('Domínio Cloudflare alcançável!');
+        } catch {
+          const msg = `Não foi possível alcançar https://${targetHost}. Confira o DNS Proxy (nuvem laranja) na Cloudflare.`;
+          setCloudflareTestStatus(msg);
+          showToast('Domínio Cloudflare não respondeu');
+        } finally {
+          setTestingKey(null);
+        }
+        return;
+      }
+
       if (provider === 'wordpress') {
         await testWordPressDirectFromBrowser(url || overview?.state.wordpress.siteUrl || '');
         return;
@@ -2220,6 +2315,7 @@ export function AdminPanelView() {
             url: normalizedUrl,
             anonKey: candidateAnon,
             aws: provider === 'aws' ? overview?.state.aws : undefined,
+            cloudflare: provider === 'cloudflare' ? overview?.state.cloudflare : undefined,
             gcp: provider === 'gcp' ? overview?.state.gcp : undefined,
           }),
         },
@@ -2239,6 +2335,7 @@ export function AdminPanelView() {
         const fallbackMsg =
           'O endpoint /api não respondeu JSON neste endereço. Confirme que o servidor Node.js (npm start) está ativo.';
         if (provider === 'aws') setAwsTestStatus(fallbackMsg);
+        if (provider === 'cloudflare') setCloudflareTestStatus(fallbackMsg);
         if (provider === 'gcp') setGcpTestStatus(fsPing ? `${fsPing.note} · ${fallbackMsg}` : fallbackMsg);
         if (provider === 'supabase') setSupabaseTestStatus(fallbackMsg);
         showToast('Servidor /api indisponível neste endereço');
@@ -2254,11 +2351,20 @@ export function AdminPanelView() {
       if (!res.ok) {
         const msg = data.error || 'Falha no teste de conexão';
         if (provider === 'aws') setAwsTestStatus(msg);
+        if (provider === 'cloudflare') setCloudflareTestStatus(msg);
         if (provider === 'gcp') setGcpTestStatus(msg);
         if (provider === 'supabase') setSupabaseTestStatus(msg);
         if (provider === 'wordpress') setWpTestStatus(msg);
         showToast(msg);
         return;
+      }
+      if (provider === 'cloudflare') {
+        setCloudflareTestStatus(data.statusLabel || 'Cloudflare verificado');
+        showToast(
+          data.reachable
+            ? 'Cloudflare Hospedagem & CDN verificado!'
+            : 'Verificação Cloudflare concluída — veja detalhes no card'
+        );
       }
       if (provider === 'gcp') {
         const fullLabel = `${fsPing ? `${fsPing.note} · ` : ''}${data.statusLabel || 'Conectado'}`;
@@ -3673,6 +3779,168 @@ images:
     showToast('Regra CORS do Google Cloud Storage baixada');
   };
 
+  const handlePurgeCloudflareCache = async () => {
+    const cf = overview?.state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!;
+    setPurgingCloudflareCache(true);
+    setCloudflareTestStatus(null);
+    try {
+      const serverToken = await ensureServerAdminToken();
+      if (!serverToken) return;
+      const res = await authFetch(
+        '/api/admin/cloudflare/purge-cache',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            purgeEverything: true,
+            zoneId: cf.zoneId,
+          }),
+        },
+        serverToken
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        statusLabel?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        const errMsg = data.error || 'Não foi possível purgar o cache na Cloudflare.';
+        setCloudflareTestStatus(errMsg);
+        showToast(errMsg);
+        return;
+      }
+      const okMsg = data.statusLabel || 'Cache CDN Cloudflare purgado com sucesso!';
+      setCloudflareTestStatus(okMsg);
+      showToast('Cache CDN Cloudflare purgado!');
+    } finally {
+      setPurgingCloudflareCache(false);
+    }
+  };
+
+  const handleConnectCloudflareR2ToS3 = () => {
+    const cf = overview?.state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!;
+    const cleanAccount = cf.accountId.trim().toLowerCase().replace(/[^a-f0-9]/g, '');
+    if (!/^[a-f0-9]{32}$/.test(cleanAccount)) {
+      const msg =
+        'Informe o Account ID da Cloudflare (32 caracteres hex) para montar o endpoint R2 S3.';
+      setCloudflareTestStatus(msg);
+      showToast(msg);
+      return;
+    }
+    const r2Endpoint = `https://${cleanAccount}.r2.cloudflarestorage.com`;
+    const r2Bucket = (cf.r2Bucket || 'lumina-media').trim().toLowerCase();
+    const nextCloudflare = {
+      ...cf,
+      accountId: cleanAccount,
+      enabled: true,
+      deliveryMode: 'r2-s3' as const,
+      r2Bucket,
+    };
+    const nextAws = {
+      ...(overview?.state.aws || DEFAULT_LOCAL_STATE.aws),
+      region: 'auto',
+      bucket: r2Bucket,
+      endpoint: r2Endpoint,
+      cloudFrontDomain: (cf.r2PublicDomain || cf.cdnMediaDomain || '').trim(),
+      cloudFrontEnabled: Boolean((cf.r2PublicDomain || cf.cdnMediaDomain || '').trim()),
+      s3Enabled: true,
+    };
+    setOverview((prev) =>
+      prev
+        ? {
+            ...prev,
+            state: {
+              ...prev.state,
+              cloudflare: nextCloudflare,
+              aws: nextAws,
+            },
+          }
+        : prev
+    );
+    void saveIntegrations({ cloudflare: nextCloudflare, aws: nextAws });
+    setCloudflareTestStatus(
+      `Bridge Cloudflare R2 aplicado ao S3 (${r2Endpoint} · bucket "${r2Bucket}" · região auto). Defina as chaves Access/Secret do token R2 em AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY.`
+    );
+  };
+
+  const handleDownloadCloudflarePagesKit = () => {
+    const cf = overview?.state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!;
+    const projectName = (cf.pagesProjectName || 'lumina-social')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-') || 'lumina-social';
+    const ttl = Math.min(31_536_000, Math.max(60, Number(cf.cacheTtlSeconds) || 86400));
+    const domainNote = cf.siteDomain || `${projectName}.pages.dev`;
+    const cdnHost = cf.cdnMediaDomain || `cdn.${cf.siteDomain || 'lumina.social'}`;
+
+    const headersFile = `# Cloudflare Pages Edge Headers — Lumina
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+  Cloudflare-CDN-Cache-Control: public, max-age=31536000
+
+/cdn/media/*
+  Cache-Control: public, max-age=31536000, immutable
+  Cloudflare-CDN-Cache-Control: public, max-age=${ttl}
+  Access-Control-Allow-Origin: *
+  Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, ETag
+
+/api/media/file/*
+  Cache-Control: public, max-age=31536000, immutable
+  Cloudflare-CDN-Cache-Control: public, max-age=${ttl}
+  Access-Control-Allow-Origin: *
+
+/sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/registerSW.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/firebase-messaging-sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+`;
+
+    const redirectsFile = `# Cloudflare Pages SPA fallback
+/* /index.html 200
+`;
+
+    const wranglerToml = `name = "${projectName}"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+# Opcional: vincule um bucket Cloudflare R2 para armazenamento S3 sem taxa de egress
+# [[r2_buckets]]
+# binding = "LUMINA_MEDIA"
+# bucket_name = "${cf.r2Bucket || 'lumina-media'}"
+`;
+
+    const readmeMd = `# Hospedagem & CDN Cloudflare — Lumina
+
+## 1. Hospedagem do Frontend no Cloudflare Pages
+1. Rode \`npm run build\` para gerar a pasta \`dist/\`.
+2. Copie \`public/_headers\` e \`public/_redirects\` para \`public/\` (incluídos neste pacote) e \`wrangler.toml\` para a raiz.
+3. Conecte seu repositório no painel **Workers & Pages > Create > Pages** ou publique via CLI:
+   \`npx wrangler pages deploy dist --project-name=${projectName}\`
+4. Em **Custom domains**, conecte \`${domainNote}\`.
+
+## 2. CDN Cloudflare para Mídias, Reels e Vídeos
+1. No DNS da Cloudflare, crie um registro **CNAME** \`${cdnHost}\` apontando para o domínio do seu servidor Node/ShardCloud com **Proxy status: Proxied (nuvem laranja)** ativado.
+2. Em **Caching > Configuration**, deixe o Caching Level em *Standard* — a Lumina envia \`CDN-Cache-Control: public, max-age=${ttl}\` e suporte completo a \`HTTP 206 Range\` em \`/cdn/media/*\`.
+3. Opcional: defina \`CLOUDFLARE_API_TOKEN\` nos Segredos do servidor para validar a zona e purgar o cache direto pelo Painel ADM.
+`;
+
+    const zipBlob = createBrowserZipBlob([
+      { name: 'public/_headers', content: headersFile },
+      { name: 'public/_redirects', content: redirectsFile },
+      { name: 'wrangler.toml', content: wranglerToml },
+      { name: 'README-CLOUDFLARE.md', content: readmeMd },
+    ]);
+    triggerBlobDownload(zipBlob, `lumina-cloudflare-pages-${projectName}.zip`);
+    showToast('Kit Cloudflare Pages & CDN (_headers, _redirects, wrangler.toml) baixado');
+  };
+
   const handleDownloadEnvFile = () => {
     const cur = overview?.state || DEFAULT_LOCAL_STATE;
     const sanitizeEnvVal = (raw?: string) =>
@@ -3738,6 +4006,12 @@ VITE_FIREBASE_VAPID_KEY=${quoteEnv(sanitizeEnvVal(cur.fcm?.vapidKey))}
 WORDPRESS_SITE_URL=${quoteEnv(sanitizeEnvVal(cur.wordpress.siteUrl))}
 WORDPRESS_APP_USER=
 WORDPRESS_APP_PASSWORD=
+
+# Cloudflare Hosting (Pages), Edge CDN & R2
+CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ACCOUNT_ID=${quoteEnv(sanitizeEnvVal(cur.cloudflare?.accountId))}
+CLOUDFLARE_ZONE_ID=${quoteEnv(sanitizeEnvVal(cur.cloudflare?.zoneId))}
+CLOUDFLARE_CDN_DOMAIN=${quoteEnv(sanitizeEnvVal(cur.cloudflare?.cdnMediaDomain))}
 `;
 
     triggerBlobDownload(new Blob([envContent], { type: 'text/plain;charset=utf-8' }), '.env');
@@ -5534,6 +5808,410 @@ ${itemsXml}
             </div>
           </section>
 
+          {/* Cloudflare Hosting & CDN Card (Full Width) */}
+          {(() => {
+            const cf = state.cloudflare || DEFAULT_LOCAL_STATE.cloudflare!;
+            const isActive = Boolean(cf.enabled && (cf.cdnMediaDomain || cf.siteDomain));
+            return (
+              <section className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 lg:col-span-2 dark:border-zinc-800 dark:bg-zinc-950">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-100 pb-4 dark:border-zinc-900">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-orange-500/10 text-orange-600 dark:text-orange-400">
+                      <Cloud className="h-5 w-5" />
+                    </span>
+                    <div>
+                      <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                        Cloudflare · Hospedagem Pages &amp; CDN Edge
+                      </h2>
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Cloudflare Pages / Proxy DNS · Cache Edge Global (HTTP 206) · Purge de Cache &amp; Bridge R2 S3
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                        isActive
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                          : cf.enabled
+                          ? 'bg-orange-500/10 text-orange-700 dark:text-orange-300'
+                          : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400'
+                      }`}
+                    >
+                      {isActive
+                        ? cf.deliveryMode === 'r2-s3'
+                          ? 'Cloudflare R2 + CDN ativo'
+                          : 'Cloudflare CDN ativo'
+                        : cf.enabled
+                        ? 'Habilitado (informe domínio)'
+                        : 'Desativado'}
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                        overview?.envStatus.cloudflareTokenConfigured
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      {overview?.envStatus.cloudflareTokenConfigured
+                        ? 'API Token no servidor'
+                        : 'Token API pendente'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Domínio do Site na Cloudflare
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.siteDomain}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, siteDomain: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="lumina.social"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Domínio CDN de Mídias (Proxy Laranja)
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.cdnMediaDomain}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, cdnMediaDomain: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="cdn.lumina.social"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Projeto Cloudflare Pages
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.pagesProjectName}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, pagesProjectName: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="lumina-social"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Modo de Entrega CDN
+                    </span>
+                    <select
+                      value={cf.deliveryMode}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: {
+                                    ...cf,
+                                    deliveryMode: e.target.value === 'r2-s3' ? 'r2-s3' : 'proxy-cdn',
+                                  },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    >
+                      <option value="proxy-cdn">Proxy Edge CDN (/cdn/media/*)</option>
+                      <option value="r2-s3">Cloudflare R2 Storage (Protocolo S3)</option>
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Zone ID (32 hex)
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.zoneId}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, zoneId: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="023e105f4ecef8ad9ca31a8372d0c353"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Account ID (32 hex · Pages / R2)
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.accountId}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, accountId: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="9a7806061c88ada191ed06f989cc3dac"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Bucket Cloudflare R2 (opcional)
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.r2Bucket}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, r2Bucket: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="lumina-media"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Domínio Público R2 (opcional)
+                    </span>
+                    <input
+                      type="text"
+                      value={cf.r2PublicDomain}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, r2PublicDomain: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      placeholder="media.lumina.social"
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                      Edge Cache TTL (segundos)
+                    </span>
+                    <input
+                      type="number"
+                      min={60}
+                      max={31536000}
+                      value={cf.cacheTtlSeconds}
+                      onChange={(e) => {
+                        const ttl = Math.min(31_536_000, Math.max(60, Number(e.target.value) || 86400));
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, cacheTtlSeconds: ttl },
+                                },
+                              }
+                            : prev
+                        );
+                      }}
+                      className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 font-mono text-sm text-zinc-950 tabular-nums dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                  <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-200 px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                    <span>Ativar CDN Cloudflare para entrega de mídias</span>
+                    <input
+                      type="checkbox"
+                      checked={cf.enabled}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, enabled: e.target.checked },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-orange-500"
+                    />
+                  </label>
+
+                  <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-200 px-3 py-2.5 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
+                    <span>Emitir cabeçalhos Edge Cache (CDN-Cache-Control)</span>
+                    <input
+                      type="checkbox"
+                      checked={cf.edgeCacheEnabled}
+                      onChange={(e) =>
+                        setOverview((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                state: {
+                                  ...prev.state,
+                                  cloudflare: { ...cf, edgeCacheEnabled: e.target.checked },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-orange-500"
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1.5 rounded-xl border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+                  <p>
+                    Quando ativado, os vídeos e fotos em <code className="font-mono text-zinc-900 dark:text-zinc-200">/cdn/media/*</code> recebem cabeçalhos{' '}
+                    <code className="font-mono text-zinc-900 dark:text-zinc-200">Cloudflare-CDN-Cache-Control</code> e são distribuídos por{' '}
+                    <code className="font-mono text-zinc-900 dark:text-zinc-200">
+                      {cf.cdnMediaDomain ? `https://${cf.cdnMediaDomain}/cdn/media/...` : 'seu domínio proxy da Cloudflare'}
+                    </code>.
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Por segurança, defina <code className="font-mono">CLOUDFLARE_API_TOKEN</code> apenas nos Segredos do servidor para habilitar verificação da zona, status do Cloudflare Pages e purge instantâneo de cache.
+                  </p>
+                </div>
+
+                {cloudflareTestStatus && (
+                  <p className="rounded-xl bg-zinc-100 px-3 py-2 text-xs text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+                    {cloudflareTestStatus}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => saveIntegrations({ cloudflare: cf })}
+                    className="min-h-[44px] rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950"
+                  >
+                    Salvar Cloudflare
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingKey === 'cloudflare'}
+                    onClick={() => testIntegration('cloudflare')}
+                    className="min-h-[44px] rounded-xl border border-zinc-200 px-4 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                  >
+                    {testingKey === 'cloudflare' ? 'Verificando...' : 'Testar conexão Cloudflare'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={purgingCloudflareCache}
+                    onClick={() => void handlePurgeCloudflareCache()}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${purgingCloudflareCache ? 'animate-spin' : ''}`} />
+                    <span>{purgingCloudflareCache ? 'Purgando...' : 'Purgar Cache CDN'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConnectCloudflareR2ToS3}
+                    className="min-h-[44px] rounded-xl border border-orange-200 bg-orange-50 px-3.5 text-xs font-semibold text-orange-700 hover:bg-orange-100 dark:border-orange-800/60 dark:bg-orange-950/40 dark:text-orange-300 dark:hover:bg-orange-950/70"
+                  >
+                    Conectar R2 ao Storage S3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadCloudflarePagesKit}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Kit Cloudflare Pages (.zip)</span>
+                  </button>
+                  <a
+                    href="https://dash.cloudflare.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-orange-600 hover:bg-orange-50 dark:border-zinc-800 dark:text-orange-400 dark:hover:bg-orange-950/30"
+                  >
+                    <span>Painel Cloudflare</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              </section>
+            );
+          })()}
+
           {/* AWS Card */}
           <section className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-4 dark:border-zinc-900">
@@ -5586,6 +6264,7 @@ ${itemsXml}
                   className="h-10 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-950 dark:border-zinc-800 dark:bg-zinc-900 dark:text-white"
                 >
                   <option value="us-east-2">us-east-2 (Ohio / Supabase S3)</option>
+                  <option value="auto">auto (Cloudflare R2 S3)</option>
                   <option value="sa-east-1">sa-east-1 (São Paulo)</option>
                   <option value="us-east-1">us-east-1 (N. Virginia)</option>
                   <option value="us-west-2">us-west-2 (Oregon)</option>
@@ -5593,6 +6272,7 @@ ${itemsXml}
                   <option value="eu-central-1">eu-central-1 (Frankfurt)</option>
                   {![
                     'us-east-2',
+                    'auto',
                     'sa-east-1',
                     'us-east-1',
                     'us-west-2',

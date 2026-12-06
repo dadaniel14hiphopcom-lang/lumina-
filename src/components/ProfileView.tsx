@@ -50,6 +50,7 @@ import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
+import { VideoGridThumbnail } from './VideoGridThumbnail';
 
 export function ProfileView() {
   const {
@@ -879,11 +880,9 @@ export function ProfileView() {
                     </p>
                   </div>
                 ) : isVideoAsset(post.media[0]) ? (
-                  <video
-                    src={resolvePlayableMediaUrl(post.media[0]?.url)}
-                    muted
-                    playsInline
-                    preload="metadata"
+                  <VideoGridThumbnail
+                    src={post.media[0]?.url}
+                    filterCss={post.media[0]?.filterCss}
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                   />
                 ) : (

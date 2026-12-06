@@ -197,11 +197,11 @@ function readBlobAsDataUrl(blob: Blob): Promise<string> {
 
 async function compressImageFileToDataUrl(file: File): Promise<string> {
   const rawUrl = await readBlobAsDataUrl(file);
-  if (rawUrl.length <= 220_000) return rawUrl;
+  if (rawUrl.length <= 180_000) return rawUrl;
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1280;
+      const maxDim = 1440;
       const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
       const w = Math.max(1, Math.round(img.width * scale));
       const h = Math.max(1, Math.round(img.height * scale));
@@ -213,12 +213,16 @@ async function compressImageFileToDataUrl(file: File): Promise<string> {
         resolve(rawUrl);
         return;
       }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, w, h);
-      let compressed = canvas.toDataURL('image/jpeg', 0.82);
-      if (compressed.length > 280_000) {
-        compressed = canvas.toDataURL('image/jpeg', 0.68);
+      const webpProbe = canvas.toDataURL('image/webp', 0.86);
+      const encodeMime = webpProbe.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg';
+      let compressed = encodeMime === 'image/webp' ? webpProbe : canvas.toDataURL(encodeMime, 0.88);
+      if (compressed.length > 290_000) {
+        compressed = canvas.toDataURL(encodeMime, 0.78);
       }
-      resolve(compressed);
+      resolve(compressed.length < rawUrl.length ? compressed : rawUrl);
     };
     img.onerror = () => resolve(rawUrl);
     img.src = rawUrl;
@@ -978,7 +982,7 @@ export function MessagesView() {
       showToast('Aguarde a imagem da câmera carregar...');
       return;
     }
-    const maxDim = 1280;
+    const maxDim = 1440;
     const scale = Math.min(1, maxDim / Math.max(videoEl.videoWidth, videoEl.videoHeight));
     const w = Math.max(1, Math.round(videoEl.videoWidth * scale));
     const h = Math.max(1, Math.round(videoEl.videoHeight * scale));
@@ -987,24 +991,29 @@ export function MessagesView() {
     canvas.height = h;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     if (facingMode === 'user') {
       ctx.translate(w, 0);
       ctx.scale(-1, 1);
     }
     ctx.drawImage(videoEl, 0, 0, w, h);
-    let dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-    if (dataUrl.length > 260_000) {
-      dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+    const webpProbe = canvas.toDataURL('image/webp', 0.86);
+    const encodeMime = webpProbe.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg';
+    let dataUrl = encodeMime === 'image/webp' ? webpProbe : canvas.toDataURL(encodeMime, 0.88);
+    if (dataUrl.length > 290_000) {
+      dataUrl = canvas.toDataURL(encodeMime, 0.78);
     }
     setPreviewPhotoUrl(dataUrl);
   };
 
   const sendCapturedPhoto = () => {
     if (!selectedRecipientId || !previewPhotoUrl) return;
+    const isWebp = previewPhotoUrl.startsWith('data:image/webp');
     sendMessage(selectedRecipientId, draft.trim() || 'Foto da câmera', {
       fileUrl: previewPhotoUrl,
-      fileName: `camera-${Date.now()}.jpg`,
-      fileMime: 'image/jpeg',
+      fileName: `camera-${Date.now()}.${isWebp ? 'webp' : 'jpg'}`,
+      fileMime: isWebp ? 'image/webp' : 'image/jpeg',
       fileSize: Math.round((previewPhotoUrl.length * 3) / 4),
       ...buildReplyOptions(),
     });
@@ -1021,7 +1030,15 @@ export function MessagesView() {
     }
     videoChunksRef.current = [];
     recordedVideoBlobRef.current = null;
-    const recorder = new MediaRecorder(videoStreamRef.current);
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(videoStreamRef.current, {
+        videoBitsPerSecond: 2_800_000,
+        audioBitsPerSecond: 128_000,
+      });
+    } catch {
+      recorder = new MediaRecorder(videoStreamRef.current);
+    }
     videoRecorderRef.current = recorder;
 
     recorder.ondataavailable = (e) => {

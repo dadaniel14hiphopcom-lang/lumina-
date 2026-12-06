@@ -3008,6 +3008,48 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     void hydrateProfileMediaForTarget(viewingProfileId);
   }, [activeNav, viewingProfileId, firebaseUser?.uid, runtimeConfigVersion]);
 
+  useEffect(() => {
+    if (!selectedPostId) return;
+    const matchedPost = state.posts.find((p) => p.id === selectedPostId);
+    const matchedAuthor = matchedPost ? getUserById(matchedPost.authorId) : undefined;
+    if (matchedPost && matchedAuthor) return;
+
+    let cancelled = false;
+    fetch(`/api/social/post/${encodeURIComponent(selectedPostId)}`, { cache: 'no-store' })
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as {
+          ok?: boolean;
+          post?: Post;
+          author?: UserProfile | null;
+        };
+      })
+      .then((data) => {
+        if (cancelled || !data?.ok || !data.post?.id) return;
+        const activeFlags = getActiveAdminFlagOverrides();
+        if (data.author && !data.author.isDemoSeed) {
+          void upsertCachedProfiles([data.author]);
+        }
+        skipNextServerPushRef.current = true;
+        skipNextStateBroadcastRef.current = true;
+        setState((prev) => ({
+          ...prev,
+          users: data.author
+            ? mergeUsersSmart(prev.users, [data.author], activeFlags)
+            : prev.users,
+          posts: mergeRecordsById(prev.posts, [data.post!]).sort(
+            (a, b) => b.createdAt - a.createdAt
+          ),
+        }));
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPostId, state.posts, state.users]);
+
   // Hydrate offline Cache Storage feed snapshot on startup (ensures feed renders offline even if localStorage was compact)
   useEffect(() => {
     let active = true;

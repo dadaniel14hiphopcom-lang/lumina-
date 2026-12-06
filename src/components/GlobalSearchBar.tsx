@@ -15,10 +15,11 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { Post, PostCategory, UserProfile } from '../types';
-import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import { isVideoAsset } from '../utils/media';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
+import { VideoGridThumbnail } from './VideoGridThumbnail';
 
 type SearchTab = 'all' | 'profiles' | 'hashtags' | 'topics';
 
@@ -793,11 +794,9 @@ export function GlobalSearchBar({ mode }: GlobalSearchBarProps) {
                         >
                           <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-zinc-100 dark:bg-zinc-900">
                             {isVideoAsset(post.media[0]) ? (
-                              <video
-                                src={resolvePlayableMediaUrl(post.media[0]?.url)}
-                                muted
-                                playsInline
-                                preload="metadata"
+                              <VideoGridThumbnail
+                                src={post.media[0]?.url}
+                                filterCss={post.media[0]?.filterCss}
                                 className="h-full w-full object-cover"
                               />
                             ) : (

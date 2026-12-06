@@ -57,7 +57,7 @@ import {
   sendFcmWebPushMessage,
   uploadMediaToGcs,
 } from './server/gcpService.ts';
-import { normalizeVideoFileForWeb } from './server/videoTranscoder.ts';
+import { hasFfmpegSupport, normalizeVideoFileForWeb } from './server/videoTranscoder.ts';
 import {
   DEFAULT_SUPABASE_URL,
   deletePostFromSupabase,
@@ -542,6 +542,21 @@ interface IntegrationState {
     vapidKey: string;
     enabled: boolean;
   };
+  cloudflare?: {
+    enabled: boolean;
+    deliveryMode: 'proxy-cdn' | 'r2-s3';
+    siteDomain: string;
+    cdnMediaDomain: string;
+    pagesProjectName: string;
+    accountId: string;
+    zoneId: string;
+    r2Bucket: string;
+    r2PublicDomain: string;
+    cacheTtlSeconds: number;
+    edgeCacheEnabled: boolean;
+    lastVerifiedAt: number | null;
+    lastStatus: string | null;
+  };
   site: {
     version: string;
     channel: 'stable' | 'beta';
@@ -681,6 +696,33 @@ const DEFAULT_ADMIN_STATE: IntegrationState = {
     ).trim(),
     enabled: true,
   },
+  cloudflare: {
+    enabled: Boolean(process.env.CLOUDFLARE_CDN_DOMAIN?.trim()),
+    deliveryMode: 'proxy-cdn',
+    siteDomain: '',
+    cdnMediaDomain: (process.env.CLOUDFLARE_CDN_DOMAIN || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/+$/, ''),
+    pagesProjectName: 'lumina-social',
+    accountId: (process.env.CLOUDFLARE_ACCOUNT_ID || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-f0-9]/g, '')
+      .slice(0, 32),
+    zoneId: (process.env.CLOUDFLARE_ZONE_ID || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-f0-9]/g, '')
+      .slice(0, 32),
+    r2Bucket: 'lumina-media',
+    r2PublicDomain: '',
+    cacheTtlSeconds: 86400,
+    edgeCacheEnabled: true,
+    lastVerifiedAt: null,
+    lastStatus: null,
+  },
   site: {
     version: LUMINA_CURRENT_RELEASE_VERSION,
     channel: 'stable',
@@ -801,6 +843,58 @@ function readAdminState(): IntegrationState {
             DEFAULT_ADMIN_STATE.fcm?.vapidKey ||
             '',
           enabled: parsed.fcm?.enabled !== false,
+        },
+        cloudflare: {
+          enabled: Boolean(
+            parsed.cloudflare?.enabled ?? DEFAULT_ADMIN_STATE.cloudflare?.enabled
+          ),
+          deliveryMode:
+            parsed.cloudflare?.deliveryMode === 'r2-s3' ? 'r2-s3' : 'proxy-cdn',
+          siteDomain: sanitizeCloudFrontDomain(
+            typeof parsed.cloudflare?.siteDomain === 'string'
+              ? parsed.cloudflare.siteDomain
+              : DEFAULT_ADMIN_STATE.cloudflare?.siteDomain
+          ),
+          cdnMediaDomain: sanitizeCloudFrontDomain(
+            typeof parsed.cloudflare?.cdnMediaDomain === 'string'
+              ? parsed.cloudflare.cdnMediaDomain
+              : DEFAULT_ADMIN_STATE.cloudflare?.cdnMediaDomain
+          ),
+          pagesProjectName:
+            typeof parsed.cloudflare?.pagesProjectName === 'string' &&
+            /^[a-z0-9][a-z0-9-]{0,62}$/i.test(parsed.cloudflare.pagesProjectName.trim())
+              ? parsed.cloudflare.pagesProjectName.trim().toLowerCase()
+              : DEFAULT_ADMIN_STATE.cloudflare?.pagesProjectName || 'lumina-social',
+          accountId: /^[a-f0-9]{32}$/i.test(String(parsed.cloudflare?.accountId || '').trim())
+            ? String(parsed.cloudflare?.accountId).trim().toLowerCase()
+            : DEFAULT_ADMIN_STATE.cloudflare?.accountId || '',
+          zoneId: /^[a-f0-9]{32}$/i.test(String(parsed.cloudflare?.zoneId || '').trim())
+            ? String(parsed.cloudflare?.zoneId).trim().toLowerCase()
+            : DEFAULT_ADMIN_STATE.cloudflare?.zoneId || '',
+          r2Bucket: sanitizeS3Bucket(
+            typeof parsed.cloudflare?.r2Bucket === 'string'
+              ? parsed.cloudflare.r2Bucket
+              : 'lumina-media',
+            'lumina-media'
+          ),
+          r2PublicDomain: sanitizeCloudFrontDomain(
+            typeof parsed.cloudflare?.r2PublicDomain === 'string'
+              ? parsed.cloudflare.r2PublicDomain
+              : ''
+          ),
+          cacheTtlSeconds: Math.min(
+            31_536_000,
+            Math.max(60, Math.round(Number(parsed.cloudflare?.cacheTtlSeconds) || 86400))
+          ),
+          edgeCacheEnabled: parsed.cloudflare?.edgeCacheEnabled !== false,
+          lastVerifiedAt:
+            typeof parsed.cloudflare?.lastVerifiedAt === 'number'
+              ? parsed.cloudflare.lastVerifiedAt
+              : null,
+          lastStatus:
+            typeof parsed.cloudflare?.lastStatus === 'string'
+              ? parsed.cloudflare.lastStatus.slice(0, 120)
+              : null,
         },
         site: (() => {
           const parsedSite = parsed.site;
@@ -2310,7 +2404,53 @@ function getHostingCdnStorageStats(uploadsDir: string, maxStorageGB = 10) {
   };
 }
 
+function sanitizeCloudflareHexId(raw?: string): string {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase();
+  return /^[a-f0-9]{32}$/.test(clean) ? clean : '';
+}
+
+function sanitizeCloudflarePagesName(raw?: string, fallback = 'lumina-social'): string {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63);
+  return clean || fallback;
+}
+
+function getNormalizedCloudflareConfig(state: IntegrationState) {
+  const cf = state.cloudflare || DEFAULT_ADMIN_STATE.cloudflare!;
+  const envCdn = sanitizeCloudFrontDomain(process.env.CLOUDFLARE_CDN_DOMAIN);
+  const envZone = sanitizeCloudflareHexId(process.env.CLOUDFLARE_ZONE_ID);
+  const envAccount = sanitizeCloudflareHexId(process.env.CLOUDFLARE_ACCOUNT_ID);
+  return {
+    enabled: Boolean(cf.enabled),
+    deliveryMode: cf.deliveryMode === 'r2-s3' ? ('r2-s3' as const) : ('proxy-cdn' as const),
+    siteDomain: sanitizeCloudFrontDomain(cf.siteDomain),
+    cdnMediaDomain: sanitizeCloudFrontDomain(cf.cdnMediaDomain) || envCdn,
+    pagesProjectName: sanitizeCloudflarePagesName(cf.pagesProjectName, 'lumina-social'),
+    accountId: sanitizeCloudflareHexId(cf.accountId) || envAccount,
+    zoneId: sanitizeCloudflareHexId(cf.zoneId) || envZone,
+    r2Bucket: sanitizeS3Bucket(cf.r2Bucket, 'lumina-media'),
+    r2PublicDomain: sanitizeCloudFrontDomain(cf.r2PublicDomain),
+    cacheTtlSeconds: Math.min(
+      31_536_000,
+      Math.max(60, Math.round(Number(cf.cacheTtlSeconds) || 86400))
+    ),
+    edgeCacheEnabled: cf.edgeCacheEnabled !== false,
+    lastVerifiedAt: cf.lastVerifiedAt ?? null,
+    lastStatus: cf.lastStatus ?? null,
+  };
+}
+
 function buildHostingCdnPlaybackUrl(fileName: string, state: IntegrationState): string {
+  const cfCfg = getNormalizedCloudflareConfig(state);
+  if (cfCfg.enabled && cfCfg.cdnMediaDomain) {
+    return `https://${cfCfg.cdnMediaDomain}/cdn/media/${encodeURIComponent(fileName)}`;
+  }
   const cfg = getNormalizedHostingCdnConfig(state);
   if (cfg.cdnBaseUrl) {
     return `${cfg.cdnBaseUrl}/cdn/media/${encodeURIComponent(fileName)}`;
@@ -2321,6 +2461,9 @@ function buildHostingCdnPlaybackUrl(fileName: string, state: IntegrationState): 
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 0;
   const wss = new WebSocketServer({ noServer: true });
   app.use(express.json({ limit: '4mb' }));
   app.use(['/api/site/meta', '/api/social'], (_req, res, next) => {
@@ -2549,6 +2692,8 @@ async function startServer() {
     const gcpCreds = getGcpServiceAccountFromEnv();
     const gcsReady = Boolean(gcpCreds && state.gcp.gcsMediaEnabled && state.gcp.gcsBucket);
     const cdnCfg = getNormalizedHostingCdnConfig(state);
+    const cfCfg = getNormalizedCloudflareConfig(state);
+    const cloudflareMediaReady = Boolean(cfCfg.enabled && cfCfg.cdnMediaDomain);
     const uploadsDir = getWritableUploadsDir();
     const cdnStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
 
@@ -2558,6 +2703,8 @@ async function startServer() {
         ? 'aws-s3'
         : gcsReady
         ? 'google-cloud-storage'
+        : cloudflareMediaReady
+        ? 'cloudflare-cdn'
         : cdnCfg.enabled
         ? 'shardcloud-cdn'
         : 'server-disk',
@@ -2567,6 +2714,8 @@ async function startServer() {
       gcsMediaEnabled: state.gcp.gcsMediaEnabled,
       gcsBucket: state.gcp.gcsBucket,
       cloudFrontActive: awsReady && target.hasRealCloudFront,
+      cloudflareActive: cloudflareMediaReady || cfCfg.enabled,
+      cloudflareCdnDomain: cfCfg.cdnMediaDomain || null,
       region: target.region,
       bucket: target.bucket,
       endpoint: target.endpoint || null,
@@ -2579,8 +2728,8 @@ async function startServer() {
     });
   });
 
-  // Generate an AWS S3 SigV4 pre-signed PUT URL for direct Reel uploads (requires AWS env credentials)
-  app.post('/api/media/presign-upload', (req, res) => {
+  // Generate an AWS S3 SigV4 pre-signed PUT URL for direct uploads (requires AWS env credentials)
+  app.post('/api/media/presign-upload', async (req, res) => {
     const state = readAdminState();
     const creds = getAwsCredentialsFromEnv();
     if (!creds || !state.aws.s3Enabled) {
@@ -2621,6 +2770,9 @@ async function startServer() {
     const isSupabaseS3Gateway = Boolean(
       target.endpoint && /storage\.supabase\.co/i.test(target.endpoint)
     );
+    const shouldCompressVideoOnServer =
+      spec.kind === 'video' && (await hasFfmpegSupport());
+    const directUploadSupported = !isSupabaseS3Gateway && !shouldCompressVideoOnServer;
     const objectKey = buildReelObjectKey(spec.ext, spec.kind);
     const presigned = getSignedReelUploadUrl({
       key: objectKey,
@@ -2637,11 +2789,16 @@ async function startServer() {
       bucket: target.bucket,
       region: target.region,
       endpoint: target.endpoint || null,
-      directUploadSupported: !isSupabaseS3Gateway,
+      directUploadSupported,
       ...(isSupabaseS3Gateway
         ? {
             directUploadReason:
               'Gateway S3 do Supabase exige envio autenticado via servidor Node (/api/media/upload) para evitar bloqueio CORS.',
+          }
+        : shouldCompressVideoOnServer
+        ? {
+            directUploadReason:
+              'Vídeos e Reels passam pelo servidor para compressão automática sem perda de qualidade antes do armazenamento.',
           }
         : {}),
     });
@@ -2899,6 +3056,7 @@ async function startServer() {
     const finalSizeBytes = fs.existsSync(finalPath)
       ? fs.statSync(finalPath).size
       : session.receivedBytes;
+    const originalSizeBytes = session.expectedBytes;
     const preferCdnFallback =
       String(req.headers['x-prefer-cdn-fallback'] || '') === '1' ||
       req.body?.preferCdnFallback === true;
@@ -2924,6 +3082,7 @@ async function startServer() {
             storageProvider: awsTarget.hasRealCloudFront ? 'aws-cloudfront' : 'aws-s3',
             key: finalObjectKey,
             sizeBytes: finalSizeBytes,
+            originalSizeBytes,
             contentType: finalContentType,
           });
           return;
@@ -2956,6 +3115,7 @@ async function startServer() {
             storageProvider: 'google-cloud-storage',
             key: finalObjectKey,
             sizeBytes: finalSizeBytes,
+            originalSizeBytes,
             contentType: finalContentType,
           });
           return;
@@ -2998,13 +3158,16 @@ async function startServer() {
       fs.renameSync(finalPath, safePath);
       cleanupPart();
       const updatedStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+      const cfCfg = getNormalizedCloudflareConfig(state);
+      const useCfProvider = Boolean(cfCfg.enabled && cfCfg.cdnMediaDomain);
       res.json({
         ok: true,
         url: buildHostingCdnPlaybackUrl(finalFileName, state),
-        storageProvider: 'shardcloud-cdn',
+        storageProvider: useCfProvider ? 'cloudflare-cdn' : 'shardcloud-cdn',
         fallbackFromS3: s3AttemptFailed,
         key: finalFileName,
         sizeBytes: finalSizeBytes,
+        originalSizeBytes,
         contentType: finalContentType,
         quota: updatedStats,
       });
@@ -3062,6 +3225,7 @@ async function startServer() {
       }
 
       const uploadsDir = getWritableUploadsDir();
+      const originalSizeBytes = bodyBuffer.length;
       let finalBuffer = bodyBuffer;
       let finalContentType = rawType;
       let finalExt = spec.ext;
@@ -3069,7 +3233,10 @@ async function startServer() {
       const isAlreadyWebPlayableVideo =
         rawType === 'video/mp4' || rawType === 'video/webm';
 
-      if (spec.kind === 'video' && !(isFastChatUpload && isAlreadyWebPlayableVideo)) {
+      if (
+        spec.kind === 'video' &&
+        !(isFastChatUpload && isAlreadyWebPlayableVideo && originalSizeBytes <= 1_500_000)
+      ) {
         const tempRawPath = path.resolve(
           uploadsDir,
           `raw_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${spec.ext}`
@@ -3125,6 +3292,7 @@ async function startServer() {
               storageProvider: awsTarget.hasRealCloudFront ? 'aws-cloudfront' : 'aws-s3',
               key: objectKey,
               sizeBytes: finalBuffer.length,
+              originalSizeBytes,
               contentType: finalContentType,
             });
             return;
@@ -3154,6 +3322,7 @@ async function startServer() {
               storageProvider: 'google-cloud-storage',
               key: objectKey,
               sizeBytes: finalBuffer.length,
+              originalSizeBytes,
               contentType: finalContentType,
             });
             return;
@@ -3190,13 +3359,16 @@ async function startServer() {
         }
         fs.writeFileSync(safePath, finalBuffer);
         const updatedStats = getHostingCdnStorageStats(uploadsDir, cdnCfg.maxStorageGB);
+        const cfCfg = getNormalizedCloudflareConfig(state);
+        const useCfProvider = Boolean(cfCfg.enabled && cfCfg.cdnMediaDomain);
         res.json({
           ok: true,
           url: buildHostingCdnPlaybackUrl(fileName, state),
-          storageProvider: 'shardcloud-cdn',
+          storageProvider: useCfProvider ? 'cloudflare-cdn' : 'shardcloud-cdn',
           fallbackFromS3: s3AttemptFailed,
           key: fileName,
           sizeBytes: finalBuffer.length,
+          originalSizeBytes,
           contentType: finalContentType,
           quota: updatedStats,
         });
@@ -3273,30 +3445,91 @@ async function startServer() {
     const stat = fs.statSync(safePath);
     const total = stat.size;
     const range = req.headers.range;
+    const etag = `W/"${total}-${Math.floor(stat.mtimeMs)}"`;
+    const lastModified = stat.mtime.toUTCString();
 
+    const state = readAdminState();
+    const cfCfg = getNormalizedCloudflareConfig(state);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', lastModified);
+    if (cfCfg.enabled && cfCfg.edgeCacheEnabled) {
+      res.setHeader(
+        'CDN-Cache-Control',
+        `public, max-age=${cfCfg.cacheTtlSeconds}, stale-while-revalidate=3600`
+      );
+      res.setHeader(
+        'Cloudflare-CDN-Cache-Control',
+        `public, max-age=${cfCfg.cacheTtlSeconds}`
+      );
+      res.setHeader('Vary', 'Accept-Encoding');
+    }
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Type', contentType);
 
-    if (range && /^bytes=\d*-\d*$/i.test(range)) {
+    if (!range && req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+
+    const pipeFileStream = (start?: number, end?: number) => {
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const streamOpts =
+        typeof start === 'number' && typeof end === 'number'
+          ? { start, end, highWaterMark: 256 * 1024 }
+          : { highWaterMark: 256 * 1024 };
+      const stream = fs.createReadStream(safePath, streamOpts);
+      const cleanup = () => {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Erro ao transmitir mídia.' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+    };
+
+    const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'].trim() : '';
+    const ifRangeMatches = !ifRange || ifRange === etag || ifRange === lastModified;
+
+    if (range && ifRangeMatches && /^bytes=\d*-\d*$/i.test(range)) {
       const [startRaw, endRaw] = range.replace(/bytes=/i, '').split('-');
-      const start = startRaw ? Number.parseInt(startRaw, 10) : 0;
-      const end = endRaw ? Math.min(total - 1, Number.parseInt(endRaw, 10)) : total - 1;
-      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+      let start: number;
+      let end: number;
+      if (!startRaw && endRaw) {
+        // Suffix byte range: bytes=-500
+        const suffixLen = Number.parseInt(endRaw, 10);
+        start = Number.isNaN(suffixLen) ? 0 : Math.max(0, total - suffixLen);
+        end = total - 1;
+      } else {
+        start = startRaw ? Number.parseInt(startRaw, 10) : 0;
+        end = endRaw ? Math.min(total - 1, Number.parseInt(endRaw, 10)) : total - 1;
+      }
+      if (total === 0 || Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total || start < 0) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
       }
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(safePath, { start, end }).pipe(res);
+      pipeFileStream(start, end);
       return;
     }
 
     res.status(200);
     res.setHeader('Content-Length', String(total));
-    fs.createReadStream(safePath).pipe(res);
+    pipeFileStream();
   };
 
   app.get('/api/media/file/:filename', serveHostedMediaFile);
@@ -3702,6 +3935,15 @@ async function startServer() {
       },
       contentModeration: normalizeContentModeration(state.site.contentModeration),
       fcmVapidKey: effectiveVapidKey,
+      cloudflare: (() => {
+        const cf = getNormalizedCloudflareConfig(state);
+        return {
+          enabled: cf.enabled,
+          siteDomain: cf.siteDomain,
+          cdnMediaDomain: cf.cdnMediaDomain,
+          pagesProjectName: cf.pagesProjectName,
+        };
+      })(),
       supabase: {
         projectUrl: state.supabase.projectUrl || DEFAULT_SUPABASE_URL,
         schemaName: state.supabase.schemaName || 'public',
@@ -3729,6 +3971,10 @@ async function startServer() {
         awsEndpointEnv: Boolean(process.env.AWS_S3_ENDPOINT),
         awsBucketEnv: Boolean(process.env.AWS_S3_BUCKET),
         shardCloudCdnUrlEnv: Boolean(process.env.SHARDCLOUD_CDN_URL),
+        cloudflareTokenConfigured: Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim()),
+        cloudflareZoneEnv: Boolean(process.env.CLOUDFLARE_ZONE_ID?.trim()),
+        cloudflareAccountEnv: Boolean(process.env.CLOUDFLARE_ACCOUNT_ID?.trim()),
+        cloudflareCdnEnv: Boolean(process.env.CLOUDFLARE_CDN_DOMAIN?.trim()),
         supabaseUrlEnv: Boolean(process.env.SUPABASE_URL),
         supabaseKeysEnv: Boolean(
           process.env.SUPABASE_ANON_KEY ||
@@ -3796,6 +4042,94 @@ async function startServer() {
       freedBytes,
       hostingCdnStats,
     });
+  });
+
+  // Purge Cloudflare CDN Edge cache via official Cloudflare v4 API
+  app.post('/api/admin/cloudflare/purge-cache', requireAdminAuth, async (req, res) => {
+    const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+    if (!cfToken) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Defina CLOUDFLARE_API_TOKEN nas variáveis secretas do servidor para purgar o cache da Cloudflare.',
+      });
+      return;
+    }
+
+    const state = readAdminState();
+    const cfCfg = getNormalizedCloudflareConfig(state);
+    const requestedZone =
+      typeof req.body?.zoneId === 'string' && req.body.zoneId.trim()
+        ? sanitizeCloudflareHexId(req.body.zoneId)
+        : cfCfg.zoneId;
+
+    if (!requestedZone) {
+      res.status(400).json({
+        ok: false,
+        error: 'Informe um Zone ID da Cloudflare válido (32 caracteres hexadecimais).',
+      });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const validatedFiles: string[] = [];
+    for (const entry of rawFiles.slice(0, 30)) {
+      if (typeof entry !== 'string' || !entry.trim()) continue;
+      try {
+        const parsed = await validateExternalUrl(entry.trim());
+        if (parsed.protocol === 'https:') {
+          validatedFiles.push(parsed.toString());
+        }
+      } catch {
+        res.status(400).json({ ok: false, error: 'URL inválida na lista de purge de cache.' });
+        return;
+      }
+    }
+
+    const purgePayload =
+      validatedFiles.length > 0 ? { files: validatedFiles } : { purge_everything: true };
+
+    try {
+      const cfRes = await fetch(
+        `https://api.cloudflare.com/client/v4/zones/${requestedZone}/purge_cache`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(purgePayload),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      const cfData = (await cfRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        errors?: Array<{ code?: number; message?: string }>;
+        result?: { id?: string };
+      };
+      if (!cfRes.ok || !cfData.success) {
+        const errMsg =
+          cfData.errors?.[0]?.message || `Cloudflare API respondeu HTTP ${cfRes.status}.`;
+        res.status(400).json({ ok: false, error: errMsg });
+        return;
+      }
+      res.json({
+        ok: true,
+        id: cfData.result?.id || requestedZone,
+        statusLabel:
+          validatedFiles.length > 0
+            ? `Cache de ${validatedFiles.length} URL(s) purgado na rede Edge Cloudflare!`
+            : `Cache global da zona ${requestedZone} purgado com sucesso na Cloudflare!`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro ao contactar API Cloudflare: ${err.message}`
+            : 'Falha ao contactar a API da Cloudflare.',
+      });
+    }
   });
 
   // Save Integration Configuration (Non-secret settings only)
@@ -4047,6 +4381,140 @@ async function startServer() {
       };
     }
 
+    if (body.cloudflare && typeof body.cloudflare === 'object') {
+      if (
+        typeof body.cloudflare.apiToken === 'string' &&
+        body.cloudflare.apiToken.trim().length > 0
+      ) {
+        res.status(400).json({
+          error:
+            'Por segurança, o token da Cloudflare nunca deve ser enviado pelo navegador. Defina CLOUDFLARE_API_TOKEN apenas nos Segredos do servidor.',
+        });
+        return;
+      }
+
+      const prevCf = getNormalizedCloudflareConfig(current);
+      const parseOptionalDomain = async (
+        val: unknown,
+        fallback: string,
+        label: string
+      ): Promise<string> => {
+        if (typeof val !== 'string') return fallback;
+        const cleaned = val
+          .trim()
+          .toLowerCase()
+          .replace(/^https?:\/\//, '')
+          .split('/')[0]
+          .split(':')[0]
+          .trim();
+        if (!cleaned) return '';
+        const sanitized = sanitizeCloudFrontDomain(cleaned);
+        if (!sanitized) {
+          throw new Error(`${label} inválido (ex.: cdn.lumina.social).`);
+        }
+        if (
+          sanitized === 'localhost' ||
+          sanitized.endsWith('.local') ||
+          sanitized.endsWith('.internal') ||
+          sanitized === 'metadata.google.internal' ||
+          (net.isIP(sanitized) && isPrivateOrBlockedIp(sanitized))
+        ) {
+          throw new Error(`${label} não pode apontar para endereço interno.`);
+        }
+        return sanitized;
+      };
+
+      try {
+        const siteDomain = await parseOptionalDomain(
+          body.cloudflare.siteDomain,
+          prevCf.siteDomain,
+          'Domínio do site na Cloudflare'
+        );
+        const cdnMediaDomain = await parseOptionalDomain(
+          body.cloudflare.cdnMediaDomain,
+          prevCf.cdnMediaDomain,
+          'Domínio CDN de mídias Cloudflare'
+        );
+        const r2PublicDomain = await parseOptionalDomain(
+          body.cloudflare.r2PublicDomain,
+          prevCf.r2PublicDomain,
+          'Domínio público R2'
+        );
+
+        const rawZoneId =
+          typeof body.cloudflare.zoneId === 'string'
+            ? body.cloudflare.zoneId.trim().toLowerCase()
+            : prevCf.zoneId;
+        if (rawZoneId && !sanitizeCloudflareHexId(rawZoneId)) {
+          res.status(400).json({
+            error: 'Zone ID da Cloudflare inválido (deve conter 32 caracteres hexadecimais).',
+          });
+          return;
+        }
+
+        const rawAccountId =
+          typeof body.cloudflare.accountId === 'string'
+            ? body.cloudflare.accountId.trim().toLowerCase()
+            : prevCf.accountId;
+        if (rawAccountId && !sanitizeCloudflareHexId(rawAccountId)) {
+          res.status(400).json({
+            error: 'Account ID da Cloudflare inválido (deve conter 32 caracteres hexadecimais).',
+          });
+          return;
+        }
+
+        const rawR2Bucket =
+          typeof body.cloudflare.r2Bucket === 'string'
+            ? body.cloudflare.r2Bucket.trim()
+            : prevCf.r2Bucket;
+        if (rawR2Bucket && sanitizeS3Bucket(rawR2Bucket, '__INVALID__') === '__INVALID__') {
+          res.status(400).json({
+            error:
+              'Nome do bucket R2 inválido (3 a 63 caracteres minúsculos, números, pontos ou hífens).',
+          });
+          return;
+        }
+
+        current.cloudflare = {
+          ...prevCf,
+          enabled:
+            typeof body.cloudflare.enabled === 'boolean'
+              ? body.cloudflare.enabled
+              : prevCf.enabled,
+          deliveryMode:
+            body.cloudflare.deliveryMode === 'r2-s3' ? 'r2-s3' : 'proxy-cdn',
+          siteDomain,
+          cdnMediaDomain,
+          pagesProjectName: sanitizeCloudflarePagesName(
+            typeof body.cloudflare.pagesProjectName === 'string'
+              ? body.cloudflare.pagesProjectName
+              : prevCf.pagesProjectName,
+            'lumina-social'
+          ),
+          accountId: rawAccountId ? sanitizeCloudflareHexId(rawAccountId) : '',
+          zoneId: rawZoneId ? sanitizeCloudflareHexId(rawZoneId) : '',
+          r2Bucket: rawR2Bucket ? sanitizeS3Bucket(rawR2Bucket, 'lumina-media') : 'lumina-media',
+          r2PublicDomain,
+          cacheTtlSeconds: Math.min(
+            31_536_000,
+            Math.max(
+              60,
+              Math.round(Number(body.cloudflare.cacheTtlSeconds) || prevCf.cacheTtlSeconds || 86400)
+            )
+          ),
+          edgeCacheEnabled:
+            typeof body.cloudflare.edgeCacheEnabled === 'boolean'
+              ? body.cloudflare.edgeCacheEnabled
+              : prevCf.edgeCacheEnabled,
+        };
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Configuração Cloudflare inválida.',
+        });
+        return;
+      }
+    }
+
     writeAdminState(current);
     supabaseUsersCache = null;
     supabaseContentCache = null;
@@ -4193,6 +4661,173 @@ async function startServer() {
           statusLabel: `Credenciais S3 configuradas, mas não foi possível alcançar ${endpointLabel}.`,
         });
       }
+      return;
+    }
+
+    if (provider === 'cloudflare') {
+      const cfInput =
+        req.body?.cloudflare && typeof req.body.cloudflare === 'object'
+          ? (req.body.cloudflare as Record<string, unknown>)
+          : null;
+      const baseCf = getNormalizedCloudflareConfig(state);
+      const zoneId =
+        typeof cfInput?.zoneId === 'string' && cfInput.zoneId.trim()
+          ? sanitizeCloudflareHexId(cfInput.zoneId)
+          : baseCf.zoneId;
+      const accountId =
+        typeof cfInput?.accountId === 'string' && cfInput.accountId.trim()
+          ? sanitizeCloudflareHexId(cfInput.accountId)
+          : baseCf.accountId;
+      const pagesProjectName = sanitizeCloudflarePagesName(
+        typeof cfInput?.pagesProjectName === 'string'
+          ? cfInput.pagesProjectName
+          : baseCf.pagesProjectName,
+        baseCf.pagesProjectName
+      );
+      const siteDomain =
+        typeof cfInput?.siteDomain === 'string'
+          ? sanitizeCloudFrontDomain(cfInput.siteDomain)
+          : baseCf.siteDomain;
+      const cdnMediaDomain =
+        typeof cfInput?.cdnMediaDomain === 'string'
+          ? sanitizeCloudFrontDomain(cfInput.cdnMediaDomain)
+          : baseCf.cdnMediaDomain;
+
+      const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+      const notes: string[] = [];
+      let reachable = false;
+
+      if (cfToken) {
+        try {
+          const verifyRes = await fetch(
+            'https://api.cloudflare.com/client/v4/user/tokens/verify',
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${cfToken}` },
+              signal: AbortSignal.timeout(5000),
+            }
+          );
+          const verifyData = (await verifyRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            result?: { status?: string };
+          };
+          if (verifyRes.ok && verifyData.success) {
+            reachable = true;
+            notes.push(`Token API Cloudflare ${verifyData.result?.status || 'ativo'}`);
+          } else {
+            notes.push(`Token API retornou HTTP ${verifyRes.status}`);
+          }
+        } catch {
+          notes.push('Falha ao validar CLOUDFLARE_API_TOKEN');
+        }
+
+        if (zoneId) {
+          try {
+            const zoneRes = await fetch(
+              `https://api.cloudflare.com/client/v4/zones/${zoneId}`,
+              {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${cfToken}` },
+                signal: AbortSignal.timeout(5000),
+              }
+            );
+            const zoneData = (await zoneRes.json().catch(() => ({}))) as {
+              success?: boolean;
+              result?: { name?: string; status?: string; plan?: { name?: string } };
+            };
+            if (zoneRes.ok && zoneData.success && zoneData.result) {
+              reachable = true;
+              notes.push(
+                `Zona ${zoneData.result.name || zoneId} (${zoneData.result.status || 'active'})`
+              );
+            } else {
+              notes.push(`Zona ${zoneId} retornou HTTP ${zoneRes.status}`);
+            }
+          } catch {
+            notes.push(`Zona ${zoneId} inacessível`);
+          }
+        }
+
+        if (accountId && pagesProjectName) {
+          try {
+            const pagesRes = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${accountId}/pages/projects/${encodeURIComponent(
+                pagesProjectName
+              )}`,
+              {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${cfToken}` },
+                signal: AbortSignal.timeout(5000),
+              }
+            );
+            const pagesData = (await pagesRes.json().catch(() => ({}))) as {
+              success?: boolean;
+              result?: { subdomain?: string; latest_deployment?: { url?: string } };
+            };
+            if (pagesRes.ok && pagesData.success && pagesData.result) {
+              reachable = true;
+              notes.push(
+                `Pages "${pagesProjectName}" (${pagesData.result.subdomain || 'ativo'})`
+              );
+            }
+          } catch {
+            // Optional Pages project lookup
+          }
+        }
+      } else {
+        notes.push(
+          'CLOUDFLARE_API_TOKEN pendente nos Segredos do servidor (Purge de cache e consulta à API exigem o token)'
+        );
+      }
+
+      const probeHost = cdnMediaDomain || siteDomain;
+      if (probeHost) {
+        try {
+          const validatedHost = await validateExternalUrl(`https://${probeHost}`);
+          const headRes = await fetch(validatedHost.origin, {
+            method: 'HEAD',
+            signal: AbortSignal.timeout(5000),
+          });
+          const cfRay = headRes.headers.get('cf-ray');
+          const serverHdr = (headRes.headers.get('server') || '').toLowerCase();
+          const cfCache = headRes.headers.get('cf-cache-status');
+          if (cfRay || serverHdr.includes('cloudflare')) {
+            reachable = true;
+            notes.push(
+              `Proxy Edge Cloudflare detectado em ${validatedHost.hostname}${
+                cfRay ? ` (CF-RAY ${cfRay})` : ''
+              }${cfCache ? ` · Cache ${cfCache}` : ''}`
+            );
+          } else {
+            reachable = reachable || headRes.status < 500;
+            notes.push(
+              `${validatedHost.hostname} respondeu HTTP ${headRes.status} (ative a nuvem laranja Proxy DNS na Cloudflare para CDN Edge)`
+            );
+          }
+        } catch (err) {
+          notes.push(
+            `Domínio ${probeHost}: ${err instanceof Error ? err.message : 'inacessível'}`
+          );
+        }
+      }
+
+      state.cloudflare = {
+        ...baseCf,
+        zoneId,
+        accountId,
+        pagesProjectName,
+        siteDomain,
+        cdnMediaDomain,
+        lastVerifiedAt: Date.now(),
+        lastStatus: reachable ? 'Cloudflare Ativo' : 'Aguardando verificação',
+      };
+      writeAdminState(state);
+
+      res.json({
+        ok: true,
+        reachable,
+        statusLabel: notes.join(' · ') || 'Configuração Cloudflare salva.',
+      });
       return;
     }
 
@@ -5833,6 +6468,60 @@ async function startServer() {
     const stories = mergeByIdRecords(localStories, sbStories, 40, 'createdAt');
 
     res.json({ ok: true, user: publicFields, posts, stories });
+  });
+
+  // Public single-post lookup by ID (ensures deep links like /?post=<id> always load)
+  app.get('/api/social/post/:postId', async (req, res) => {
+    const postId = String(req.params.postId || '').trim().slice(0, 128);
+    if (!postId || !/^[a-zA-Z0-9_-]{1,128}$/.test(postId) || deletedPostIds.has(postId)) {
+      res.status(404).json({ ok: false, error: 'Publicação não encontrada.' });
+      return;
+    }
+
+    const social = readSharedSocialState();
+    const adminState = readAdminState();
+    let matchedPost: Record<string, unknown> | null =
+      social?.posts.find((p) => String(p.id || '') === postId) ||
+      supabaseContentCache?.posts.find((p) => String(p.id || '') === postId) ||
+      null;
+
+    if (!matchedPost && adminState.supabase.projectUrl) {
+      const sbPosts = await fetchPublicPostsFromSupabase(adminState.supabase).catch(() => []);
+      matchedPost = sbPosts.find((p) => String(p.id || '') === postId) || null;
+    }
+
+    if (!matchedPost || deletedPostIds.has(String(matchedPost.id || ''))) {
+      res.status(404).json({ ok: false, error: 'Publicação não encontrada.' });
+      return;
+    }
+
+    const authorId = String(matchedPost.authorId || '');
+    const authorUid = typeof matchedPost.authorUid === 'string' ? matchedPost.authorUid : '';
+    const allUsers = mergeSharedUsersList(
+      social?.users || [],
+      supabaseUsersCache?.users || []
+    );
+    let matchedAuthor =
+      allUsers.find(
+        (u) =>
+          (authorId && (String(u.id || '') === authorId || String(u.uid || '') === authorId)) ||
+          (authorUid && (String(u.id || '') === authorUid || String(u.uid || '') === authorUid))
+      ) || null;
+
+    if (!matchedAuthor && adminState.supabase.projectUrl && authorId) {
+      matchedAuthor = await fetchPublicUserByUsernameFromSupabase(adminState.supabase, authorId).catch(
+        () => null
+      );
+    }
+
+    let publicAuthor: Record<string, unknown> | null = null;
+    if (matchedAuthor) {
+      const flagged = applyAuthoritativeUserFlags([matchedAuthor], adminState.userFlags)[0] || matchedAuthor;
+      const { email: _stripEmail, ...rest } = flagged;
+      publicAuthor = rest;
+    }
+
+    res.json({ ok: true, post: matchedPost, author: publicAuthor });
   });
 
   // Shared Social State Sync (non-blocking stale-while-revalidate for instant responses)
@@ -8248,15 +8937,22 @@ Este pacote dá controle total da infraestrutura ao administrador:
         index: false,
         maxAge: '1h',
         setHeaders: (res, filePath) => {
+          const cfEnabled = Boolean(readAdminState().cloudflare?.enabled);
           if (
             filePath.endsWith(`${path.sep}sw.js`) ||
             filePath.endsWith(`${path.sep}registerSW.js`) ||
             filePath.endsWith(`${path.sep}firebase-messaging-sw.js`)
           ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            if (cfEnabled) {
+              res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+            }
           } else if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (cfEnabled && filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            res.setHeader('Cloudflare-CDN-Cache-Control', 'public, max-age=31536000');
           }
         },
       })
@@ -8267,6 +8963,13 @@ Este pacote dá controle total da infraestrutura ao administrador:
         return;
       }
       try {
+        const cfCfg = getNormalizedCloudflareConfig(readAdminState());
+        if (cfCfg.enabled && cfCfg.edgeCacheEnabled) {
+          res.setHeader(
+            'Cloudflare-CDN-Cache-Control',
+            'public, max-age=60, stale-while-revalidate=300'
+          );
+        }
         const rawHtml = fs.readFileSync(distIndexPath, 'utf8');
         const html = injectLinkPreviewMeta(rawHtml, req);
         res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(html);

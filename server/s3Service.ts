@@ -113,7 +113,15 @@ export function sanitizeAwsRegion(raw?: string, fallback = DEFAULT_AWS_REGION): 
   const clean = String(raw || '')
     .trim()
     .toLowerCase();
-  if (/^[a-z]{2}(-[a-z0-9]+)+-\d+$/.test(clean)) {
+  if (
+    clean === 'auto' ||
+    clean === 'wnam' ||
+    clean === 'enam' ||
+    clean === 'weur' ||
+    clean === 'eeur' ||
+    clean === 'apac' ||
+    /^[a-z]{2}(-[a-z0-9]+)+-\d+$/.test(clean)
+  ) {
     return clean;
   }
   return fallback;

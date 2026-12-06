@@ -3,6 +3,7 @@ import {
   Bookmark,
   Eye,
   Heart,
+  Loader2,
   MessageCircle,
   Music2,
   Pause,
@@ -14,7 +15,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSocial } from '../context/SocialContext';
 import { Post } from '../types';
 import {
@@ -34,6 +35,7 @@ function ReelVideoFrame({
   src,
   muted,
   active,
+  shouldPreload,
   paused,
   filterCss,
   onFallbackMute,
@@ -42,6 +44,7 @@ function ReelVideoFrame({
   src: string;
   muted: boolean;
   active: boolean;
+  shouldPreload: boolean;
   paused: boolean;
   filterCss?: string;
   onFallbackMute: () => void;
@@ -50,14 +53,21 @@ function ReelVideoFrame({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const resolvedSrc = resolvePlayableMediaUrl(src);
   const [progress, setProgress] = useState(0);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [retryKey, setRetryKey] = useState(0);
+  const stallRecoveryAttemptsRef = useRef(0);
+  const lastProgressTimeRef = useRef(0);
+
+  const shouldAttachSource = active || shouldPreload;
 
   useEffect(() => {
     setHasError(false);
     setErrorMessage('');
     setProgress(0);
+    setIsBuffering(false);
+    stallRecoveryAttemptsRef.current = 0;
   }, [resolvedSrc]);
 
   useEffect(() => {
@@ -68,11 +78,16 @@ function ReelVideoFrame({
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || hasError) return;
+    if (!el || hasError || !shouldAttachSource) return;
 
     if (!active || paused) {
       el.pause();
+      setIsBuffering(false);
       return;
+    }
+
+    if (el.readyState < 3) {
+      setIsBuffering(true);
     }
 
     const playPromise = el.play();
@@ -86,7 +101,33 @@ function ReelVideoFrame({
         }
       });
     }
-  }, [active, paused, resolvedSrc, hasError, retryKey, onFallbackMute]);
+  }, [active, paused, resolvedSrc, hasError, retryKey, onFallbackMute, shouldAttachSource]);
+
+  // Detect prolonged buffering stalls while active and gently recover once/twice
+  useEffect(() => {
+    if (!active || paused || hasError || !isBuffering || !shouldAttachSource) return;
+    const timer = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (!el || el.paused || el.readyState >= 3) return;
+      if (stallRecoveryAttemptsRef.current < 2) {
+        stallRecoveryAttemptsRef.current += 1;
+        const resumeAt = el.currentTime || lastProgressTimeRef.current || 0;
+        el.load();
+        if (resumeAt > 0.25) {
+          const restoreTime = () => {
+            try {
+              el.currentTime = resumeAt;
+            } catch {
+              // Ignore seek errors before metadata settles
+            }
+          };
+          el.addEventListener('loadedmetadata', restoreTime, { once: true });
+        }
+        el.play().catch(() => {});
+      }
+    }, 7500);
+    return () => window.clearTimeout(timer);
+  }, [active, paused, hasError, isBuffering, shouldAttachSource, retryKey]);
 
   if (hasError) {
     return (
@@ -105,6 +146,7 @@ function ReelVideoFrame({
               e.stopPropagation();
               setHasError(false);
               setErrorMessage('');
+              stallRecoveryAttemptsRef.current = 0;
               setRetryKey((k) => k + 1);
             }}
             className="rounded-xl bg-white/15 px-4 py-2 text-xs font-semibold text-white hover:bg-white/25"
@@ -134,13 +176,30 @@ function ReelVideoFrame({
       <video
         key={`${resolvedSrc}_${retryKey}`}
         ref={videoRef}
-        src={resolvedSrc}
-        autoPlay={active}
+        src={shouldAttachSource ? resolvedSrc : undefined}
+        autoPlay={active && !paused}
         loop
         muted={muted}
         playsInline
-        preload="auto"
+        preload={active ? 'auto' : shouldPreload ? 'metadata' : 'none'}
+        onLoadStart={() => {
+          if (active && !paused) setIsBuffering(true);
+        }}
+        onWaiting={() => {
+          if (active && !paused) setIsBuffering(true);
+        }}
+        onStalled={() => {
+          if (active && !paused) setIsBuffering(true);
+        }}
+        onCanPlay={() => setIsBuffering(false)}
+        onPlaying={() => {
+          setIsBuffering(false);
+          stallRecoveryAttemptsRef.current = 0;
+        }}
+        onPause={() => setIsBuffering(false)}
         onError={() => {
+          if (!shouldAttachSource) return;
+          setIsBuffering(false);
           setHasError(true);
           diagnoseVideoPlaybackError(resolvedSrc)
             .then((msg) => setErrorMessage(msg))
@@ -148,6 +207,10 @@ function ReelVideoFrame({
         }}
         onTimeUpdate={(e) => {
           const v = e.currentTarget;
+          lastProgressTimeRef.current = v.currentTime;
+          if (isBuffering && v.readyState >= 3) {
+            setIsBuffering(false);
+          }
           if (v.duration > 0) {
             setProgress((v.currentTime / v.duration) * 100);
           }
@@ -155,6 +218,14 @@ function ReelVideoFrame({
         className="h-full w-full object-cover"
         style={{ filter: filterCss || 'none' }}
       />
+      {active && !paused && isBuffering && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/20">
+          <div className="flex items-center gap-2 rounded-full bg-black/65 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-xs">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>Carregando vídeo...</span>
+          </div>
+        </div>
+      )}
       {/* Subtle bottom playback progress bar */}
       <div className="pointer-events-none absolute right-0 bottom-0 left-0 z-10 h-0.5 bg-white/20">
         <div
@@ -764,12 +835,18 @@ export function ReelsView() {
   );
 
   const [muted, setMuted] = useState(true);
+  const handleFallbackMute = useCallback(() => setMuted(true), []);
   const [pausedMap, setPausedMap] = useState<Record<string, boolean>>({});
   const [revealedReels, setRevealedReels] = useState<Record<string, boolean>>({});
   const [activeReelId, setActiveReelId] = useState<string | null>(
     () => reels[0]?.id || null
   );
   const [commentsReelId, setCommentsReelId] = useState<string | null>(null);
+
+  const activeReelIndex = useMemo(() => {
+    const idx = activeReelId ? reels.findIndex((r) => r.id === activeReelId) : 0;
+    return idx >= 0 ? idx : 0;
+  }, [reels, activeReelId]);
 
   const sectionRefs = useRef<Map<string, HTMLElement>>(new Map());
   const ratioMapRef = useRef<Map<string, number>>(new Map());
@@ -843,7 +920,7 @@ export function ReelsView() {
         </div>
       ) : (
         <div className="w-full max-w-[420px] snap-y snap-mandatory space-y-6 px-2 sm:px-0">
-          {reels.map((reel) => {
+          {reels.map((reel, reelIdx) => {
             const author = getUserById(reel.authorId);
             if (!author) return null;
             const isLiked = reel.likes.includes(currentUser.id);
@@ -852,6 +929,7 @@ export function ReelsView() {
             const isOwn = author.id === currentUser.id;
             const isManuallyPaused = Boolean(pausedMap[reel.id]);
             const isInView = activeReelId === reel.id;
+            const shouldPreload = Math.abs(reelIdx - activeReelIndex) <= 1;
             const isVideo = isVideoAsset(reel.media[0]);
             const coverCheck = shouldCoverPost(reel, siteMeta.contentModeration);
             const isCovered = coverCheck.cover;
@@ -896,9 +974,10 @@ export function ReelsView() {
                       src={reel.media[0].url}
                       muted={muted}
                       active={isInView && (!isCovered || isRevealed)}
+                      shouldPreload={shouldPreload}
                       paused={isManuallyPaused}
                       filterCss={reel.media[0].filterCss}
-                      onFallbackMute={() => setMuted(true)}
+                      onFallbackMute={handleFallbackMute}
                       onDeleteBroken={isOwn ? () => deletePost(reel.id) : undefined}
                     />
                   ) : (

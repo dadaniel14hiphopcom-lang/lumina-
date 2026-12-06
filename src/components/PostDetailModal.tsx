@@ -5,15 +5,22 @@ import {
   ChevronRight,
   Eye,
   Heart,
+  Loader2,
   MessageCircle,
   Pencil,
   Send,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
-import { isVideoAsset, resolvePlayableMediaUrl } from '../utils/media';
+import {
+  diagnoseVideoPlaybackError,
+  isVideoAsset,
+  resolvePlayableMediaUrl,
+} from '../utils/media';
 import { shouldCoverPost } from '../utils/contentModeration';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount, formatRelativeTime } from '../utils/time';
@@ -22,6 +29,176 @@ import { MediaImage } from './MediaImage';
 import { ProfileHoverCard } from './ProfileHoverCard';
 import { RichCaption } from './RichCaption';
 import { SensitiveContentCover } from './SensitiveContentCover';
+
+function DetailVideoPlayer({
+  src,
+  filterCss,
+}: {
+  src?: string;
+  filterCss?: string;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const resolvedSrc = resolvePlayableMediaUrl(src);
+  const [isBuffering, setIsBuffering] = useState(true);
+  const [mutedFallback, setMutedFallback] = useState(false);
+  const [hasError, setHasError] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [retryKey, setRetryKey] = useState(0);
+  const stallRecoveryRef = useRef(0);
+  const lastTimeRef = useRef(0);
+
+  useEffect(() => {
+    setHasError(false);
+    setErrorMessage('');
+    setIsBuffering(true);
+    setMutedFallback(false);
+    stallRecoveryRef.current = 0;
+    lastTimeRef.current = 0;
+  }, [resolvedSrc]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || hasError || !resolvedSrc) return;
+
+    let cancelled = false;
+    el.muted = false;
+
+    const p = el.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        if (cancelled) return;
+        // Browser blocked unmuted autoplay (common on deep-link visits): mute and play immediately
+        el.muted = true;
+        setMutedFallback(true);
+        el.play().catch(() => {});
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedSrc, hasError, retryKey]);
+
+  useEffect(() => {
+    if (hasError || !isBuffering || !resolvedSrc) return;
+    const timer = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (!el || el.paused || el.readyState >= 3) return;
+      if (stallRecoveryRef.current < 2) {
+        stallRecoveryRef.current += 1;
+        const resumeAt = el.currentTime || lastTimeRef.current || 0;
+        el.load();
+        if (resumeAt > 0.25) {
+          el.addEventListener(
+            'loadedmetadata',
+            () => {
+              try {
+                el.currentTime = resumeAt;
+              } catch {
+                // Ignore seek error before metadata settles
+              }
+            },
+            { once: true }
+          );
+        }
+        el.play().catch(() => {});
+      }
+    }, 7500);
+    return () => window.clearTimeout(timer);
+  }, [hasError, isBuffering, resolvedSrc, retryKey]);
+
+  if (hasError) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center bg-zinc-950 px-6 text-center text-white">
+        <p className="text-sm font-semibold">Não foi possível reproduzir este vídeo</p>
+        <p className="mt-1.5 text-xs text-zinc-400">
+          {errorMessage || 'O vídeo falhou ao carregar ou o formato não é suportado.'}
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setHasError(false);
+            setErrorMessage('');
+            setIsBuffering(true);
+            stallRecoveryRef.current = 0;
+            setRetryKey((k) => k + 1);
+          }}
+          className="mt-4 rounded-xl bg-white/15 px-4 py-2 text-xs font-semibold text-white hover:bg-white/25"
+        >
+          Tentar novamente
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative flex h-full w-full items-center justify-center bg-black">
+      <video
+        key={`${resolvedSrc}_${retryKey}`}
+        ref={videoRef}
+        src={resolvedSrc}
+        controls
+        playsInline
+        loop
+        preload="auto"
+        onLoadStart={() => setIsBuffering(true)}
+        onWaiting={() => setIsBuffering(true)}
+        onStalled={() => setIsBuffering(true)}
+        onCanPlay={() => setIsBuffering(false)}
+        onPlaying={() => {
+          setIsBuffering(false);
+          stallRecoveryRef.current = 0;
+        }}
+        onPause={() => setIsBuffering(false)}
+        onTimeUpdate={(e) => {
+          const v = e.currentTarget;
+          lastTimeRef.current = v.currentTime;
+          if (isBuffering && v.readyState >= 3) {
+            setIsBuffering(false);
+          }
+        }}
+        onVolumeChange={(e) => {
+          if (!e.currentTarget.muted && mutedFallback) {
+            setMutedFallback(false);
+          }
+        }}
+        onError={() => {
+          setIsBuffering(false);
+          setHasError(true);
+          diagnoseVideoPlaybackError(resolvedSrc)
+            .then((msg) => setErrorMessage(msg))
+            .catch(() => {});
+        }}
+        className="max-h-full w-full object-contain"
+        style={{ filter: filterCss || 'none' }}
+      />
+      {isBuffering && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
+          <div className="flex items-center gap-2 rounded-full bg-black/70 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-xs">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>Carregando vídeo...</span>
+          </div>
+        </div>
+      )}
+      {mutedFallback && (
+        <button
+          type="button"
+          onClick={() => {
+            const el = videoRef.current;
+            if (!el) return;
+            el.muted = false;
+            setMutedFallback(false);
+            el.play().catch(() => {});
+          }}
+          className="absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-xs hover:bg-black/85"
+        >
+          <VolumeX className="h-3.5 w-3.5" />
+          <span>Ativar som</span>
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function PostDetailModal() {
   const {
@@ -203,14 +380,9 @@ export function PostDetailModal() {
             >
               <div className="relative flex h-full w-full items-center justify-center bg-black">
                 {isVideoAsset(post.media[slide]) ? (
-                  <video
-                    src={resolvePlayableMediaUrl(post.media[slide]?.url)}
-                    controls
-                    autoPlay
-                    playsInline
-                    loop
-                    className="max-h-full w-full object-contain"
-                    style={{ filter: post.media[slide]?.filterCss || 'none' }}
+                  <DetailVideoPlayer
+                    src={post.media[slide]?.url}
+                    filterCss={post.media[slide]?.filterCss}
                   />
                 ) : (
                   <MediaImage

@@ -26,6 +26,8 @@ export interface UploadedS3ImageItem {
   storageProvider: S3StorageProvider;
   fileName: string;
   sizeBytes: number;
+  originalBytes?: number;
+  savedPercent?: number;
 }
 
 interface QueuedImageItem {
@@ -60,7 +62,10 @@ export interface S3ImageUploadFieldProps {
 
 const VALID_IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
 
-function formatMegabytes(bytes: number): string {
+function formatCompactSize(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -89,6 +94,7 @@ function getProviderLabel(provider?: S3StorageProvider): string {
   if (provider === 'aws-cloudfront') return 'Amazon S3 + CloudFront';
   if (provider === 'aws-s3') return 'Storage S3';
   if (provider === 'google-cloud-storage') return 'Google Cloud Storage';
+  if (provider === 'cloudflare-cdn') return 'Cloudflare CDN';
   if (provider === 'shardcloud-cdn') return 'CDN ShardCloud';
   if (provider === 'server-disk') return 'CDN Hospedagem';
   return 'Prévia local';
@@ -209,6 +215,8 @@ export function S3ImageUploadField({
     }
 
     if (uploadResult?.url) {
+      const finalSize = uploadResult.finalBytes ?? nextItem.file.size;
+      const savedPct = uploadResult.savedPercent ?? 0;
       const uploadedRecord: UploadedS3ImageItem = {
         id: nextItem.id,
         url: uploadResult.url,
@@ -217,7 +225,9 @@ export function S3ImageUploadField({
         region: uploadResult.region,
         storageProvider: uploadResult.storageProvider,
         fileName: nextItem.file.name,
-        sizeBytes: nextItem.file.size,
+        sizeBytes: finalSize,
+        originalBytes: uploadResult.originalBytes ?? nextItem.file.size,
+        savedPercent: savedPct,
       };
       setQueue((prev) =>
         prev.map((item) =>
@@ -226,8 +236,8 @@ export function S3ImageUploadField({
                 ...item,
                 status: 'uploaded',
                 progress: 100,
-                loadedBytes: nextItem.file.size,
-                totalBytes: nextItem.file.size,
+                loadedBytes: finalSize,
+                totalBytes: finalSize,
                 stage: `Enviado (${getProviderLabel(uploadResult.storageProvider)})`,
                 result: uploadedRecord,
               }
@@ -295,7 +305,7 @@ export function S3ImageUploadField({
       }
       if (file.size > maxBytes) {
         rejectedMessages.push(
-          `${file.name}: tamanho (${formatMegabytes(file.size)}) excede o limite de ${maxImageSizeMB} MB.`
+          `${file.name}: tamanho (${formatCompactSize(file.size)}) excede o limite de ${maxImageSizeMB} MB.`
         );
         continue;
       }
@@ -535,7 +545,7 @@ export function S3ImageUploadField({
                       <span className="shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
                         {item.status === 'uploading'
                           ? `${displayProgress}%`
-                          : formatMegabytes(displayTotal)}
+                          : formatCompactSize(displayTotal)}
                       </span>
                     </div>
 
@@ -560,7 +570,7 @@ export function S3ImageUploadField({
                             <span className="truncate">{displayStage}</span>
                           </span>
                           <span className="shrink-0 font-mono tabular-nums">
-                            {formatMegabytes(displayLoaded)} / {formatMegabytes(displayTotal)}
+                            {formatCompactSize(displayLoaded)} / {formatCompactSize(displayTotal)}
                           </span>
                         </div>
                       </div>
@@ -568,9 +578,11 @@ export function S3ImageUploadField({
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">
-                          {item.result?.key
-                            ? `${getProviderLabel(item.result.storageProvider)} · ${item.result.key}`
-                            : getProviderLabel(item.result?.storageProvider)}
+                          {getProviderLabel(item.result?.storageProvider)}
+                          {item.result?.savedPercent && item.result.savedPercent >= 5
+                            ? ` · Otimizada (-${item.result.savedPercent}%)`
+                            : ''}
+                          {item.result?.key ? ` · ${item.result.key}` : ''}
                         </span>
                       </div>
                     ) : item.status === 'error' ? (

@@ -52,7 +52,7 @@ export async function renderFilteredImage(
   sourceUrl: string,
   filterCss: string,
   aspectRatio: '1:1' | '4:5' | '16:9' | '9:16',
-  maxDimension = 1080
+  maxDimension = 1440
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -81,11 +81,12 @@ export async function renderFilteredImage(
         sy = (img.height - sh) / 2;
       }
 
-      let outW = maxDimension;
-      let outH = Math.round(maxDimension / targetRatio);
-      if (outH > maxDimension) {
-        outH = maxDimension;
-        outW = Math.round(maxDimension * targetRatio);
+      const cappedMax = Math.min(maxDimension, Math.max(sw, sh));
+      let outW = Math.max(1, Math.round(cappedMax));
+      let outH = Math.max(1, Math.round(cappedMax / targetRatio));
+      if (outH > cappedMax) {
+        outH = Math.max(1, Math.round(cappedMax));
+        outW = Math.max(1, Math.round(cappedMax * targetRatio));
       }
 
       const canvas = document.createElement('canvas');
@@ -97,10 +98,17 @@ export async function renderFilteredImage(
         return;
       }
 
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.filter = filterCss || 'none';
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
       try {
-        resolve(canvas.toDataURL('image/jpeg', 0.84));
+        const webpData = canvas.toDataURL('image/webp', 0.88);
+        if (webpData.startsWith('data:image/webp')) {
+          resolve(webpData);
+        } else {
+          resolve(canvas.toDataURL('image/jpeg', 0.88));
+        }
       } catch {
         resolve(sourceUrl);
       }

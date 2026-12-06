@@ -93,6 +93,12 @@ export interface SiteMeta {
   features?: SiteFeaturesConfig;
   contentModeration?: ContentModerationConfig;
   fcmVapidKey?: string;
+  cloudflare?: {
+    enabled: boolean;
+    siteDomain: string;
+    cdnMediaDomain: string;
+    pagesProjectName: string;
+  };
 }
 
 export interface CommentReply {

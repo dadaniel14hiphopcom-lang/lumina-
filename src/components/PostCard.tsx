@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Heart,
   Link2,
+  Loader2,
   MessageCircle,
   MoreHorizontal,
   Send,
@@ -37,16 +38,42 @@ function AutoPlayFeedVideo({
   src?: string;
   filterCss?: string;
 }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const resolvedSrc = resolvePlayableMediaUrl(src);
   const [muted, setMuted] = useState(true);
+  const [isNear, setIsNear] = useState(false);
+  const [isVisible, setIsVisible] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [retryKey, setRetryKey] = useState(0);
+  const stallRecoveryRef = useRef(0);
 
   useEffect(() => {
     setHasError(false);
     setErrorMessage('');
+    setIsBuffering(false);
+    stallRecoveryRef.current = 0;
+  }, [resolvedSrc]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || typeof IntersectionObserver === 'undefined') {
+      setIsNear(true);
+      return;
+    }
+
+    const proximityObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setIsNear(entry.isIntersecting);
+      },
+      { rootMargin: '420px 0px', threshold: 0 }
+    );
+    proximityObserver.observe(container);
+    return () => proximityObserver.disconnect();
   }, [resolvedSrc]);
 
   useEffect(() => {
@@ -57,7 +84,10 @@ function AutoPlayFeedVideo({
       (entries) => {
         const entry = entries[0];
         if (!entry) return;
-        if (entry.isIntersecting && entry.intersectionRatio >= 0.55) {
+        const active = entry.isIntersecting && entry.intersectionRatio >= 0.55;
+        setIsVisible(active);
+        if (active) {
+          if (el.readyState < 3) setIsBuffering(true);
           el.play().catch(() => {
             if (!el.muted) {
               el.muted = true;
@@ -67,6 +97,7 @@ function AutoPlayFeedVideo({
           });
         } else {
           el.pause();
+          setIsBuffering(false);
         }
       },
       { threshold: [0, 0.55, 0.85] }
@@ -74,7 +105,35 @@ function AutoPlayFeedVideo({
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, [resolvedSrc, hasError, retryKey]);
+  }, [resolvedSrc, hasError, retryKey, isNear]);
+
+  useEffect(() => {
+    if (!isVisible || !isBuffering || hasError) return;
+    const timer = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (!el || el.paused || el.readyState >= 3) return;
+      if (stallRecoveryRef.current < 2) {
+        stallRecoveryRef.current += 1;
+        const resumeAt = el.currentTime || 0;
+        el.load();
+        if (resumeAt > 0.25) {
+          el.addEventListener(
+            'loadedmetadata',
+            () => {
+              try {
+                el.currentTime = resumeAt;
+              } catch {
+                // Ignore seek before ready
+              }
+            },
+            { once: true }
+          );
+        }
+        el.play().catch(() => {});
+      }
+    }, 7500);
+    return () => window.clearTimeout(timer);
+  }, [isVisible, isBuffering, hasError, retryKey]);
 
   if (hasError) {
     return (
@@ -92,6 +151,7 @@ function AutoPlayFeedVideo({
             e.stopPropagation();
             setHasError(false);
             setErrorMessage('');
+            stallRecoveryRef.current = 0;
             setRetryKey((k) => k + 1);
           }}
           className="mt-3 rounded-xl bg-white/15 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-white/25"
@@ -103,16 +163,30 @@ function AutoPlayFeedVideo({
   }
 
   return (
-    <div className="relative h-full w-full">
+    <div ref={containerRef} className="relative h-full w-full bg-zinc-950">
       <video
         key={`${resolvedSrc}_${retryKey}`}
         ref={videoRef}
-        src={resolvedSrc}
+        src={isNear ? resolvedSrc : undefined}
         muted={muted}
         playsInline
         loop
-        preload="auto"
+        preload={isVisible ? 'auto' : isNear ? 'metadata' : 'none'}
+        onWaiting={() => {
+          if (isVisible) setIsBuffering(true);
+        }}
+        onStalled={() => {
+          if (isVisible) setIsBuffering(true);
+        }}
+        onCanPlay={() => setIsBuffering(false)}
+        onPlaying={() => {
+          setIsBuffering(false);
+          stallRecoveryRef.current = 0;
+        }}
+        onPause={() => setIsBuffering(false)}
         onError={() => {
+          if (!isNear) return;
+          setIsBuffering(false);
           setHasError(true);
           diagnoseVideoPlaybackError(resolvedSrc)
             .then((msg) => setErrorMessage(msg))
@@ -127,6 +201,14 @@ function AutoPlayFeedVideo({
         className="h-full w-full cursor-pointer object-cover"
         style={{ filter: filterCss || 'none' }}
       />
+      {isVisible && isBuffering && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
+          <div className="flex items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-xs">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>Carregando...</span>
+          </div>
+        </div>
+      )}
       <button
         type="button"
         onClick={(e) => {

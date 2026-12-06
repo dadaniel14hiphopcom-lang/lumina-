@@ -265,18 +265,29 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     const result = await uploadMediaWithS3(blob, fileName);
     if (!result) return null;
 
+    const savedNote =
+      result.savedPercent && result.savedPercent >= 5
+        ? ` (otimizado -${result.savedPercent}% sem perder qualidade)`
+        : '';
+
     if (result.storageProvider === 'aws-cloudfront' || result.storageProvider === 'aws-s3') {
-      showToast('Vídeo hospedado no Storage S3');
+      showToast(`Vídeo hospedado no Storage S3${savedNote}`);
     } else if (result.storageProvider === 'google-cloud-storage') {
-      showToast('Vídeo hospedado no Google Cloud Storage');
+      showToast(`Vídeo hospedado no Google Cloud Storage${savedNote}`);
+    } else if (result.storageProvider === 'cloudflare-cdn') {
+      showToast(
+        result.fallbackFromS3
+          ? `Supabase S3 indisponível — vídeo distribuído via Cloudflare CDN${savedNote}`
+          : `Vídeo distribuído via Cloudflare CDN${savedNote}`
+      );
     } else if (result.storageProvider === 'shardcloud-cdn') {
       showToast(
         result.fallbackFromS3
-          ? 'Supabase S3 indisponível — vídeo salvo no CDN da ShardCloud'
-          : 'Vídeo salvo no CDN da ShardCloud'
+          ? `Supabase S3 indisponível — vídeo salvo no CDN da ShardCloud${savedNote}`
+          : `Vídeo salvo no CDN da ShardCloud${savedNote}`
       );
     } else if (result.storageProvider === 'server-disk') {
-      showToast('Vídeo enviado para streaming de mídia');
+      showToast(`Vídeo enviado para streaming de mídia${savedNote}`);
     }
     return result.url;
   };
@@ -365,6 +376,12 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         items.length > 1
           ? `${items.length} imagens hospedadas no Storage S3`
           : 'Imagem hospedada no Storage S3'
+      );
+    } else if (items.some((item) => item.storageProvider === 'cloudflare-cdn')) {
+      showToast(
+        items.length > 1
+          ? `${items.length} imagens distribuídas via Cloudflare CDN`
+          : 'Imagem distribuída via Cloudflare CDN'
       );
     } else if (items.some((item) => item.storageProvider === 'shardcloud-cdn')) {
       showToast(
@@ -521,7 +538,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     if (!videoEl || !camStreamRef.current) return;
     const vw = videoEl.videoWidth || 1080;
     const vh = videoEl.videoHeight || 1440;
-    const maxDim = 1440;
+    const maxDim = 1600;
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const width = Math.max(1, Math.round(vw * scale));
     const height = Math.max(1, Math.round(vh * scale));
@@ -532,12 +549,17 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     if (camFacing === 'user') {
       ctx.translate(width, 0);
       ctx.scale(-1, 1);
     }
     ctx.drawImage(videoEl, 0, 0, width, height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const webpUrl = canvas.toDataURL('image/webp', 0.88);
+    const dataUrl = webpUrl.startsWith('data:image/webp')
+      ? webpUrl
+      : canvas.toDataURL('image/jpeg', 0.9);
     setMediaError(null);
 
     if (mode === 'post') {
@@ -577,7 +599,15 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
       return;
     }
     camChunksRef.current = [];
-    const rec = new MediaRecorder(camStreamRef.current);
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(camStreamRef.current, {
+        videoBitsPerSecond: 3_200_000,
+        audioBitsPerSecond: 128_000,
+      });
+    } catch {
+      rec = new MediaRecorder(camStreamRef.current);
+    }
     camRecorderRef.current = rec;
     const startMs = Date.now();
     const limitSec = activeMaxVideoDurationSec;
@@ -717,7 +747,9 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
       const targetRatio = mode === 'story' || mode === 'reel' ? '9:16' : aspectRatio;
       const s3Ready =
         mediaDeliveryStatus?.storageProvider === 'aws-s3' ||
+        mediaDeliveryStatus?.storageProvider === 'cloudflare-cdn' ||
         mediaDeliveryStatus?.storageProvider === 'shardcloud-cdn' ||
+        Boolean(mediaDeliveryStatus?.cloudflareActive) ||
         Boolean(mediaDeliveryStatus?.shardCloudCdn?.enabled) ||
         Boolean(getConfiguredS3ApiBaseUrl());
 

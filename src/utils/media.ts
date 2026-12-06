@@ -89,15 +89,23 @@ export type CloudStorageProvider =
   | 'aws-cloudfront'
   | 'aws-s3'
   | 'google-cloud-storage'
+  | 'cloudflare-cdn'
   | 'shardcloud-cdn'
   | 'server-disk';
 
 export interface MediaStatusInfo {
   uploadAvailable: boolean;
-  storageProvider: 'aws-s3' | 'google-cloud-storage' | 'shardcloud-cdn' | 'server-disk';
+  storageProvider:
+    | 'aws-s3'
+    | 'google-cloud-storage'
+    | 'cloudflare-cdn'
+    | 'shardcloud-cdn'
+    | 'server-disk';
   awsCredentialsConfigured: boolean;
   s3Enabled: boolean;
   cloudFrontActive: boolean;
+  cloudflareActive?: boolean;
+  cloudflareCdnDomain?: string | null;
   region: string;
   bucket: string;
   endpoint?: string | null;
@@ -110,6 +118,8 @@ export interface MediaUploadResult {
   url: string;
   storageProvider: CloudStorageProvider;
   fallbackFromS3?: boolean;
+  sizeBytes?: number;
+  originalSizeBytes?: number;
   fallbackNeeded: false;
 }
 
@@ -420,7 +430,9 @@ async function uploadMediaChunked(
     95,
     preferCdnFallback
       ? 'Salvando no CDN da ShardCloud...'
-      : 'Finalizando e preparando streaming do vídeo...',
+      : contentType.startsWith('video/')
+      ? 'Otimizando vídeo sem perda de qualidade...'
+      : 'Finalizando e preparando envio...',
     blob.size,
     blob.size
   );
@@ -442,6 +454,8 @@ async function uploadMediaChunked(
     url?: string;
     storageProvider?: CloudStorageProvider;
     fallbackFromS3?: boolean;
+    sizeBytes?: number;
+    originalSizeBytes?: number;
     error?: string;
   };
   if (!completeRes.ok || !completeData.ok || !completeData.url) {
@@ -459,6 +473,8 @@ async function uploadMediaChunked(
     completeData.storageProvider === 'aws-s3' ||
       completeData.storageProvider === 'aws-cloudfront'
       ? 'Upload concluído no Storage S3!'
+      : completeData.storageProvider === 'cloudflare-cdn'
+      ? 'Distribuído no CDN da Cloudflare!'
       : completeData.storageProvider === 'shardcloud-cdn'
       ? 'Salvo no CDN da ShardCloud!'
       : 'Upload concluído!',
@@ -469,6 +485,8 @@ async function uploadMediaChunked(
     url: finalUrl,
     storageProvider: completeData.storageProvider || 'shardcloud-cdn',
     fallbackFromS3: Boolean(completeData.fallbackFromS3),
+    sizeBytes: completeData.sizeBytes,
+    originalSizeBytes: completeData.originalSizeBytes,
     fallbackNeeded: false,
   };
 }
@@ -539,6 +557,8 @@ export async function uploadMediaToCloud(
         url?: string;
         storageProvider?: CloudStorageProvider;
         fallbackFromS3?: boolean;
+        sizeBytes?: number;
+        originalSizeBytes?: number;
         error?: string;
       };
     } catch {
@@ -566,6 +586,8 @@ export async function uploadMediaToCloud(
     100,
     data.storageProvider === 'aws-s3' || data.storageProvider === 'aws-cloudfront'
       ? 'Upload concluído no Storage S3!'
+      : data.storageProvider === 'cloudflare-cdn'
+      ? 'Distribuído no CDN da Cloudflare!'
       : data.storageProvider === 'shardcloud-cdn'
       ? 'Salvo no CDN da ShardCloud!'
       : 'Upload concluído!',
@@ -576,8 +598,29 @@ export async function uploadMediaToCloud(
     url: finalUrl,
     storageProvider: data.storageProvider || 'shardcloud-cdn',
     fallbackFromS3: Boolean(data.fallbackFromS3),
+    sizeBytes: data.sizeBytes,
+    originalSizeBytes: data.originalSizeBytes,
     fallbackNeeded: false,
   };
+}
+
+let cachedWebPSupport: boolean | null = null;
+
+export function supportsWebPEncoding(): boolean {
+  if (cachedWebPSupport !== null) return cachedWebPSupport;
+  if (typeof document === 'undefined') {
+    cachedWebPSupport = false;
+    return false;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    cachedWebPSupport = canvas.toDataURL('image/webp').startsWith('data:image/webp');
+  } catch {
+    cachedWebPSupport = false;
+  }
+  return cachedWebPSupport;
 }
 
 function readAsDataUrl(file: Blob): Promise<string> {
@@ -598,9 +641,199 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
+function canvasToBlobAsync(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality: number
+): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((result) => resolve(result), mimeType, quality);
+  });
+}
+
+function hasTransparentAlpha(img: HTMLImageElement): boolean {
+  try {
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 64;
+    probeCanvas.height = 64;
+    const ctx = probeCanvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.drawImage(img, 0, 0, 64, 64);
+    const data = ctx.getImageData(0, 0, 64, 64).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 252) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function replaceFileExtForMime(fileName: string | undefined, mimeType: string): string | undefined {
+  if (!fileName) return undefined;
+  const ext =
+    mimeType === 'image/webp'
+      ? 'webp'
+      : mimeType === 'image/png'
+      ? 'png'
+      : mimeType === 'image/jpeg'
+      ? 'jpg'
+      : '';
+  if (!ext) return fileName;
+  const base = fileName.replace(/\.[^.]+$/, '');
+  return `${base}.${ext}`;
+}
+
+export interface OptimizedImageResult {
+  blob: Blob;
+  contentType: string;
+  fileName?: string;
+  compressed: boolean;
+  originalBytes: number;
+  finalBytes: number;
+}
+
+/**
+ * Compresses photos/images on the client before upload without perceptible quality loss:
+ * uses high-efficiency WebP (0.88) or JPEG (0.90) with a crisp 1920px Full-HD ceiling
+ * and never keeps a re-encoded output unless it actually reduces file size.
+ */
+export async function optimizeImageBlob(
+  blob: Blob,
+  fileName?: string,
+  options?: {
+    maxDimension?: number;
+    quality?: number;
+  }
+): Promise<OptimizedImageResult> {
+  const inputMime = inferMediaMimeType(blob, fileName);
+  const originalBytes = blob.size;
+  if (!inputMime.startsWith('image/') || inputMime === 'image/gif') {
+    return {
+      blob,
+      contentType: inputMime,
+      fileName,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+    };
+  }
+
+  const maxDimension = options?.maxDimension ?? 1920;
+  const webpOk = supportsWebPEncoding();
+  const targetQuality = options?.quality ?? (webpOk ? 0.88 : 0.9);
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await loadImageElement(objectUrl);
+    const naturalW = img.naturalWidth || img.width;
+    const naturalH = img.naturalHeight || img.height;
+    if (!naturalW || !naturalH) {
+      return {
+        blob,
+        contentType: inputMime,
+        fileName,
+        compressed: false,
+        originalBytes,
+        finalBytes: originalBytes,
+      };
+    }
+
+    const scale = Math.min(1, maxDimension / Math.max(naturalW, naturalH));
+    const wasDownscaled = scale < 0.999;
+
+    // Skip already compact images that do not exceed maxDimension
+    if (!wasDownscaled && originalBytes <= 95_000) {
+      return {
+        blob,
+        contentType: inputMime,
+        fileName,
+        compressed: false,
+        originalBytes,
+        finalBytes: originalBytes,
+      };
+    }
+
+    const outW = Math.max(1, Math.round(naturalW * scale));
+    const outH = Math.max(1, Math.round(naturalH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return {
+        blob,
+        contentType: inputMime,
+        fileName,
+        compressed: false,
+        originalBytes,
+        finalBytes: originalBytes,
+      };
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, outW, outH);
+
+    const hasAlpha =
+      (inputMime === 'image/png' || inputMime === 'image/webp') && hasTransparentAlpha(img);
+    const targetMime = webpOk
+      ? 'image/webp'
+      : hasAlpha
+      ? 'image/png'
+      : 'image/jpeg';
+
+    const candidate = await canvasToBlobAsync(canvas, targetMime, targetQuality);
+    if (!candidate || candidate.size === 0) {
+      return {
+        blob,
+        contentType: inputMime,
+        fileName,
+        compressed: false,
+        originalBytes,
+        finalBytes: originalBytes,
+      };
+    }
+
+    // Never inflate the file; require at least 4% savings unless oversized dimensions were shrunk
+    const meaningfulSaving = candidate.size < originalBytes * 0.96;
+    if (candidate.size <= originalBytes && (meaningfulSaving || wasDownscaled)) {
+      return {
+        blob: candidate,
+        contentType: targetMime,
+        fileName: replaceFileExtForMime(fileName, targetMime),
+        compressed: candidate.size < originalBytes,
+        originalBytes,
+        finalBytes: candidate.size,
+      };
+    }
+
+    return {
+      blob,
+      contentType: inputMime,
+      fileName,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+    };
+  } catch {
+    return {
+      blob,
+      contentType: inputMime,
+      fileName,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 /**
  * Resizes and compresses image files so avatars, covers, stories, and feed photos
- * sync reliably across devices via Firestore and fit cleanly within document limits.
+ * sync reliably across devices via Firestore and fit cleanly within document limits
+ * without noticeable visual quality loss.
  */
 export async function compressImageFile(
   file: File,
@@ -611,23 +844,24 @@ export async function compressImageFile(
     maxChars?: number;
   }
 ): Promise<string> {
-  const maxWidth = options?.maxWidth ?? 1280;
-  const maxHeight = options?.maxHeight ?? 1280;
-  const initialQuality = options?.quality ?? 0.82;
+  const maxWidth = options?.maxWidth ?? 1600;
+  const maxHeight = options?.maxHeight ?? 1600;
+  const initialQuality = options?.quality ?? 0.88;
   const maxChars = options?.maxChars ?? 360_000;
+  const encodeMime = supportsWebPEncoding() ? 'image/webp' : 'image/jpeg';
 
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await loadImageElement(objectUrl);
-    let targetWidth = img.naturalWidth || img.width || maxWidth;
-    let targetHeight = img.naturalHeight || img.height || maxHeight;
+    const targetWidthRaw = img.naturalWidth || img.width || maxWidth;
+    const targetHeightRaw = img.naturalHeight || img.height || maxHeight;
 
-    const widthRatio = maxWidth / targetWidth;
-    const heightRatio = maxHeight / targetHeight;
+    const widthRatio = maxWidth / targetWidthRaw;
+    const heightRatio = maxHeight / targetHeightRaw;
     const scale = Math.min(1, widthRatio, heightRatio);
 
-    targetWidth = Math.max(1, Math.round(targetWidth * scale));
-    targetHeight = Math.max(1, Math.round(targetHeight * scale));
+    const targetWidth = Math.max(1, Math.round(targetWidthRaw * scale));
+    const targetHeight = Math.max(1, Math.round(targetHeightRaw * scale));
 
     const canvas = document.createElement('canvas');
     canvas.width = targetWidth;
@@ -637,25 +871,29 @@ export async function compressImageFile(
       return await readAsDataUrl(file);
     }
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
 
     let quality = initialQuality;
-    let output = canvas.toDataURL('image/jpeg', quality);
-    while (output.length > maxChars && quality > 0.42) {
-      quality = Math.max(0.4, quality - 0.12);
-      output = canvas.toDataURL('image/jpeg', quality);
+    let output = canvas.toDataURL(encodeMime, quality);
+    while (output.length > maxChars && quality > 0.56) {
+      quality = Math.max(0.54, quality - 0.08);
+      output = canvas.toDataURL(encodeMime, quality);
     }
 
-    // If still larger than maxChars, shrink dimensions further
+    // If still larger than maxChars, shrink dimensions smoothly rather than crushing quality
     if (output.length > maxChars) {
-      const shrink = Math.sqrt(maxChars / output.length) * 0.9;
+      const shrink = Math.sqrt(maxChars / output.length) * 0.92;
       const smallCanvas = document.createElement('canvas');
-      smallCanvas.width = Math.max(120, Math.round(targetWidth * shrink));
-      smallCanvas.height = Math.max(120, Math.round(targetHeight * shrink));
+      smallCanvas.width = Math.max(240, Math.round(targetWidth * shrink));
+      smallCanvas.height = Math.max(240, Math.round(targetHeight * shrink));
       const smallCtx = smallCanvas.getContext('2d');
       if (smallCtx) {
+        smallCtx.imageSmoothingEnabled = true;
+        smallCtx.imageSmoothingQuality = 'high';
         smallCtx.drawImage(canvas, 0, 0, smallCanvas.width, smallCanvas.height);
-        output = smallCanvas.toDataURL('image/jpeg', 0.72);
+        output = smallCanvas.toDataURL(encodeMime, 0.8);
       }
     }
 
