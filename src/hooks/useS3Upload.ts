@@ -71,11 +71,7 @@ class S3DirectCorsError extends Error {
 }
 
 function getCorsBlockedMessage(): string {
-  const originHint =
-    typeof window !== 'undefined' && window.location?.origin
-      ? ` a partir de ${window.location.origin}`
-      : '';
-  return `Falha de conexão/CORS ao enviar diretamente para o Amazon S3${originHint}. Verifique a regra CORS do bucket (Permissões > CORS).`;
+  return 'Não foi possível concluir o envio direto. Tentando rota alternativa...';
 }
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
@@ -241,7 +237,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         }
 
         setProgress(4);
-        setStage('Solicitando URL assinada na API...');
+        setStage('Preparando envio...');
 
         let presignRes: Response | null = null;
         try {
@@ -286,12 +282,12 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             setProgress(10);
             setStage(
               contentType.startsWith('video/')
-                ? 'Enviando vídeo para compressão de alta qualidade e Storage S3...'
-                : 'Enviando via servidor seguro para o Storage S3...'
+                ? 'Otimizando e enviando vídeo...'
+                : 'Enviando mídia...'
             );
           } else {
             setProgress(8);
-            setStage('Enviando arquivo diretamente para o Storage S3...');
+            setStage('Enviando arquivo...');
 
             const putHeaders: Record<string, string> = {
               'Content-Type': contentType,
@@ -315,7 +311,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
                   setLoadedBytes(loaded);
                   setTotalBytes(effectiveTotal);
                   setProgress(pct);
-                  setStage('Enviando arquivo para o bucket S3...');
+                  setStage('Enviando arquivo...');
                 },
               });
 
@@ -344,13 +340,13 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
                 setProgress(100);
                 setLoadedBytes(payloadBlob.size);
                 setTotalBytes(payloadBlob.size);
-                setStage('Upload concluído no Storage S3!');
+                setStage('Envio concluído!');
                 setLastResult(result);
                 return result;
               }
 
               s3RejectedHttp = true;
-              s3FailureMessage = `Storage S3 recusou o envio (HTTP ${putRes.status}).`;
+              s3FailureMessage = `Não foi possível enviar o arquivo (código ${putRes.status}).`;
             } catch (putErr) {
               if (putErr instanceof DOMException && putErr.name === 'AbortError') {
                 throw putErr;
@@ -363,23 +359,19 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
               s3FailureMessage =
                 putErr instanceof Error
                   ? putErr.message
-                  : 'Falha ao enviar diretamente para o Storage S3.';
+                  : 'Falha ao enviar o arquivo.';
             }
 
             if (!fallbackToChunkedServer) {
               throw new Error(
                 s3FailureMessage ||
-                  'Falha ao enviar para o Storage S3 e o fallback para o servidor está desativado.'
+                  'Não foi possível concluir o envio da mídia.'
               );
             }
 
             setProgress(12);
             setLoadedBytes(0);
-            setStage(
-              browserCorsBlocked
-                ? 'CORS do bucket bloqueou envio direto — enviando via servidor para o S3...'
-                : 'Storage S3 indisponível — usando CDN da ShardCloud...'
-            );
+            setStage('Continuando envio...');
           }
         }
 
@@ -436,16 +428,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
             setProgress(100);
             setLoadedBytes(payloadBlob.size);
             setTotalBytes(payloadBlob.size);
-            setStage(
-              cloudRes.storageProvider === 'aws-s3' ||
-                cloudRes.storageProvider === 'aws-cloudfront'
-                ? 'Upload concluído no Storage S3!'
-                : cloudRes.storageProvider === 'cloudflare-cdn'
-                ? 'Distribuído no CDN da Cloudflare!'
-                : cloudRes.storageProvider === 'shardcloud-cdn'
-                ? 'Salvo no CDN da ShardCloud!'
-                : 'Upload concluído!'
-            );
+            setStage('Envio concluído!');
             setLastResult(result);
             return result;
           }
@@ -454,7 +437,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         // 3. Static-only fallback for small media if enabled by caller
         if (fallbackToInlineMaxBytes > 0 && payloadBlob.size <= fallbackToInlineMaxBytes) {
           setProgress(85);
-          setStage('Processando mídia localmente...');
+          setStage('Processando mídia...');
           const dataUrl = await readBlobAsDataUrl(payloadBlob);
           const savedPercent =
             originalInputBytes > payloadBlob.size && originalInputBytes > 0
@@ -475,10 +458,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
           return result;
         }
 
-        const serverHint = baseUrl
-          ? `Não foi possível enviar o arquivo via servidor em ${baseUrl}/api/media/upload. Verifique se o servidor Node está acessível e configurado.`
-          : 'Este endereço estático não possui servidor Node (/api) para receber arquivos acima de 3,5 MB. Conecte a URL do servidor Node no Painel Admin.';
-        throw new Error(s3FailureMessage ? `${s3FailureMessage} ${serverHint}` : serverHint);
+        throw new Error('Não foi possível concluir o envio da mídia. Tente novamente em instantes.');
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setError(null);
@@ -487,7 +467,7 @@ export function useS3Upload(options?: UseS3UploadOptions): UseS3UploadReturn {
         const msg =
           err instanceof Error
             ? err.message
-            : 'Não foi possível concluir o envio do arquivo para o S3.';
+            : 'Não foi possível concluir o envio do arquivo.';
         setError(msg);
         onErrorRef.current?.(msg);
         return null;

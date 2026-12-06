@@ -80,26 +80,6 @@ function getEnvS3ApiUrl(): string {
   return '';
 }
 
-function formatEndpointLabel(url: string): string {
-  if (!url) return 'Origem atual (/api/media/presign-upload)';
-  try {
-    const parsed = new URL(url);
-    return parsed.host + (parsed.pathname !== '/' ? parsed.pathname : '');
-  } catch {
-    return url;
-  }
-}
-
-function getProviderLabel(provider?: S3StorageProvider): string {
-  if (provider === 'aws-cloudfront') return 'Amazon S3 + CloudFront';
-  if (provider === 'aws-s3') return 'Storage S3';
-  if (provider === 'google-cloud-storage') return 'Google Cloud Storage';
-  if (provider === 'cloudflare-cdn') return 'Cloudflare CDN';
-  if (provider === 'shardcloud-cdn') return 'CDN ShardCloud';
-  if (provider === 'server-disk') return 'CDN Hospedagem';
-  return 'Prévia local';
-}
-
 export function S3ImageUploadField({
   apiBaseUrl,
   multiple = true,
@@ -107,7 +87,7 @@ export function S3ImageUploadField({
   maxImageSizeMB = 15,
   disabled = false,
   mediaDeliveryStatus,
-  title = 'Envie imagens diretamente para o Amazon S3',
+  title = 'Envie fotos do seu dispositivo',
   subtitle,
   buttonLabel = 'Selecionar imagens',
   onImagesUploaded,
@@ -196,7 +176,7 @@ export function S3ImageUploadField({
               ...item,
               status: 'uploading',
               progress: 4,
-              stage: 'Solicitando URL pré-assinada do S3...',
+              stage: 'Preparando envio da imagem...',
               error: undefined,
             }
           : item
@@ -238,7 +218,7 @@ export function S3ImageUploadField({
                 progress: 100,
                 loadedBytes: finalSize,
                 totalBytes: finalSize,
-                stage: `Enviado (${getProviderLabel(uploadResult.storageProvider)})`,
+                stage: 'Imagem pronta',
                 result: uploadedRecord,
               }
             : item
@@ -247,7 +227,7 @@ export function S3ImageUploadField({
     } else {
       const failureMessage =
         lastUploadErrorRef.current ||
-        'Não foi possível enviar a imagem para o Amazon S3. Verifique a conexão e tente novamente.';
+        'Não foi possível enviar a imagem. Verifique sua conexão e tente novamente.';
       setQueue((prev) =>
         prev.map((item) =>
           item.id === nextItem.id
@@ -315,7 +295,7 @@ export function S3ImageUploadField({
         previewUrl: URL.createObjectURL(file),
         status: 'queued',
         progress: 0,
-        stage: 'Na fila para envio ao S3...',
+        stage: 'Aguardando envio...',
         loadedBytes: 0,
         totalBytes: file.size,
       });
@@ -368,7 +348,7 @@ export function S3ImageUploadField({
               ...item,
               status: 'queued',
               progress: 0,
-              stage: 'Reenviando para o Amazon S3...',
+              stage: 'Reenviando imagem...',
               error: undefined,
             }
           : item
@@ -436,20 +416,6 @@ export function S3ImageUploadField({
               : `Arraste e solte ou escolha uma imagem (JPG, PNG, WebP até ${maxImageSizeMB} MB)`)}
         </p>
 
-        <p className="mt-2 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-          Armazenamento:{' '}
-          <span className="font-mono text-zinc-700 dark:text-zinc-300">
-            {formatEndpointLabel(resolvedApiBaseUrl)}
-          </span>
-          {mediaDeliveryStatus?.storageProvider === 'aws-s3' && mediaDeliveryStatus.bucket
-            ? ` · ${mediaDeliveryStatus.bucket}`
-            : ''}
-          {mediaDeliveryStatus?.shardCloudCdn?.enabled &&
-          mediaDeliveryStatus?.shardCloudCdn?.fallbackOnS3Failure
-            ? ` · Fallback CDN ShardCloud (${mediaDeliveryStatus.shardCloudCdn.maxStorageGB} GB)`
-            : ''}
-        </p>
-
         <input
           id={inputId}
           ref={inputRef}
@@ -503,7 +469,7 @@ export function S3ImageUploadField({
         <div className="rounded-2xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
           <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-2.5 dark:border-zinc-800">
             <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              Fila de envio para Amazon S3 ({uploadedItems.length}/{queue.length})
+              Imagens selecionadas ({uploadedItems.length}/{queue.length})
             </span>
             {onContinue && uploadedItems.length > 0 && (
               <button
@@ -578,11 +544,10 @@ export function S3ImageUploadField({
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">
-                          {getProviderLabel(item.result?.storageProvider)}
+                          Pronta
                           {item.result?.savedPercent && item.result.savedPercent >= 5
                             ? ` · Otimizada (-${item.result.savedPercent}%)`
                             : ''}
-                          {item.result?.key ? ` · ${item.result.key}` : ''}
                         </span>
                       </div>
                     ) : item.status === 'error' ? (

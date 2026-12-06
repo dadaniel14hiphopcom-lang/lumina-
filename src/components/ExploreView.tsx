@@ -15,6 +15,7 @@ import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { PostCategory } from '../types';
 import { isVideoAsset } from '../utils/media';
 import { shouldCoverPost } from '../utils/contentModeration';
+import { ALL_POST_CATEGORIES } from '../utils/recommendations';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
@@ -23,15 +24,7 @@ import { ProfileHoverCard } from './ProfileHoverCard';
 import { SensitiveContentCover } from './SensitiveContentCover';
 import { VideoGridThumbnail } from './VideoGridThumbnail';
 
-const FILTER_TABS: ('Tudo' | PostCategory)[] = [
-  'Tudo',
-  'Fotografia',
-  'Arquitetura',
-  'Gastronomia',
-  'Viagem',
-  'Design',
-  'Arte',
-];
+const FILTER_TABS: ('Tudo' | PostCategory)[] = ['Tudo', ...ALL_POST_CATEGORIES];
 
 export function ExploreView() {
   const {

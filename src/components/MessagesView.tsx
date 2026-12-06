@@ -408,7 +408,7 @@ export function MessagesView() {
         return res.url;
       }
       showToast(
-        'Para enviar arquivos grandes entre dispositivos, ative o servidor Node/Amazon S3 no Painel ADM.'
+        'Não foi possível concluir o envio deste arquivo no momento. Tente novamente em instantes.'
       );
       return null;
     } catch (err) {

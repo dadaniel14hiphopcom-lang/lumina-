@@ -1039,7 +1039,20 @@ interface SocialContextValue {
   }) => void;
   updateProfile: (
     updates: Partial<
-      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'birthDate' | 'avatarUrl' | 'coverUrl' | 'email'>
+      Pick<
+        UserProfile,
+        | 'displayName'
+        | 'username'
+        | 'bio'
+        | 'website'
+        | 'birthDate'
+        | 'location'
+        | 'latitude'
+        | 'longitude'
+        | 'avatarUrl'
+        | 'coverUrl'
+        | 'email'
+      >
     >
   ) => void;
 
@@ -1073,6 +1086,8 @@ interface SocialContextValue {
     textStyle?: TextPostStyle;
     caption: string;
     location?: string;
+    latitude?: number;
+    longitude?: number;
     category: PostCategory;
     aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
     isReel?: boolean;
@@ -5922,7 +5937,20 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
 
   const updateProfile = (
     updates: Partial<
-      Pick<UserProfile, 'displayName' | 'username' | 'bio' | 'website' | 'birthDate' | 'avatarUrl' | 'coverUrl' | 'email'>
+      Pick<
+        UserProfile,
+        | 'displayName'
+        | 'username'
+        | 'bio'
+        | 'website'
+        | 'birthDate'
+        | 'location'
+        | 'latitude'
+        | 'longitude'
+        | 'avatarUrl'
+        | 'coverUrl'
+        | 'email'
+      >
     >
   ) => {
     if (!requireAuthForAction()) return;
@@ -6621,6 +6649,8 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     textStyle?: TextPostStyle;
     caption: string;
     location?: string;
+    latitude?: number;
+    longitude?: number;
     category: PostCategory;
     aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
     isReel?: boolean;
@@ -6678,6 +6708,14 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
       })),
       caption: payload.caption.trim(),
       location: payload.location?.trim() || undefined,
+      latitude:
+        typeof payload.latitude === 'number' && Number.isFinite(payload.latitude)
+          ? payload.latitude
+          : undefined,
+      longitude:
+        typeof payload.longitude === 'number' && Number.isFinite(payload.longitude)
+          ? payload.longitude
+          : undefined,
       category: payload.category,
       aspectRatio: isTextPost ? '1:1' : payload.aspectRatio,
       isReel: isTextPost ? false : payload.isReel,

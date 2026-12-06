@@ -13,7 +13,11 @@ export type PostCategory =
   | 'Gastronomia'
   | 'Viagem'
   | 'Design'
-  | 'Arte';
+  | 'Arte'
+  | 'Esporte'
+  | 'Música'
+  | 'Tecnologia'
+  | 'Entretenimento';
 
 export interface UserProfile {
   id: string;
@@ -26,6 +30,9 @@ export interface UserProfile {
   email?: string;
   website?: string;
   birthDate?: string;
+  location?: string;
+  latitude?: number;
+  longitude?: number;
   verified?: boolean;
   isOnline?: boolean;
   lastActiveAtMs?: number;
@@ -156,6 +163,8 @@ export interface Post {
   textStyle?: TextPostStyle;
   caption: string;
   location?: string;
+  latitude?: number;
+  longitude?: number;
   category: PostCategory;
   aspectRatio: '1:1' | '4:5' | '16:9' | '9:16';
   isReel?: boolean;

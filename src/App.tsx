@@ -21,6 +21,7 @@ import { ShareSheetModal } from './components/ShareSheetModal';
 import { StoryBar } from './components/StoryBar';
 import { StoryViewer } from './components/StoryViewer';
 import { SocialProvider, useSocial } from './context/SocialContext';
+import { rankPostsForUser } from './utils/recommendations';
 
 function FeedStage({
   onAddStory,
@@ -32,29 +33,38 @@ function FeedStage({
   const { posts, currentUser, users, isAuthenticated, siteMeta } = useSocial();
   const [feedFilter, setFeedFilter] = useState<'all' | 'following'>('all');
 
-  const visiblePosts = useMemo(() => {
-    const filtered =
-      feedFilter === 'all'
-        ? posts
-        : posts.filter(
-            (p) =>
-              p.authorId === currentUser.id ||
-              currentUser.following.includes(p.authorId)
-          );
-    const boostedIds = new Set<string>();
-    for (const u of users) {
-      if (!u.boosted) continue;
-      boostedIds.add(u.id);
-      if (u.uid) boostedIds.add(u.uid);
+  const { visiblePosts, topInterests } = useMemo(() => {
+    if (feedFilter === 'following') {
+      const myIds = new Set([currentUser.id, currentUser.uid || ''].filter(Boolean));
+      const followingSet = new Set(currentUser.following);
+      const filtered = posts.filter(
+        (p) =>
+          myIds.has(p.authorId) ||
+          followingSet.has(p.authorId) ||
+          (p.authorUid ? followingSet.has(p.authorUid) : false)
+      );
+      const boostedIds = new Set<string>();
+      for (const u of users) {
+        if (!u.boosted) continue;
+        boostedIds.add(u.id);
+        if (u.uid) boostedIds.add(u.uid);
+      }
+      const sorted = [...filtered].sort((a, b) => {
+        const aBoost =
+          boostedIds.has(a.authorId) || (a.authorUid && boostedIds.has(a.authorUid)) ? 1 : 0;
+        const bBoost =
+          boostedIds.has(b.authorId) || (b.authorUid && boostedIds.has(b.authorUid)) ? 1 : 0;
+        if (aBoost !== bBoost) return bBoost - aBoost;
+        return b.createdAt - a.createdAt;
+      });
+      return { visiblePosts: sorted, topInterests: [] as string[] };
     }
-    return [...filtered].sort((a, b) => {
-      const aBoost =
-        boostedIds.has(a.authorId) || (a.authorUid && boostedIds.has(a.authorUid)) ? 1 : 0;
-      const bBoost =
-        boostedIds.has(b.authorId) || (b.authorUid && boostedIds.has(b.authorUid)) ? 1 : 0;
-      if (aBoost !== bBoost) return bBoost - aBoost;
-      return b.createdAt - a.createdAt;
-    });
+
+    const { rankedPosts, profile } = rankPostsForUser(posts, posts, currentUser, users);
+    return {
+      visiblePosts: rankedPosts,
+      topInterests: profile.totalSignals > 0 ? profile.topTopicLabels : [],
+    };
   }, [posts, feedFilter, currentUser, users]);
 
   return (
@@ -83,35 +93,42 @@ function FeedStage({
         {isAuthenticated && <BirthdayRemindersCard variant="feed" />}
 
         {/* Subtle Feed Scope Switch */}
-        <div className="flex items-center justify-between px-3 sm:px-0">
-          <div className="inline-flex items-center gap-1 rounded-lg bg-zinc-100 p-1 dark:bg-zinc-900">
-            <button
-              type="button"
-              onClick={() => setFeedFilter('all')}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                feedFilter === 'all'
-                  ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
-                  : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
-              }`}
-            >
-              Para você
-            </button>
-            <button
-              type="button"
-              onClick={() => setFeedFilter('following')}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                feedFilter === 'following'
-                  ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
-                  : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
-              }`}
-            >
-              Seguindo
-            </button>
+        <div className="space-y-1.5 px-3 sm:px-0">
+          <div className="flex items-center justify-between">
+            <div className="inline-flex items-center gap-1 rounded-lg bg-zinc-100 p-1 dark:bg-zinc-900">
+              <button
+                type="button"
+                onClick={() => setFeedFilter('all')}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  feedFilter === 'all'
+                    ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
+                }`}
+              >
+                Para você
+              </button>
+              <button
+                type="button"
+                onClick={() => setFeedFilter('following')}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  feedFilter === 'following'
+                    ? 'bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white'
+                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400'
+                }`}
+              >
+                Seguindo
+              </button>
+            </div>
+            <span className="text-xs text-zinc-500 tabular-nums dark:text-zinc-400">
+              {visiblePosts.length}{' '}
+              {visiblePosts.length === 1 ? 'publicação' : 'publicações'}
+            </span>
           </div>
-          <span className="text-xs text-zinc-500 tabular-nums dark:text-zinc-400">
-            {visiblePosts.length}{' '}
-            {visiblePosts.length === 1 ? 'publicação' : 'publicações'}
-          </span>
+          {feedFilter === 'all' && topInterests.length > 0 && (
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              Recomendado com base no que você curte: {topInterests.join(', ')}
+            </p>
+          )}
         </div>
 
         {/* Feed Posts */}
@@ -228,11 +245,14 @@ function LuminaShell() {
   }
 
   const isMessagesView = activeNav === 'messages';
+  const isReelsView = activeNav === 'reels';
 
   return (
     <div
       className={`bg-zinc-50/40 text-zinc-950 dark:bg-[#050505] dark:text-zinc-100 lg:pl-20 xl:pl-64 ${
-        isMessagesView
+        isReelsView
+          ? 'h-[100dvh] overflow-hidden pb-0'
+          : isMessagesView
           ? 'flex h-[100dvh] flex-col overflow-hidden pb-14 lg:block lg:h-auto lg:min-h-screen lg:overflow-visible lg:pb-0'
           : 'min-h-screen pb-16 lg:pb-0'
       }`}
@@ -337,7 +357,15 @@ function LuminaShell() {
         </div>
       )}
 
-      <main className={isMessagesView ? 'min-h-0 flex-1 overflow-hidden lg:min-h-screen lg:overflow-visible' : 'min-h-screen'}>
+      <main
+        className={
+          isReelsView
+            ? 'h-[100dvh] overflow-hidden'
+            : isMessagesView
+            ? 'min-h-0 flex-1 overflow-hidden lg:min-h-screen lg:overflow-visible'
+            : 'min-h-screen'
+        }
+      >
         {activeNav === 'feed' && (
           <FeedStage
             onAddStory={() => openCreateWithMode('story')}

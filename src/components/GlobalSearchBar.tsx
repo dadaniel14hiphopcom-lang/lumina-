@@ -16,6 +16,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { Post, PostCategory, UserProfile } from '../types';
 import { isVideoAsset } from '../utils/media';
+import { ALL_POST_CATEGORIES } from '../utils/recommendations';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
 import { MediaImage } from './MediaImage';
@@ -42,14 +43,7 @@ type SelectableAction =
   | { type: 'topic'; label: string }
   | { type: 'post'; post: Post };
 
-const POST_CATEGORIES: PostCategory[] = [
-  'Fotografia',
-  'Arquitetura',
-  'Gastronomia',
-  'Viagem',
-  'Design',
-  'Arte',
-];
+const POST_CATEGORIES: PostCategory[] = ALL_POST_CATEGORIES;
 
 const HASHTAG_REGEX = /#([a-zA-ZÀ-ÿ0-9_]{2,40})/g;
 

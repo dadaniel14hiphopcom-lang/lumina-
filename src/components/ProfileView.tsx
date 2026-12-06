@@ -14,9 +14,11 @@ import {
   KeyRound,
   Layers,
   Link as LinkIcon,
+  Loader2,
   Lock,
   LogIn,
   LogOut,
+  MapPin,
   MessageCircle,
   Moon,
   RefreshCw,
@@ -29,9 +31,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isUserEffectivelyOnline, useSocial } from '../context/SocialContext';
 import { ADMIN_EMAIL } from '../lib/firebase';
+import { subscribeNeedRefresh, triggerPWAAppUpdate } from '../lib/pwaUpdate';
 import { lookupCachedProfileInstant } from '../lib/userProfileCache';
 import { ASSETS, STUDIO_SAMPLE_IMAGES } from '../data/seed';
 import {
@@ -44,8 +47,8 @@ import {
 import {
   compressImageFile,
   isVideoAsset,
-  resolvePlayableMediaUrl,
 } from '../utils/media';
+import { saveStoredViewerGeo } from '../utils/recommendations';
 import { getTextPostTheme } from '../utils/storyTemplates';
 import { formatCompactCount } from '../utils/time';
 import { AvatarRing } from './AvatarRing';
@@ -156,9 +159,30 @@ export function ProfileView() {
   const [editHandle, setEditHandle] = useState(targetUser.username);
   const [editBio, setEditBio] = useState(targetUser.bio);
   const [editWebsite, setEditWebsite] = useState(targetUser.website || '');
+  const [editLocation, setEditLocation] = useState(targetUser.location || '');
+  const [editLatitude, setEditLatitude] = useState<number | undefined>(targetUser.latitude);
+  const [editLongitude, setEditLongitude] = useState<number | undefined>(targetUser.longitude);
+  const [locatingGps, setLocatingGps] = useState(false);
   const [editBirthDate, setEditBirthDate] = useState(targetUser.birthDate || '');
   const [editAvatar, setEditAvatar] = useState(targetUser.avatarUrl);
   const [editCover, setEditCover] = useState(targetUser.coverUrl || ASSETS.postArchitecture);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false);
+
+  useEffect(() => {
+    return subscribeNeedRefresh(setPwaUpdateAvailable);
+  }, []);
+
+  const handleUpdateApp = async () => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    showToast('Atualizando aplicativo e limpando cache...');
+    try {
+      await triggerPWAAppUpdate();
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
 
   const [serverHasPassword, setServerHasPassword] = useState(false);
   const [currentPass, setCurrentPass] = useState('');
@@ -226,6 +250,9 @@ export function ProfileView() {
     setEditHandle(targetUser.username);
     setEditBio(targetUser.bio);
     setEditWebsite(targetUser.website || '');
+    setEditLocation(targetUser.location || '');
+    setEditLatitude(targetUser.latitude);
+    setEditLongitude(targetUser.longitude);
     setEditBirthDate(targetUser.birthDate || '');
     setEditAvatar(targetUser.avatarUrl);
     setEditCover(targetUser.coverUrl || ASSETS.postArchitecture);
@@ -250,6 +277,67 @@ export function ProfileView() {
       .catch(() => setServerHasPassword(false));
   };
 
+  const handleDetectLocation = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      showToast('Seu navegador não suporta detecção de localização.');
+      return;
+    }
+    setLocatingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        setEditLatitude(latitude);
+        setEditLongitude(longitude);
+        let resolvedCity = editLocation.trim();
+        try {
+          const res = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+              latitude
+            )}&lon=${encodeURIComponent(longitude)}&accept-language=pt-BR`
+          );
+          if (res.ok) {
+            const data = (await res.json()) as {
+              address?: {
+                city?: string;
+                town?: string;
+                village?: string;
+                municipality?: string;
+                state?: string;
+              };
+            };
+            const city =
+              data.address?.city ||
+              data.address?.town ||
+              data.address?.village ||
+              data.address?.municipality;
+            const state = data.address?.state;
+            if (city && state) resolvedCity = `${city}, ${state}`;
+            else if (city) resolvedCity = city;
+          }
+        } catch {
+          // Ignore reverse geocoding failure
+        }
+        if (!resolvedCity) {
+          resolvedCity = 'Localização atual';
+        }
+        setEditLocation(resolvedCity);
+        saveStoredViewerGeo({
+          latitude,
+          longitude,
+          cityLabel: resolvedCity,
+          updatedAt: Date.now(),
+        });
+        setLocatingGps(false);
+        showToast('Localização atualizada.');
+      },
+      () => {
+        setLocatingGps(false);
+        showToast('Não foi possível acessar a localização do dispositivo.');
+      },
+      { enableHighAccuracy: false, timeout: 8000 }
+    );
+  };
+
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedBirth = editBirthDate.trim();
@@ -257,11 +345,23 @@ export function ProfileView() {
       showToast('Informe uma data de aniversário válida.');
       return;
     }
+    const cleanLocation = editLocation.trim() || undefined;
+    if (typeof editLatitude === 'number' && typeof editLongitude === 'number') {
+      saveStoredViewerGeo({
+        latitude: editLatitude,
+        longitude: editLongitude,
+        cityLabel: cleanLocation,
+        updatedAt: Date.now(),
+      });
+    }
     updateProfile({
       displayName: editName.trim() || targetUser.displayName,
       username: editHandle.toLowerCase().replace(/[^a-z0-9._]/g, '') || targetUser.username,
       bio: editBio.trim(),
       website: editWebsite.trim() || undefined,
+      location: cleanLocation,
+      latitude: editLatitude,
+      longitude: editLongitude,
       birthDate: trimmedBirth ? sanitizeBirthDate(trimmedBirth) : undefined,
       avatarUrl: editAvatar,
       coverUrl: editCover,
@@ -455,8 +555,8 @@ export function ProfileView() {
 
       {/* Profile Header overlapping Cover */}
       <header className="relative z-10 -mt-11 flex flex-col gap-5 border-b border-zinc-200 px-2 pb-8 dark:border-zinc-800 sm:-mt-14 sm:flex-row sm:items-end sm:gap-8 sm:px-5">
-        <div className="flex items-end gap-5 sm:block">
-          <div className="inline-block rounded-full bg-white p-1 ring-2 ring-white dark:bg-[#050505] dark:ring-[#050505]">
+        <div className="flex items-end gap-3 sm:block">
+          <div className="inline-block shrink-0 rounded-full bg-white p-1 ring-2 ring-white dark:bg-[#050505] dark:ring-[#050505]">
             <AvatarRing
               src={targetUser.avatarUrl}
               alt={targetUser.username}
@@ -471,32 +571,38 @@ export function ProfileView() {
           </div>
 
           {/* Mobile compact metrics next to avatar */}
-          <div className="grid flex-1 grid-cols-3 gap-2 pb-2 text-center sm:hidden">
-            <div>
+          <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 pb-2 text-center sm:hidden">
+            <div className="min-w-0">
               <p className="text-base font-bold text-zinc-950 tabular-nums dark:text-white">
                 {userPosts.length}
               </p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">publicações</p>
+              <p className="truncate text-[10.5px] leading-tight text-zinc-500 dark:text-zinc-400">
+                publicações
+              </p>
             </div>
             <button
               type="button"
               onClick={() => setListModal('followers')}
-              className="text-center"
+              className="min-w-0 text-center"
             >
               <p className="text-base font-bold text-zinc-950 tabular-nums dark:text-white">
                 {formatCompactCount(targetUser.followers.length)}
               </p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">seguidores</p>
+              <p className="truncate text-[10.5px] leading-tight text-zinc-500 dark:text-zinc-400">
+                seguidores
+              </p>
             </button>
             <button
               type="button"
               onClick={() => setListModal('following')}
-              className="text-center"
+              className="min-w-0 text-center"
             >
               <p className="text-base font-bold text-zinc-950 tabular-nums dark:text-white">
                 {formatCompactCount(targetUser.following.length)}
               </p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">seguindo</p>
+              <p className="truncate text-[10.5px] leading-tight text-zinc-500 dark:text-zinc-400">
+                seguindo
+              </p>
             </button>
           </div>
         </div>
@@ -547,6 +653,20 @@ export function ProfileView() {
                     <Sun className="h-4 w-4" />
                   ) : (
                     <Moon className="h-4 w-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={updatingApp}
+                  onClick={() => void handleUpdateApp()}
+                  aria-label="Atualizar App"
+                  title="Atualizar App"
+                  className="relative inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-zinc-100 px-3 text-xs font-semibold text-zinc-900 hover:bg-zinc-200 disabled:opacity-60 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800 lg:hidden"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${updatingApp ? 'animate-spin' : ''}`} />
+                  <span>{updatingApp ? 'Atualizando...' : 'Atualizar'}</span>
+                  {pwaUpdateAvailable && !updatingApp && (
+                    <span className="h-2 w-2 rounded-full bg-sky-500" />
                   )}
                 </button>
                 <button
@@ -733,6 +853,12 @@ export function ProfileView() {
             {targetUser.bio && (
               <p className="max-w-lg leading-relaxed text-zinc-700 dark:text-zinc-300">
                 {targetUser.bio}
+              </p>
+            )}
+            {targetUser.location && (
+              <p className="inline-flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                <MapPin className="h-3.5 w-3.5 shrink-0" />
+                <span>{targetUser.location}</span>
               </p>
             )}
             {targetUser.website && (
@@ -1225,6 +1351,37 @@ export function ProfileView() {
                     onChange={(e) => setEditBio(e.target.value)}
                     className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                   />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                    Localização (cidade / região)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <div className="flex flex-1 items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 dark:border-zinc-800 dark:bg-zinc-900">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                      <input
+                        type="text"
+                        value={editLocation}
+                        onChange={(e) => setEditLocation(e.target.value)}
+                        placeholder="Ex: São Paulo, SP"
+                        className="h-10 w-full bg-transparent text-sm text-zinc-900 focus:outline-none dark:text-zinc-100"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={locatingGps}
+                      onClick={handleDetectLocation}
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    >
+                      {locatingGps ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <MapPin className="h-3.5 w-3.5 text-sky-500" />
+                      )}
+                      <span>Usar GPS</span>
+                    </button>
+                  </div>
                 </label>
 
                 <label className="block space-y-1">

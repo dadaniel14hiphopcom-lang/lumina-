@@ -37,6 +37,10 @@ import {
   resolvePlayableMediaUrl,
 } from '../utils/media';
 import {
+  ALL_POST_CATEGORIES,
+  loadStoredViewerGeo,
+} from '../utils/recommendations';
+import {
   getStoryTemplateById,
   getTextPostTheme,
   STORY_COLOR_TEMPLATES,
@@ -55,14 +59,7 @@ interface DraftMediaItem {
   durationSec?: number;
 }
 
-const CATEGORIES: PostCategory[] = [
-  'Fotografia',
-  'Arquitetura',
-  'Gastronomia',
-  'Viagem',
-  'Design',
-  'Arte',
-];
+const CATEGORIES: PostCategory[] = ALL_POST_CATEGORIES;
 
 function readVideoDuration(url: string): Promise<number> {
   return new Promise((resolve) => {
@@ -78,8 +75,15 @@ function readVideoDuration(url: string): Promise<number> {
 }
 
 export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
-  const { isCreateOpen, setIsCreateOpen, publishPost, publishStory, showToast, siteMeta } =
-    useSocial();
+  const {
+    isCreateOpen,
+    setIsCreateOpen,
+    publishPost,
+    publishStory,
+    showToast,
+    siteMeta,
+    currentUser,
+  } = useSocial();
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
@@ -267,28 +271,10 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
     const savedNote =
       result.savedPercent && result.savedPercent >= 5
-        ? ` (otimizado -${result.savedPercent}% sem perder qualidade)`
+        ? ` (otimizado -${result.savedPercent}% mantendo a qualidade)`
         : '';
 
-    if (result.storageProvider === 'aws-cloudfront' || result.storageProvider === 'aws-s3') {
-      showToast(`Vídeo hospedado no Storage S3${savedNote}`);
-    } else if (result.storageProvider === 'google-cloud-storage') {
-      showToast(`Vídeo hospedado no Google Cloud Storage${savedNote}`);
-    } else if (result.storageProvider === 'cloudflare-cdn') {
-      showToast(
-        result.fallbackFromS3
-          ? `Supabase S3 indisponível — vídeo distribuído via Cloudflare CDN${savedNote}`
-          : `Vídeo distribuído via Cloudflare CDN${savedNote}`
-      );
-    } else if (result.storageProvider === 'shardcloud-cdn') {
-      showToast(
-        result.fallbackFromS3
-          ? `Supabase S3 indisponível — vídeo salvo no CDN da ShardCloud${savedNote}`
-          : `Vídeo salvo no CDN da ShardCloud${savedNote}`
-      );
-    } else if (result.storageProvider === 'server-disk') {
-      showToast(`Vídeo enviado para streaming de mídia${savedNote}`);
-    }
+    showToast(`Vídeo preparado com sucesso${savedNote}`);
     return result.url;
   };
 
@@ -367,29 +353,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
     );
     setActiveIdx(0);
     if (mode === 'story' || mode === 'reel') setAspectRatio('9:16');
-    if (
-      items.some(
-        (item) => item.storageProvider === 'aws-s3' || item.storageProvider === 'aws-cloudfront'
-      )
-    ) {
-      showToast(
-        items.length > 1
-          ? `${items.length} imagens hospedadas no Storage S3`
-          : 'Imagem hospedada no Storage S3'
-      );
-    } else if (items.some((item) => item.storageProvider === 'cloudflare-cdn')) {
-      showToast(
-        items.length > 1
-          ? `${items.length} imagens distribuídas via Cloudflare CDN`
-          : 'Imagem distribuída via Cloudflare CDN'
-      );
-    } else if (items.some((item) => item.storageProvider === 'shardcloud-cdn')) {
-      showToast(
-        items.length > 1
-          ? `${items.length} imagens salvas no CDN da ShardCloud`
-          : 'Imagem salva no CDN da ShardCloud'
-      );
-    }
+    showToast(items.length > 1 ? `${items.length} imagens prontas para edição` : 'Imagem pronta para edição');
     setStep('edit');
   };
 
@@ -691,10 +655,22 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
   const activeItem = mediaItems[activeIdx];
   const isActiveVideo = activeItem?.mediaType === 'video';
 
+  const resolvePostCoordinates = () => {
+    const storedGeo = loadStoredViewerGeo();
+    if (storedGeo) {
+      return { latitude: storedGeo.latitude, longitude: storedGeo.longitude };
+    }
+    if (typeof currentUser.latitude === 'number' && typeof currentUser.longitude === 'number') {
+      return { latitude: currentUser.latitude, longitude: currentUser.longitude };
+    }
+    return {};
+  };
+
   const handlePublishTextPost = () => {
     if (isPublishing || !caption.trim()) return;
     setIsPublishing(true);
     try {
+      const coords = resolvePostCoordinates();
       const ok = publishPost({
         mediaUrls: [],
         mediaAssets: [],
@@ -702,6 +678,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
         textStyle: textPostStyle,
         caption,
         location,
+        ...coords,
         category,
         aspectRatio: '1:1',
         isReel: false,
@@ -816,12 +793,14 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
           sensitiveContent,
         });
       } else {
+        const coords = resolvePostCoordinates();
         ok = publishPost({
           mediaUrls: renderedAssets.map((a) => a.url),
           mediaAssets: renderedAssets,
           postType: 'media',
           caption,
           location,
+          ...coords,
           category,
           aspectRatio: targetRatio,
           isReel: mode === 'reel',
@@ -1046,11 +1025,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
                     <span className="truncate text-xs font-semibold text-sky-950 dark:text-sky-100">
-                      {uploadStage ||
-                        (mediaDeliveryStatus?.storageProvider === 'aws-s3' ||
-                        Boolean(getConfiguredS3ApiBaseUrl())
-                          ? `Enviando mídia para S3 (${mediaDeliveryStatus?.bucket || 'S3'})`
-                          : 'Enviando mídia para o CDN da ShardCloud')}
+                      {uploadStage || 'Enviando mídia...'}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -1069,7 +1044,7 @@ export function CreateModal({ initialMode = 'post' }: CreateModalProps) {
 
                 <div
                   role="progressbar"
-                  aria-label="Progresso do envio para Amazon S3"
+                  aria-label="Progresso do envio de mídia"
                   aria-valuenow={uploadProgress}
                   aria-valuemin={0}
                   aria-valuemax={100}

@@ -61,10 +61,10 @@ export async function diagnoseVideoPlaybackError(
         headers: { Range: 'bytes=0-1' },
       });
       if (res.status === 404) {
-        return 'Este vídeo antigo não existe mais no armazenamento do servidor/CDN. Publique o Reel novamente ou verifique o bucket S3 no Painel ADM.';
+        return 'Este vídeo não está mais disponível para reprodução. Se desejar, publique o conteúdo novamente.';
       }
       if (res.status === 503) {
-        return 'As credenciais da Amazon AWS S3 não estão configuradas no servidor para reproduzir este vídeo.';
+        return 'O servidor de mídia está temporariamente indisponível para reproduzir este vídeo.';
       }
     } catch {
       return 'Não foi possível conectar ao servidor para carregar este vídeo.';
@@ -340,9 +340,7 @@ async function uploadMediaChunked(
   const baseUrl = normalizeApiBaseUrl(apiBaseUrl) || getConfiguredS3ApiBaseUrl();
   onProgress?.(
     2,
-    preferCdnFallback
-      ? 'Supabase S3 indisponível — iniciando envio no CDN da ShardCloud...'
-      : 'Iniciando envio para o servidor de mídia...',
+    'Iniciando envio da mídia...',
     0,
     blob.size
   );
@@ -428,11 +426,9 @@ async function uploadMediaChunked(
 
   onProgress?.(
     95,
-    preferCdnFallback
-      ? 'Salvando no CDN da ShardCloud...'
-      : contentType.startsWith('video/')
-      ? 'Otimizando vídeo sem perda de qualidade...'
-      : 'Finalizando e preparando envio...',
+    contentType.startsWith('video/')
+      ? 'Otimizando vídeo sem perder qualidade...'
+      : 'Finalizando envio...',
     blob.size,
     blob.size
   );
@@ -470,14 +466,7 @@ async function uploadMediaChunked(
 
   onProgress?.(
     100,
-    completeData.storageProvider === 'aws-s3' ||
-      completeData.storageProvider === 'aws-cloudfront'
-      ? 'Upload concluído no Storage S3!'
-      : completeData.storageProvider === 'cloudflare-cdn'
-      ? 'Distribuído no CDN da Cloudflare!'
-      : completeData.storageProvider === 'shardcloud-cdn'
-      ? 'Salvo no CDN da ShardCloud!'
-      : 'Upload concluído!',
+    'Envio concluído!',
     blob.size,
     blob.size
   );
@@ -508,9 +497,7 @@ export async function uploadMediaToCloud(
 
   onProgress?.(
     5,
-    options?.preferCdnFallback
-      ? 'Supabase S3 indisponível — salvando no CDN da ShardCloud...'
-      : 'Enviando arquivo para o servidor de mídia...',
+    'Enviando arquivo...',
     0,
     blob.size
   );
@@ -534,9 +521,7 @@ export async function uploadMediaToCloud(
         const pct = Math.min(92, Math.max(8, Math.round((loaded / effectiveTotal) * 92)));
         onProgress?.(
           pct,
-          options?.preferCdnFallback
-            ? 'Enviando arquivo para o CDN da ShardCloud...'
-            : 'Enviando arquivo para o servidor...',
+          'Enviando arquivo...',
           loaded,
           effectiveTotal
         );
@@ -584,13 +569,7 @@ export async function uploadMediaToCloud(
 
   onProgress?.(
     100,
-    data.storageProvider === 'aws-s3' || data.storageProvider === 'aws-cloudfront'
-      ? 'Upload concluído no Storage S3!'
-      : data.storageProvider === 'cloudflare-cdn'
-      ? 'Distribuído no CDN da Cloudflare!'
-      : data.storageProvider === 'shardcloud-cdn'
-      ? 'Salvo no CDN da ShardCloud!'
-      : 'Upload concluído!',
+    'Envio concluído!',
     blob.size,
     blob.size
   );
