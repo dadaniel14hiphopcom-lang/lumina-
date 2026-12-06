@@ -1,28 +1,32 @@
 {
   "channelName": "Canal Oficial Lumina",
-  "updatedAt": "2026-12-02T12:00:00Z",
+  "updatedAt": "2026-12-06T12:00:00Z",
   "channels": {
     "stable": {
-      "version": "2.6.0",
+      "version": "2.7.0",
       "channel": "stable",
-      "releaseDate": "2026-11-29",
-      "title": "Lumina v2.6.0 — Tempo Real, S3 & Moderação",
+      "releaseDate": "2026-12-06",
+      "title": "Lumina v2.7.0 — Reels Tela Cheia, Recomendações & WebRTC",
       "notes": [
-        "Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e fallback automático para modo escuta caso o dispositivo esteja sem microfone",
-        "Mensagens e arquivos no bate-papo entregues imediatamente em segundo plano com barra de progresso, feedback otimista e menor latência de upload",
-        "Notificações de menções, comentários, curtidas e seguidores gravadas e transmitidas na hora via evento direto ao destinatário",
-        "Web Push via Firebase Cloud Messaging e suporte offline com Service Worker",
-        "Stories com música MP3, modelos coloridos, publicações em texto no feed e exclusão administrativa de usuários",
-        "Pacote lumina-update-2.6.0.json e instalador do Painel ADM com aplicação real das regras do site, limpeza de cache e atualização em tempo real"
+        "Reels em tela cheia no dispositivo com abas Por perto (usuários próximos por localização/GPS), Seguindo e Pra você",
+        "Recomendações personalizadas em Pra você (Feed e Reels) para temas que você curte, como Esporte e Música",
+        "Painel único de comentários no Reels em desktop e correção do cabeçalho e métricas do perfil no celular",
+        "Chamadas WebRTC de baixa latência, lembretes de aniversário e armazenamento S3 + CDN ShardCloud + Cloudflare",
+        "Gerador dinâmico de arquivos lumina-update-*.json refletindo as melhorias e configurações atuais do site"
       ],
       "configPatch": {
-        "announcementBanner": "Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.",
+        "announcementBanner": "Lumina v2.7.0 ativa — Reels em tela cheia, recomendações personalizadas e chamadas WebRTC.",
         "maintenanceMode": false,
-        "realUsersOnly": false,
+        "realUsersOnly": true,
         "videoRules": {
           "maxVideoSizeMB": 50,
           "maxReelDurationSec": 90,
           "allowVideoReels": true
+        },
+        "storyVideoRules": {
+          "maxStoryVideoSizeMB": 35,
+          "maxStoryVideoDurationSec": 30,
+          "allowVideoStories": true
         },
         "features": {
           "showSuggestions": true,
@@ -36,17 +40,16 @@
       }
     },
     "beta": {
-      "version": "2.6.1-beta.1",
+      "version": "2.7.1-beta.1",
       "channel": "beta",
-      "releaseDate": "2026-12-02",
-      "title": "Lumina v2.6.1-beta.1 — Canal de Atualizações & Mídia S3",
+      "releaseDate": "2026-12-06",
+      "title": "Lumina v2.7.1-beta.1 — Canal Contínuo & Pacotes Dinâmicos",
       "notes": [
-        "Canal automático de atualizações no Painel ADM com detecção imediata de novas versões nos canais Estável e Beta",
-        "Envio direto de imagens para Amazon S3 via VITE_S3_API_URL integrado na criação de publicações",
-        "Fallback automático de vídeos Reels para streaming HTTP 206 ou Cloud Storage quando as chaves S3 não estiverem configuradas"
+        "Geração dinâmica de pacotes lumina-update-*.json com versão personalizada e configurações atuais do Painel ADM",
+        "Aprimoramentos no carregamento de Reels e descoberta de perfis próximos"
       ],
       "configPatch": {
-        "announcementBanner": "Lumina v2.6.1-beta.1 ativa — canal de atualizações contínuo e envio otimizado de mídia.",
+        "announcementBanner": "Lumina v2.7.1-beta.1 ativa — canal contínuo com pacotes dinâmicos e Reels em tela cheia.",
         "maintenanceMode": false,
         "features": {
           "showSuggestions": true,
@@ -62,18 +65,54 @@
   },
   "releases": [
     {
-      "version": "2.6.1-beta.1",
+      "version": "2.7.1-beta.1",
       "channel": "beta",
-      "releaseDate": "2026-12-02",
-      "title": "Lumina v2.6.1-beta.1 — Canal de Atualizações & Mídia S3",
+      "releaseDate": "2026-12-06",
+      "title": "Lumina v2.7.1-beta.1 — Canal Contínuo & Pacotes Dinâmicos",
       "notes": [
-        "Canal automático de atualizações no Painel ADM com detecção imediata de novas versões nos canais Estável e Beta",
-        "Envio direto de imagens para Amazon S3 via VITE_S3_API_URL integrado na criação de publicações",
-        "Fallback automático de vídeos Reels para streaming HTTP 206 ou Cloud Storage quando as chaves S3 não estiverem configuradas"
+        "Geração dinâmica de pacotes lumina-update-*.json com versão personalizada e configurações atuais do Painel ADM",
+        "Aprimoramentos no carregamento de Reels e descoberta de perfis próximos"
       ],
       "configPatch": {
-        "announcementBanner": "Lumina v2.6.1-beta.1 ativa — canal de atualizações contínuo e envio otimizado de mídia.",
+        "announcementBanner": "Lumina v2.7.1-beta.1 ativa — canal contínuo com pacotes dinâmicos e Reels em tela cheia.",
         "maintenanceMode": false,
+        "features": {
+          "showSuggestions": true,
+          "enableTextPosts": true,
+          "enableStoryMusic": true,
+          "enableStoryTemplates": true,
+          "enableCalls": true,
+          "showVersionBadge": true
+        },
+        "clearCaches": true
+      }
+    },
+    {
+      "version": "2.7.0",
+      "channel": "stable",
+      "releaseDate": "2026-12-06",
+      "title": "Lumina v2.7.0 — Reels Tela Cheia, Recomendações & WebRTC",
+      "notes": [
+        "Reels em tela cheia no dispositivo com abas Por perto (usuários próximos por localização/GPS), Seguindo e Pra você",
+        "Recomendações personalizadas em Pra você (Feed e Reels) para temas que você curte, como Esporte e Música",
+        "Painel único de comentários no Reels em desktop e correção do cabeçalho e métricas do perfil no celular",
+        "Chamadas WebRTC de baixa latência, lembretes de aniversário e armazenamento S3 + CDN ShardCloud + Cloudflare",
+        "Gerador dinâmico de arquivos lumina-update-*.json refletindo as melhorias e configurações atuais do site"
+      ],
+      "configPatch": {
+        "announcementBanner": "Lumina v2.7.0 ativa — Reels em tela cheia, recomendações personalizadas e chamadas WebRTC.",
+        "maintenanceMode": false,
+        "realUsersOnly": true,
+        "videoRules": {
+          "maxVideoSizeMB": 50,
+          "maxReelDurationSec": 90,
+          "allowVideoReels": true
+        },
+        "storyVideoRules": {
+          "maxStoryVideoSizeMB": 35,
+          "maxStoryVideoDurationSec": 30,
+          "allowVideoStories": true
+        },
         "features": {
           "showSuggestions": true,
           "enableTextPosts": true,
@@ -91,32 +130,9 @@
       "releaseDate": "2026-11-29",
       "title": "Lumina v2.6.0 — Tempo Real, S3 & Moderação",
       "notes": [
-        "Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e fallback automático para modo escuta caso o dispositivo esteja sem microfone",
-        "Mensagens e arquivos no bate-papo entregues imediatamente em segundo plano com barra de progresso, feedback otimista e menor latência de upload",
-        "Notificações de menções, comentários, curtidas e seguidores gravadas e transmitidas na hora via evento direto ao destinatário",
-        "Web Push via Firebase Cloud Messaging e suporte offline com Service Worker",
-        "Stories com música MP3, modelos coloridos, publicações em texto no feed e exclusão administrativa de usuários",
-        "Pacote lumina-update-2.6.0.json e instalador do Painel ADM com aplicação real das regras do site, limpeza de cache e atualização em tempo real"
-      ],
-      "configPatch": {
-        "announcementBanner": "Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.",
-        "maintenanceMode": false,
-        "realUsersOnly": false,
-        "videoRules": {
-          "maxVideoSizeMB": 50,
-          "maxReelDurationSec": 90,
-          "allowVideoReels": true
-        },
-        "features": {
-          "showSuggestions": true,
-          "enableTextPosts": true,
-          "enableStoryMusic": true,
-          "enableStoryTemplates": true,
-          "enableCalls": true,
-          "showVersionBadge": true
-        },
-        "clearCaches": true
-      }
+        "Chamadas de áudio e vídeo em tempo real com entrega dupla e fallback automático para modo escuta",
+        "Stories com música MP3, modelos coloridos, publicações em texto no feed e moderação de conteúdo"
+      ]
     }
   ]
 }

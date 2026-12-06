@@ -1,0 +1,37 @@
+{
+  "packageType": "lumina-site-update",
+  "version": "2.7.0",
+  "channel": "stable",
+  "releasedAt": "2026-12-06T12:00:00Z",
+  "notes": [
+    "Reels em tela cheia no dispositivo com abas Por perto (usuários próximos via localização/GPS), Seguindo e Pra você",
+    "Recomendações personalizadas em Pra você (Feed e Reels) baseadas em interesses como Esporte, Música e tópicos curtidos",
+    "Painel único de comentários no Reels em desktop sem caixa dupla, além de cabeçalho e métricas do perfil corrigidos no celular",
+    "Chamadas WebRTC de baixa latência, lembretes de aniversário e armazenamento S3 + CDN ShardCloud + Cloudflare",
+    "Compressão de fotos e vídeos mantendo qualidade e gerador dinâmico de arquivos lumina-update-*.json"
+  ],
+  "configPatch": {
+    "announcementBanner": "Lumina v2.7.0 ativa — Reels em tela cheia, recomendações personalizadas e chamadas WebRTC.",
+    "maintenanceMode": false,
+    "realUsersOnly": true,
+    "videoRules": {
+      "maxVideoSizeMB": 50,
+      "maxReelDurationSec": 90,
+      "allowVideoReels": true
+    },
+    "storyVideoRules": {
+      "maxStoryVideoSizeMB": 35,
+      "maxStoryVideoDurationSec": 30,
+      "allowVideoStories": true
+    },
+    "features": {
+      "showSuggestions": true,
+      "enableTextPosts": true,
+      "enableStoryMusic": true,
+      "enableStoryTemplates": true,
+      "enableCalls": true,
+      "showVersionBadge": true
+    },
+    "clearCaches": true
+  }
+}

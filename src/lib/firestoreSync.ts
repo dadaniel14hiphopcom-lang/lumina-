@@ -34,7 +34,7 @@ import {
 } from '../types';
 import { sanitizeBirthDate } from '../utils/birthday';
 import { normalizeContentModeration } from '../utils/contentModeration';
-import { normalizeStoryVideoRules } from '../utils/siteVersion';
+import { LUMINA_CURRENT_RELEASE_VERSION, normalizeStoryVideoRules } from '../utils/siteVersion';
 import { sanitizeTextPostStyle, VALID_TEXT_POST_STYLES } from '../utils/storyTemplates';
 
 function toValidFirestoreId(raw: string): string {
@@ -1466,7 +1466,7 @@ export function subscribeToCloudState(
             ? (data.features as Record<string, unknown>)
             : null;
         callbacks.onSiteMeta({
-          version: String(data.version || '2.6.0'),
+          version: String(data.version || LUMINA_CURRENT_RELEASE_VERSION),
           channel: data.channel === 'beta' ? 'beta' : 'stable',
           releaseNotes: Array.isArray(data.releaseNotes)
             ? data.releaseNotes.filter((n): n is string => typeof n === 'string')

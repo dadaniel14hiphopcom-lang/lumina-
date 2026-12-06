@@ -62,13 +62,13 @@ export const DEFAULT_PUBLIC_CHANNEL_PATH = '/lumina-updates-channel.json';
 
 export const DEFAULT_UPDATE_CHANNEL_FEED: UpdateChannelFeed = {
   channelName: 'Canal Oficial Lumina',
-  updatedAt: '2026-12-02T12:00:00Z',
+  updatedAt: '2026-12-06T12:00:00Z',
   channels: {
     stable: {
       version: LUMINA_CURRENT_RELEASE_VERSION,
       channel: 'stable',
-      releaseDate: '2026-11-29',
-      title: 'Lumina v2.6.0 — Tempo Real, S3 & Moderação',
+      releaseDate: '2026-12-06',
+      title: 'Lumina v2.7.0 — Reels Tela Cheia, Recomendações & WebRTC',
       notes: LUMINA_260_RELEASE_NOTES,
       configPatch: {
         announcementBanner: LUMINA_260_ANNOUNCEMENT_BANNER,
@@ -85,18 +85,17 @@ export const DEFAULT_UPDATE_CHANNEL_FEED: UpdateChannelFeed = {
       },
     },
     beta: {
-      version: '2.6.1-beta.1',
+      version: '2.7.1-beta.1',
       channel: 'beta',
-      releaseDate: '2026-12-02',
-      title: 'Lumina v2.6.1-beta.1 — Canal de Atualizações & Mídia S3',
+      releaseDate: '2026-12-06',
+      title: 'Lumina v2.7.1-beta.1 — Canal Contínuo & Pacotes Dinâmicos',
       notes: [
-        'Canal automático de atualizações no Painel ADM com detecção imediata de novas versões nos canais Estável e Beta',
-        'Envio direto de imagens para Amazon S3 via VITE_S3_API_URL integrado na criação de publicações',
-        'Fallback automático de vídeos Reels para streaming HTTP 206 ou Cloud Storage quando as chaves S3 não estiverem configuradas',
+        'Geração dinâmica de pacotes lumina-update-*.json com versão personalizada e configurações atuais do Painel ADM',
+        'Aprimoramentos no carregamento de Reels e descoberta de perfis próximos',
       ],
       configPatch: {
         announcementBanner:
-          'Lumina v2.6.1-beta.1 ativa — canal de atualizações contínuo e envio otimizado de mídia.',
+          'Lumina v2.7.1-beta.1 ativa — canal contínuo com pacotes dinâmicos e Reels em tela cheia.',
         maintenanceMode: false,
         features: {
           showSuggestions: true,

@@ -1,19 +1,29 @@
-import type { SiteFeaturesConfig, SiteMeta, StoryVideoRulesConfig, VideoRulesConfig } from '../types';
-import { normalizeContentModeration } from './contentModeration';
+import type {
+  ContentModerationConfig,
+  SiteFeaturesConfig,
+  SiteMeta,
+  StoryVideoRulesConfig,
+  VideoRulesConfig,
+} from '../types';
+import { DEFAULT_CONTENT_MODERATION, normalizeContentModeration } from './contentModeration';
 
-export const LUMINA_CURRENT_RELEASE_VERSION = '2.6.0';
+export const LUMINA_CURRENT_RELEASE_VERSION = '2.7.0';
 
-export const LUMINA_260_RELEASE_NOTES: string[] = [
-  'Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e fallback automático para modo escuta caso o dispositivo esteja sem microfone',
-  'Mensagens e arquivos no bate-papo entregues imediatamente em segundo plano com barra de progresso, feedback otimista e menor latência de upload',
-  'Notificações de menções, comentários, curtidas e seguidores gravadas e transmitidas na hora via evento direto ao destinatário',
-  'Web Push via Firebase Cloud Messaging e suporte offline com Service Worker',
-  'Stories com música MP3, modelos coloridos, publicações em texto no feed e exclusão administrativa de usuários',
-  'Pacote lumina-update-2.6.0.json e instalador do Painel ADM com aplicação real das regras do site, limpeza de cache e atualização em tempo real',
+export const LUMINA_LATEST_RELEASE_NOTES: string[] = [
+  'Reels em tela cheia no dispositivo com abas Por perto (usuários próximos via localização/GPS), Seguindo e Pra você',
+  'Recomendações personalizadas em Pra você (Feed e Reels) baseadas em interesses como Esporte, Música e tópicos curtidos',
+  'Painel único de comentários no Reels em desktop sem abrir caixa dupla, além de cabeçalho e métricas do perfil ajustados no celular',
+  'Chamadas de áudio e vídeo com WebRTC para menor latência, avisos de aniversário e armazenamento integrado S3 + CDN ShardCloud + Cloudflare',
+  'Compressão inteligente de fotos e vídeos preservando a qualidade visual e criação de conteúdo com câmera frontal/traseira',
+  'Gerador dinâmico de arquivos de atualização lumina-update-*.json com a versão e configurações atuais do site',
 ];
 
-export const LUMINA_260_ANNOUNCEMENT_BANNER =
-  'Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.';
+export const LUMINA_LATEST_ANNOUNCEMENT_BANNER =
+  'Lumina v2.7.0 ativa — Reels em tela cheia, recomendações personalizadas e chamadas WebRTC.';
+
+// Backward-compatible aliases
+export const LUMINA_260_RELEASE_NOTES = LUMINA_LATEST_RELEASE_NOTES;
+export const LUMINA_260_ANNOUNCEMENT_BANNER = LUMINA_LATEST_ANNOUNCEMENT_BANNER;
 
 export const DEFAULT_VIDEO_RULES_CONST: VideoRulesConfig = {
   maxVideoSizeMB: 50,
@@ -35,6 +45,83 @@ export const DEFAULT_SITE_FEATURES_CONST: SiteFeaturesConfig = {
   enableCalls: true,
   showVersionBadge: true,
 };
+
+export function suggestNextPatchVersion(currentVersion?: string): string {
+  const raw = typeof currentVersion === 'string' ? currentVersion.trim().replace(/^v/i, '') : '';
+  const base =
+    compareSemver(raw, LUMINA_CURRENT_RELEASE_VERSION) >= 0
+      ? raw
+      : LUMINA_CURRENT_RELEASE_VERSION;
+  const dashIdx = base.indexOf('-');
+  const core = dashIdx >= 0 ? base.slice(0, dashIdx) : base;
+  const parts = core.split('.').map((p) => {
+    const n = Number.parseInt(p, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  const major = parts[0] || 2;
+  const minor = parts[1] ?? 7;
+  const patch = parts[2] ?? 0;
+  // If current is prerelease (e.g. 2.7.1-beta.1), suggest clean 2.7.1; otherwise bump patch
+  if (dashIdx >= 0) {
+    return `${major}.${minor}.${patch}`;
+  }
+  return `${major}.${minor}.${patch + 1}`;
+}
+
+export function buildSiteUpdatePackagePayload(params: {
+  version: string;
+  channel?: 'stable' | 'beta';
+  notes?: string[];
+  site?: {
+    announcementBanner?: string;
+    maintenanceMode?: boolean;
+    realUsersOnly?: boolean;
+    videoRules?: VideoRulesConfig;
+    storyVideoRules?: StoryVideoRulesConfig;
+    features?: SiteFeaturesConfig;
+    contentModeration?: ContentModerationConfig;
+  };
+}) {
+  const cleanVersion =
+    typeof params.version === 'string' &&
+    /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(params.version.trim())
+      ? params.version.trim()
+      : LUMINA_CURRENT_RELEASE_VERSION;
+  const channel: 'stable' | 'beta' =
+    params.channel === 'beta' || /-beta|-alpha|-rc/i.test(cleanVersion)
+      ? 'beta'
+      : 'stable';
+  const notes =
+    Array.isArray(params.notes) && params.notes.length > 0
+      ? params.notes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0).slice(0, 12)
+      : LUMINA_LATEST_RELEASE_NOTES;
+  const site = params.site || {};
+  return {
+    packageType: 'lumina-site-update',
+    version: cleanVersion,
+    channel,
+    releasedAt: new Date().toISOString(),
+    notes,
+    configPatch: {
+      announcementBanner:
+        typeof site.announcementBanner === 'string' && site.announcementBanner.trim()
+          ? site.announcementBanner.trim()
+          : `Lumina v${cleanVersion} ativa — melhorias e configurações aplicadas.`,
+      maintenanceMode: Boolean(site.maintenanceMode),
+      realUsersOnly: site.realUsersOnly ?? true,
+      videoRules: site.videoRules || { ...DEFAULT_VIDEO_RULES_CONST },
+      storyVideoRules: normalizeStoryVideoRules(site.storyVideoRules),
+      features: {
+        ...DEFAULT_SITE_FEATURES_CONST,
+        ...(site.features || {}),
+      },
+      contentModeration: normalizeContentModeration(
+        site.contentModeration || DEFAULT_CONTENT_MODERATION
+      ),
+      clearCaches: true,
+    },
+  };
+}
 
 export function compareSemver(a?: string, b?: string): number {
   const parse = (raw?: string) => {

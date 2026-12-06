@@ -12,6 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { createZipBuffer } from './server/zip.ts';
 import type { ZipEntryInput } from './server/zip.ts';
 import {
+  buildSiteUpdatePackagePayload,
   compareSemver,
   DEFAULT_STORY_VIDEO_RULES_CONST,
   LUMINA_260_ANNOUNCEMENT_BANNER,
@@ -924,7 +925,7 @@ function readAdminState(): IntegrationState {
             );
             const nextBanner =
               !baseSite.announcementBanner ||
-              /v?2\.[45]\.0/i.test(baseSite.announcementBanner)
+              /v?2\.[456]\.0|2\.6\.1-beta\.1/i.test(baseSite.announcementBanner)
                 ? LUMINA_260_ANNOUNCEMENT_BANNER
                 : baseSite.announcementBanner;
             return {
@@ -1866,7 +1867,7 @@ function collectAllowlistedProjectFiles(): ZipEntryInput[] {
     '.nvmrc',
     '.node-version',
     'server.ts',
-    'lumina-update-2.6.0.json',
+    'lumina-update-2.7.0.json',
   ];
 
   for (const rel of topFiles) {
@@ -5409,12 +5410,12 @@ async function startServer() {
     }
     return {
       channelName: 'Canal Oficial Lumina',
-      updatedAt: '2026-12-02T12:00:00Z',
+      updatedAt: '2026-12-06T12:00:00Z',
       channels: {
         stable: {
           version: LUMINA_CURRENT_RELEASE_VERSION,
           channel: 'stable',
-          releaseDate: '2026-11-29',
+          releaseDate: '2026-12-06',
           title: `Lumina v${LUMINA_CURRENT_RELEASE_VERSION}`,
           notes: LUMINA_260_RELEASE_NOTES,
         },
@@ -5423,7 +5424,7 @@ async function startServer() {
         {
           version: LUMINA_CURRENT_RELEASE_VERSION,
           channel: 'stable',
-          releaseDate: '2026-11-29',
+          releaseDate: '2026-12-06',
           title: `Lumina v${LUMINA_CURRENT_RELEASE_VERSION}`,
           notes: LUMINA_260_RELEASE_NOTES,
         },
@@ -5454,7 +5455,7 @@ async function startServer() {
       manifest.channels?.[requestedChannel] ||
       manifest.channels?.stable || {
         version: LUMINA_CURRENT_RELEASE_VERSION,
-        releaseDate: '2026-11-29',
+        releaseDate: '2026-12-06',
         notes: LUMINA_260_RELEASE_NOTES,
       };
     const latestAvailable = String(picked?.version || LUMINA_CURRENT_RELEASE_VERSION);
@@ -5463,7 +5464,7 @@ async function startServer() {
       currentVersion: state.site.version,
       latestVersion: latestAvailable,
       hasUpdate,
-      releaseDate: String(picked?.releaseDate || '2026-11-29'),
+      releaseDate: String(picked?.releaseDate || '2026-12-06'),
       title: typeof picked?.title === 'string' ? picked.title : undefined,
       channel: requestedChannel,
       channelName: manifest.channelName || 'Canal Oficial Lumina',
@@ -5500,60 +5501,49 @@ async function startServer() {
     res.send(zipBuffer);
   });
 
-  // Download update package (.json) for easy upload & apply via Admin Panel
-  app.get('/api/admin/updates/sample-package', requireAdminAuth, (_req, res) => {
-    const manifestPath = path.join(ROOT_DIR, 'lumina-update-2.6.0.json');
-    let pkgJson = '';
-    try {
-      if (fs.existsSync(manifestPath)) {
-        pkgJson = fs.readFileSync(manifestPath, 'utf8');
-      }
-    } catch {
-      // Fallback below
-    }
-    if (!pkgJson) {
-      const pkg = {
-        packageType: 'lumina-site-update',
-        version: '2.6.0',
-        channel: 'stable',
-        releasedAt: '2026-11-29T12:00:00Z',
-        notes: [
-          'Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e modo escuta fallback',
-          'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio de banco externo',
-          'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
-          'Web Push via Firebase Cloud Messaging e suporte offline com Service Worker',
-          'Stories com música MP3, modelos coloridos e publicações em texto no feed',
-          'Aplicação real de configurações, regras de vídeo e limpeza automática de cache ao atualizar pelo Painel ADM',
-        ],
-        configPatch: {
-          announcementBanner:
-            'Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.',
-          maintenanceMode: false,
-          realUsersOnly: false,
-          videoRules: {
-            maxVideoSizeMB: 50,
-            maxReelDurationSec: 90,
-            allowVideoReels: true,
-          },
-          features: {
-            showSuggestions: true,
-            enableTextPosts: true,
-            enableStoryMusic: true,
-            enableStoryTemplates: true,
-            enableCalls: true,
-            showVersionBadge: true,
-          },
-          clearCaches: true,
-        },
-      };
-      pkgJson = JSON.stringify(pkg, null, 2);
-    }
+  // Download live update package (.json) reflecting current site version, edits & rules
+  app.get('/api/admin/updates/sample-package', requireAdminAuth, (req, res) => {
+    const state = readAdminState();
+    const rawReqVersion =
+      typeof req.query.version === 'string' ? req.query.version.trim() : '';
+    const defaultExportVersion =
+      compareSemver(LUMINA_CURRENT_RELEASE_VERSION, state.site.version) > 0
+        ? LUMINA_CURRENT_RELEASE_VERSION
+        : state.site.version || LUMINA_CURRENT_RELEASE_VERSION;
+    const exportVersion = /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(rawReqVersion)
+      ? rawReqVersion
+      : defaultExportVersion;
+    const exportChannel: 'stable' | 'beta' =
+      req.query.channel === 'beta' || /-beta|-alpha|-rc/i.test(exportVersion)
+        ? 'beta'
+        : req.query.channel === 'stable'
+        ? 'stable'
+        : state.site.channel === 'beta'
+        ? 'beta'
+        : 'stable';
+    const customNote =
+      typeof req.query.note === 'string' ? req.query.note.trim().slice(0, 300) : '';
+    const baseNotes =
+      Array.isArray(state.site.updateHistory?.[0]?.notes) &&
+      state.site.updateHistory[0].notes.length > 0 &&
+      compareSemver(state.site.version, LUMINA_CURRENT_RELEASE_VERSION) >= 0
+        ? state.site.updateHistory[0].notes
+        : LUMINA_260_RELEASE_NOTES;
+    const notes = customNote ? [customNote, ...baseNotes.slice(0, 5)] : baseNotes;
+
+    const pkg = buildSiteUpdatePackagePayload({
+      version: exportVersion,
+      channel: exportChannel,
+      notes,
+      site: state.site,
+    });
     res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="lumina-update-2.6.0.json"'
+      `attachment; filename="lumina-update-${pkg.version}.json"`
     );
-    res.send(pkgJson);
+    res.send(JSON.stringify(pkg, null, 2));
   });
 
   // Insert & apply an uploaded update file (.json manifest)
@@ -5566,7 +5556,7 @@ async function startServer() {
 
     const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
     if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
-      res.status(400).json({ error: 'Versão semântica inválida no pacote (ex: 2.6.0).' });
+      res.status(400).json({ error: 'Versão semântica inválida no pacote (ex: 2.7.0).' });
       return;
     }
 

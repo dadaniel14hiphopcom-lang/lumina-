@@ -45,12 +45,14 @@ import {
 import { ADMIN_EMAIL, auth, db, FIREBASE_PROJECT_ID, isExclusiveAdminUser } from '../lib/firebase';
 import { syncSiteMetaToCloud } from '../lib/firestoreSync';
 import {
+  buildSiteUpdatePackagePayload,
   compareSemver,
   DEFAULT_STORY_VIDEO_RULES_CONST,
   LUMINA_260_ANNOUNCEMENT_BANNER,
   LUMINA_260_RELEASE_NOTES,
   LUMINA_CURRENT_RELEASE_VERSION,
   normalizeStoryVideoRules,
+  suggestNextPatchVersion,
 } from '../utils/siteVersion';
 import {
   DEFAULT_SUPABASE_URL,
@@ -507,7 +509,7 @@ function loadLocalAdminState(): ServerOverview['state'] {
             );
             const nextBanner =
               !baseSite.announcementBanner ||
-              /v?2\.[45]\.0/i.test(baseSite.announcementBanner)
+              /v?2\.[456]\.0|2\.6\.1-beta\.1/i.test(baseSite.announcementBanner)
                 ? LUMINA_260_ANNOUNCEMENT_BANNER
                 : baseSite.announcementBanner;
             return {
@@ -681,10 +683,21 @@ export function AdminPanelView() {
   const [updateChannelUrlInput, setUpdateChannelUrlInput] = useState<string>(() =>
     getConfiguredUpdateChannelUrl()
   );
+  const [exportPackageVersion, setExportPackageVersion] = useState<string>(() =>
+    suggestNextPatchVersion(LUMINA_CURRENT_RELEASE_VERSION)
+  );
+  const [exportPackageNote, setExportPackageNote] = useState<string>('');
   const updateFileRef = useRef<HTMLInputElement | null>(null);
   const lastAutoCheckKeyRef = useRef<string>('');
   const lastFocusCheckAtRef = useRef<number>(0);
   const envMountCheckStartedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const currentVer = overview?.state?.site?.version || siteMeta.version;
+    if (currentVer) {
+      setExportPackageVersion(suggestNextPatchVersion(currentVer));
+    }
+  }, [overview?.state?.site?.version, siteMeta.version]);
 
   useEffect(() => {
     if (!adminRequestedTab) return;
@@ -2589,46 +2602,38 @@ export function AdminPanelView() {
         showToast('Kit Auto-Hospedado (.zip) gerado no navegador');
         return;
       }
-      if (url === '/api/admin/updates/sample-package') {
-        const pkg = {
-          packageType: 'lumina-site-update',
-          version: '2.6.0',
-          channel: 'stable',
-          releasedAt: '2026-11-29T12:00:00Z',
-          notes: [
-            'Chamadas de áudio e vídeo em tempo real com entrega dupla (WebSocket + HTTP) e suporte a modo escuta quando o microfone estiver indisponível',
-            'Mensagens e arquivos no bate-papo enviados instantaneamente sem bloqueio de banco externo',
-            'Notificações imediatas em tempo real para menções, comentários, curtidas e seguidores',
-            'Web Push via Firebase Cloud Messaging e suporte offline com Service Worker',
-            'Stories com música MP3, modelos coloridos e publicações em texto no feed',
-            'Aplicação real de configurações, regras de vídeo e limpeza automática de cache ao atualizar pelo Painel ADM',
-          ],
-          configPatch: {
-            announcementBanner:
-              'Lumina v2.6.0 ativa — bate-papo instantâneo, chamadas corrigidas e notificações em tempo real.',
-            maintenanceMode: false,
-            realUsersOnly: false,
-            videoRules: {
-              maxVideoSizeMB: 50,
-              maxReelDurationSec: 90,
-              allowVideoReels: true,
-            },
-            features: {
-              showSuggestions: true,
-              enableTextPosts: true,
-              enableStoryMusic: true,
-              enableStoryTemplates: true,
-              enableCalls: true,
-              showVersionBadge: true,
-            },
-            clearCaches: true,
-          },
-        };
+      if (url.startsWith('/api/admin/updates/sample-package')) {
+        const currentSite = overview?.state.site || loadLocalAdminState().site;
+        const parsedQuery = new URLSearchParams(url.split('?')[1] || '');
+        const reqVersion = (parsedQuery.get('version') || '').trim();
+        const reqNote = (parsedQuery.get('note') || '').trim();
+        const reqChannel = parsedQuery.get('channel');
+        const exportVersion = /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(reqVersion)
+          ? reqVersion
+          : compareSemver(LUMINA_CURRENT_RELEASE_VERSION, currentSite.version) > 0
+          ? LUMINA_CURRENT_RELEASE_VERSION
+          : currentSite.version;
+        const baseNotes =
+          Array.isArray(currentSite.updateHistory?.[0]?.notes) &&
+          currentSite.updateHistory[0].notes.length > 0 &&
+          compareSemver(currentSite.version, LUMINA_CURRENT_RELEASE_VERSION) >= 0
+            ? currentSite.updateHistory[0].notes
+            : LUMINA_260_RELEASE_NOTES;
+        const pkg = buildSiteUpdatePackagePayload({
+          version: exportVersion,
+          channel:
+            reqChannel === 'beta' || reqChannel === 'stable'
+              ? reqChannel
+              : currentSite.channel || 'stable',
+          notes: reqNote ? [reqNote, ...baseNotes.slice(0, 5)] : baseNotes,
+          site: currentSite,
+        });
+        const fileName = `lumina-update-${pkg.version}.json`;
         triggerBlobDownload(
           new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' }),
-          'lumina-update-2.6.0.json'
+          fileName
         );
-        showToast('Arquivo lumina-update-2.6.0.json baixado');
+        showToast(`Arquivo ${fileName} baixado`);
         return;
       }
       showToast('Para baixar o código-fonte completo (.zip), execute com o servidor Node.js (npm start)');
@@ -2650,6 +2655,22 @@ export function AdminPanelView() {
     } finally {
       setDownloadingCode(false);
     }
+  };
+
+  const handleGenerateCustomUpdatePackage = async () => {
+    const cleanVer = exportPackageVersion.trim().replace(/^v/i, '');
+    if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(cleanVer)) {
+      showToast('Informe uma versão semântica válida (ex: 2.7.1)');
+      return;
+    }
+    const params = new URLSearchParams({ version: cleanVer });
+    if (exportPackageNote.trim()) {
+      params.set('note', exportPackageNote.trim());
+    }
+    await handleDownloadProtected(
+      `/api/admin/updates/sample-package?${params.toString()}`,
+      `lumina-update-${cleanVer}.json`
+    );
   };
 
   const runUpdateChannelCheck = async (options?: {
@@ -2791,6 +2812,7 @@ export function AdminPanelView() {
       maintenanceMode?: boolean;
       realUsersOnly?: boolean;
       videoRules?: Partial<VideoRulesConfig>;
+      storyVideoRules?: Partial<StoryVideoRulesConfig>;
       features?: Partial<SiteFeaturesConfig>;
       contentModeration?: Partial<ContentModerationConfig>;
       fcm?: { enabled?: boolean; vapidKey?: string };
@@ -2799,7 +2821,7 @@ export function AdminPanelView() {
   }) => {
     const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
     if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
-      showToast('Versão semântica inválida no pacote (ex: 2.6.0)');
+      showToast('Versão semântica inválida no pacote (ex: 2.7.0)');
       return;
     }
     const baseState = overview?.state || loadLocalAdminState();
@@ -2837,6 +2859,12 @@ export function AdminPanelView() {
           ? patchVideo.allowVideoReels
           : currentVideo.allowVideoReels,
     };
+    const nextStoryVideoRules = pkg.configPatch?.storyVideoRules
+      ? normalizeStoryVideoRules({
+          ...(baseState.site.storyVideoRules || DEFAULT_STORY_VIDEO_RULES_CONST),
+          ...pkg.configPatch.storyVideoRules,
+        })
+      : normalizeStoryVideoRules(baseState.site.storyVideoRules);
     const patchFeatures = pkg.configPatch?.features;
     const currentFeatures = baseState.site.features || DEFAULT_SITE_FEATURES;
     const nextFeatures: SiteFeaturesConfig = {
@@ -2886,6 +2914,7 @@ export function AdminPanelView() {
           : baseState.site.realUsersOnly,
       updatedAt: appliedAt,
       videoRules: nextVideoRules,
+      storyVideoRules: nextStoryVideoRules,
       features: nextFeatures,
       contentModeration: normalizeContentModeration({
         ...(baseState.site.contentModeration || DEFAULT_CONTENT_MODERATION),
@@ -3033,7 +3062,9 @@ export function AdminPanelView() {
           maintenanceMode?: boolean;
           realUsersOnly?: boolean;
           videoRules?: Partial<VideoRulesConfig>;
+          storyVideoRules?: Partial<StoryVideoRulesConfig>;
           features?: Partial<SiteFeaturesConfig>;
+          contentModeration?: Partial<ContentModerationConfig>;
           fcm?: { enabled?: boolean; vapidKey?: string };
           clearCaches?: boolean;
         };
@@ -7585,7 +7616,7 @@ ${itemsXml}
               </div>
             </section>
 
-            {/* Upload Update Package */}
+            {/* Upload & Export Update Package */}
             <section className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
@@ -7593,9 +7624,8 @@ ${itemsXml}
                     Atualizar via arquivo de atualização
                   </h2>
                   <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                    Baixe o código fonte para editar localmente ou insira um pacote{' '}
-                    <code className="font-mono">.json</code> de atualização validado pelo
-                    servidor.
+                    Gere um pacote <code className="font-mono">.json</code> com a versão e todas
+                    as configurações atuais do site ou selecione um arquivo existente para aplicar.
                   </p>
                 </div>
 
@@ -7603,15 +7633,54 @@ ${itemsXml}
                   type="button"
                   onClick={() =>
                     handleDownloadProtected(
-                      '/api/admin/updates/sample-package',
-                      'lumina-update-2.6.0.json'
+                      `/api/admin/updates/sample-package?version=${encodeURIComponent(
+                        state.site.version
+                      )}`,
+                      `lumina-update-${state.site.version}.json`
                     )
                   }
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>Baixar lumina-update-2.6.0.json</span>
+                  <span>Baixar lumina-update-{state.site.version}.json</span>
                 </button>
+              </div>
+
+              {/* Generate a new incremented update package with current site edits */}
+              <div className="mt-4 space-y-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    Gerar novo pacote com as melhorias atuais (v{state.site.version} → v
+                    {exportPackageVersion || suggestNextPatchVersion(state.site.version)})
+                  </p>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-[150px_1fr_auto]">
+                  <input
+                    type="text"
+                    value={exportPackageVersion}
+                    onChange={(e) => setExportPackageVersion(e.target.value)}
+                    placeholder={suggestNextPatchVersion(state.site.version)}
+                    aria-label="Versão do novo pacote de atualização"
+                    className="h-10 rounded-xl border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-950 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-white"
+                  />
+                  <input
+                    type="text"
+                    value={exportPackageNote}
+                    onChange={(e) => setExportPackageNote(e.target.value)}
+                    placeholder="Resumo das alterações no site (opcional)"
+                    aria-label="Notas da nova versão"
+                    className="h-10 rounded-xl border border-zinc-200 bg-white px-3 text-xs text-zinc-950 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={downloadingCode}
+                    onClick={() => void handleGenerateCustomUpdatePackage()}
+                    className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-zinc-950 px-4 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Gerar v{exportPackageVersion.trim() || suggestNextPatchVersion(state.site.version)}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 bg-zinc-50/60 px-6 py-8 text-center dark:border-zinc-700 dark:bg-zinc-900/40">
