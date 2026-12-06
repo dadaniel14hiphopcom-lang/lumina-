@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -9,8 +10,8 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { createZipBuffer } from './server/zip.ts';
-import type { ZipEntryInput } from './server/zip.ts';
+import { createZipBuffer, parseZipBuffer } from './server/zip.ts';
+import type { ParsedZipEntry, ZipEntryInput } from './server/zip.ts';
 import {
   buildSiteUpdatePackagePayload,
   compareSemver,
@@ -95,6 +96,7 @@ const POST_PREVIEWS_FILE = path.join(ROOT_DIR, '.lumina-post-previews.json');
 const USER_BLOCKS_FILE = path.join(ROOT_DIR, '.lumina-user-blocks.json');
 const PUSH_TOKENS_FILE = path.join(ROOT_DIR, '.lumina-push-tokens.json');
 const UPLOADS_DIR = path.join(ROOT_DIR, '.lumina-uploads');
+const BACKUPS_DIR = path.join(ROOT_DIR, '.lumina-backups');
 
 const FALLBACK_RANDOM_KEY = crypto.randomBytes(32);
 const ADMIN_EMAIL = 'dadaniel14hiphop.com@gmail.com';
@@ -589,7 +591,7 @@ interface IntegrationState {
     updateHistory: {
       id: string;
       version: string;
-      source: 'upload' | 'remote';
+      source: 'upload' | 'remote' | 'zip';
       notes: string[];
       appliedAt: number;
     }[];
@@ -1854,21 +1856,41 @@ function sanitizeHost(value: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-function collectAllowlistedProjectFiles(): ZipEntryInput[] {
+function collectAllowlistedProjectFiles(options?: { includeDist?: boolean }): ZipEntryInput[] {
   const entries: ZipEntryInput[] = [];
   const topFiles = [
     'package.json',
+    'package-lock.json',
+    'bun.lock',
     'index.html',
     'metadata.json',
     'tsconfig.json',
     'vite.config.ts',
+    'eslint.config.js',
     '.env.example',
     '.gitignore',
     '.nvmrc',
     '.node-version',
     'server.ts',
-    'lumina-update-2.7.0.json',
+    'firestore.rules',
+    'firebase-blueprint.json',
+    'README.md',
   ];
+
+  // Dynamically include root lumina-update-*.json packages
+  try {
+    for (const rootEntry of fs.readdirSync(ROOT_DIR, { withFileTypes: true })) {
+      if (
+        rootEntry.isFile() &&
+        /^lumina-update-[a-zA-Z0-9._-]+\.json$/.test(rootEntry.name) &&
+        !topFiles.includes(rootEntry.name)
+      ) {
+        topFiles.push(rootEntry.name);
+      }
+    }
+  } catch {
+    // Ignore root scan failures
+  }
 
   for (const rel of topFiles) {
     const full = path.resolve(ROOT_DIR, rel);
@@ -1900,7 +1922,537 @@ function collectAllowlistedProjectFiles(): ZipEntryInput[] {
   walkDir('src');
   walkDir('server');
   walkDir('public');
+  if (options?.includeDist) {
+    const distBase = path.resolve(ROOT_DIR, 'dist');
+    if (distBase.startsWith(ROOT_DIR + path.sep) && fs.existsSync(distBase)) {
+      const walkDist = (dirRel: string) => {
+        const baseDir = path.resolve(ROOT_DIR, dirRel);
+        if (!baseDir.startsWith(ROOT_DIR + path.sep) || !fs.existsSync(baseDir)) return;
+        for (const item of fs.readdirSync(baseDir, { withFileTypes: true })) {
+          const itemRel = path.posix.join(dirRel, item.name);
+          const itemFull = path.resolve(ROOT_DIR, itemRel);
+          if (!itemFull.startsWith(ROOT_DIR + path.sep)) continue;
+          if (item.isDirectory()) walkDist(itemRel);
+          else if (item.isFile()) entries.push({ name: itemRel, content: fs.readFileSync(itemFull) });
+        }
+      };
+      walkDist('dist');
+    }
+  }
   return entries;
+}
+
+type ZipFileCategory = 'src' | 'server' | 'public' | 'dist' | 'config';
+
+interface ClassifiedZipFile {
+  relPath: string;
+  fullPath: string;
+  content: Buffer;
+  category: ZipFileCategory;
+}
+
+interface SkippedZipFile {
+  relPath: string;
+  reason: string;
+}
+
+interface HostingBackupManifest {
+  id: string;
+  createdAt: number;
+  versionBefore: string;
+  versionAfter: string;
+  overwrittenFiles: string[];
+  createdFiles: string[];
+}
+
+const ALLOWED_TOP_PROJECT_FILES = new Set([
+  'package.json',
+  'package-lock.json',
+  'bun.lock',
+  'index.html',
+  'metadata.json',
+  'tsconfig.json',
+  'vite.config.ts',
+  'eslint.config.js',
+  'postcss.config.js',
+  'postcss.config.mjs',
+  'tailwind.config.js',
+  'tailwind.config.ts',
+  '.env.example',
+  '.gitignore',
+  '.nvmrc',
+  '.node-version',
+  'server.ts',
+  'firestore.rules',
+  'firestore.indexes.json',
+  'firebase-blueprint.json',
+  'README.md',
+  'lumina-release-manifest.json',
+]);
+
+const ALLOWED_TOP_PROJECT_DIRS = new Set(['src', 'server', 'public', 'dist', 'assets']);
+const DISALLOWED_ZIP_EXTENSIONS = new Set([
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.msi',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.scr',
+  '.com',
+]);
+
+function normalizeZipPathList(entries: ParsedZipEntry[]): Array<{ relPath: string; content: Buffer }> {
+  const rawFiles: Array<{ relPath: string; content: Buffer }> = [];
+  for (const entry of entries) {
+    if (entry.isDirectory) continue;
+    const cleaned = entry.name
+      .replace(/\\/g, '/')
+      .replace(/^(\.\/)+/, '')
+      .replace(/^\/+/, '');
+    if (!cleaned) continue;
+    if (cleaned.startsWith('__MACOSX/') || cleaned.endsWith('/.DS_Store') || cleaned === '.DS_Store') {
+      continue;
+    }
+    rawFiles.push({ relPath: cleaned, content: entry.content });
+  }
+
+  if (rawFiles.length === 0) return rawFiles;
+
+  // Strip a single common wrapper directory (e.g. "lumina-main/" or "lumina-source-v2.7.0/")
+  // unless that directory itself is a core project directory (src/, server/, public/, dist/, assets/).
+  const firstSlashIndices = rawFiles.map((f) => f.relPath.indexOf('/'));
+  if (firstSlashIndices.every((idx) => idx > 0)) {
+    const firstSegment = rawFiles[0].relPath.slice(0, firstSlashIndices[0]);
+    const allShareWrapper = rawFiles.every((f) => f.relPath.startsWith(`${firstSegment}/`));
+    if (
+      allShareWrapper &&
+      !ALLOWED_TOP_PROJECT_DIRS.has(firstSegment) &&
+      !ALLOWED_TOP_PROJECT_FILES.has(firstSegment) &&
+      !firstSegment.startsWith('.')
+    ) {
+      const stripped = rawFiles.map((f) => ({
+        relPath: f.relPath.slice(firstSegment.length + 1),
+        content: f.content,
+      }));
+      const looksLikeProject = stripped.some(
+        (f) =>
+          ALLOWED_TOP_PROJECT_FILES.has(f.relPath) ||
+          ALLOWED_TOP_PROJECT_DIRS.has(f.relPath.split('/')[0])
+      );
+      if (looksLikeProject) {
+        return stripped;
+      }
+    }
+  }
+
+  return rawFiles;
+}
+
+function classifyAndValidateZipEntries(entries: ParsedZipEntry[]): {
+  writable: ClassifiedZipFile[];
+  skipped: SkippedZipFile[];
+  detectedBuildBundleOnly: boolean;
+} {
+  const normalized = normalizeZipPathList(entries);
+  const writable: ClassifiedZipFile[] = [];
+  const skipped: SkippedZipFile[] = [];
+  const seenPaths = new Set<string>();
+
+  // Detect pure static build bundle (e.g. zipped contents of dist/: index.html + assets/ without src/ or server.ts)
+  const hasSrcOrServer = normalized.some(
+    (f) =>
+      f.relPath === 'server.ts' ||
+      f.relPath === 'package.json' ||
+      f.relPath.startsWith('src/') ||
+      f.relPath.startsWith('server/')
+  );
+  const hasRootAssetsAndIndex =
+    normalized.some((f) => f.relPath === 'index.html') &&
+    normalized.some((f) => f.relPath.startsWith('assets/'));
+  const detectedBuildBundleOnly = !hasSrcOrServer && hasRootAssetsAndIndex;
+
+  for (const item of normalized) {
+    let targetRel = item.relPath;
+    if (targetRel.includes('\0') || /^[a-zA-Z]:/.test(targetRel)) {
+      skipped.push({ relPath: item.relPath, reason: 'Caminho inválido bloqueado' });
+      continue;
+    }
+
+    const rawSegments = targetRel.split('/');
+    if (rawSegments.some((seg) => !seg || seg === '.' || seg === '..')) {
+      skipped.push({ relPath: item.relPath, reason: 'Segmento de caminho inseguro bloqueado' });
+      continue;
+    }
+
+    // Protect runtime secrets, environment files, git history, and node_modules
+    const topSegment = rawSegments[0];
+    const baseName = rawSegments[rawSegments.length - 1];
+    if (
+      topSegment === '.git' ||
+      topSegment === 'node_modules' ||
+      topSegment === 'dev-dist' ||
+      topSegment === '.aistudio' ||
+      topSegment.startsWith('.lumina-') ||
+      (baseName.startsWith('.env') && baseName !== '.env.example') ||
+      topSegment === 'firebase-applet-config.json'
+    ) {
+      skipped.push({ relPath: item.relPath, reason: 'Arquivo protegido da hospedagem preservado' });
+      continue;
+    }
+
+    const ext = path.posix.extname(baseName).toLowerCase();
+    if (DISALLOWED_ZIP_EXTENSIONS.has(ext)) {
+      skipped.push({ relPath: item.relPath, reason: `Extensão bloqueada (${ext})` });
+      continue;
+    }
+
+    if (detectedBuildBundleOnly && !targetRel.startsWith('dist/')) {
+      targetRel = path.posix.join('dist', targetRel);
+    }
+
+    const finalTop = targetRel.split('/')[0];
+    const isTopAllowed =
+      !targetRel.includes('/') &&
+      (ALLOWED_TOP_PROJECT_FILES.has(targetRel) ||
+        /^lumina-update-[a-zA-Z0-9._-]{1,40}\.json$/.test(targetRel));
+    const isDirAllowed = targetRel.includes('/') && ALLOWED_TOP_PROJECT_DIRS.has(finalTop);
+
+    if (!isTopAllowed && !isDirAllowed) {
+      skipped.push({ relPath: item.relPath, reason: 'Fora das pastas permitidas do projeto' });
+      continue;
+    }
+
+    const fullPath = path.resolve(ROOT_DIR, targetRel);
+    if (!fullPath.startsWith(ROOT_DIR + path.sep)) {
+      skipped.push({ relPath: item.relPath, reason: 'Violação de confinamento de diretório' });
+      continue;
+    }
+
+    if (seenPaths.has(targetRel)) continue;
+    seenPaths.add(targetRel);
+
+    let category: ZipFileCategory = 'config';
+    if (finalTop === 'src') category = 'src';
+    else if (finalTop === 'server' || targetRel === 'server.ts') category = 'server';
+    else if (finalTop === 'public') category = 'public';
+    else if (finalTop === 'dist' || finalTop === 'assets') category = 'dist';
+
+    writable.push({
+      relPath: targetRel,
+      fullPath,
+      content: item.content,
+      category,
+    });
+  }
+
+  return { writable, skipped, detectedBuildBundleOnly };
+}
+
+function inspectZipPackageMetadata(writable: ClassifiedZipFile[]) {
+  let detectedVersion: string | null = null;
+  let detectedChannel: 'stable' | 'beta' | null = null;
+  let detectedNotes: string[] = [];
+  let detectedConfigPatch: Record<string, unknown> | null = null;
+
+  const byPath = new Map<string, ClassifiedZipFile>();
+  let totalUncompressedBytes = 0;
+  let includesSrc = false;
+  let includesServer = false;
+  let includesPublic = false;
+  let includesDist = false;
+  let includesPackageJson = false;
+  const categoryCounts: Record<ZipFileCategory, number> = {
+    src: 0,
+    server: 0,
+    public: 0,
+    dist: 0,
+    config: 0,
+  };
+
+  for (const f of writable) {
+    byPath.set(f.relPath, f);
+    totalUncompressedBytes += f.content.length;
+    categoryCounts[f.category] += 1;
+    if (f.category === 'src') includesSrc = true;
+    if (f.category === 'server') includesServer = true;
+    if (f.category === 'public') includesPublic = true;
+    if (f.category === 'dist') includesDist = true;
+    if (f.relPath === 'package.json') includesPackageJson = true;
+  }
+
+  // 1. Check lumina-update-*.json
+  for (const [rel, f] of byPath.entries()) {
+    if (/^lumina-update-[a-zA-Z0-9._-]+\.json$/.test(rel)) {
+      try {
+        const parsed = JSON.parse(f.content.toString('utf8')) as {
+          version?: string;
+          channel?: string;
+          notes?: unknown[];
+          configPatch?: Record<string, unknown>;
+        };
+        if (typeof parsed.version === 'string' && /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(parsed.version.trim())) {
+          detectedVersion = parsed.version.trim();
+        }
+        if (parsed.channel === 'beta' || parsed.channel === 'stable') {
+          detectedChannel = parsed.channel;
+        }
+        if (Array.isArray(parsed.notes)) {
+          detectedNotes = parsed.notes.filter((n): n is string => typeof n === 'string').slice(0, 12);
+        }
+        if (parsed.configPatch && typeof parsed.configPatch === 'object') {
+          detectedConfigPatch = parsed.configPatch;
+        }
+        break;
+      } catch {
+        // Ignore invalid json
+      }
+    }
+  }
+
+  // 2. Check lumina-release-manifest.json
+  if (!detectedVersion && byPath.has('lumina-release-manifest.json')) {
+    try {
+      const parsed = JSON.parse(byPath.get('lumina-release-manifest.json')!.content.toString('utf8')) as {
+        version?: string;
+      };
+      if (typeof parsed.version === 'string' && /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(parsed.version.trim())) {
+        detectedVersion = parsed.version.trim();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 3. Check src/utils/siteVersion.ts
+  if (!detectedVersion && byPath.has('src/utils/siteVersion.ts')) {
+    const txt = byPath.get('src/utils/siteVersion.ts')!.content.toString('utf8');
+    const m = txt.match(/LUMINA_CURRENT_RELEASE_VERSION\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?)['"]/);
+    if (m?.[1]) detectedVersion = m[1];
+  }
+
+  // 4. Check package.json
+  if (!detectedVersion && byPath.has('package.json')) {
+    try {
+      const parsed = JSON.parse(byPath.get('package.json')!.content.toString('utf8')) as {
+        version?: string;
+      };
+      if (
+        typeof parsed.version === 'string' &&
+        /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(parsed.version.trim()) &&
+        parsed.version.trim() !== '0.0.0'
+      ) {
+        detectedVersion = parsed.version.trim();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return {
+    detectedVersion,
+    detectedChannel,
+    detectedNotes,
+    detectedConfigPatch,
+    includesSrc,
+    includesServer,
+    includesPublic,
+    includesDist,
+    includesPackageJson,
+    totalUncompressedBytes,
+    categoryCounts,
+  };
+}
+
+function pruneOldHostingBackups(maxKeep = 3): void {
+  try {
+    if (!fs.existsSync(BACKUPS_DIR)) return;
+    const dirs = fs
+      .readdirSync(BACKUPS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith('backup_'))
+      .map((d) => d.name)
+      .sort()
+      .reverse();
+    for (const stale of dirs.slice(maxKeep)) {
+      const target = path.resolve(BACKUPS_DIR, stale);
+      if (target.startsWith(BACKUPS_DIR + path.sep)) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+function createHostingBackup(
+  writable: ClassifiedZipFile[],
+  versionBefore: string,
+  versionAfter: string
+): HostingBackupManifest {
+  const id = `backup_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const backupRoot = path.resolve(BACKUPS_DIR, id);
+  const filesRoot = path.resolve(backupRoot, 'files');
+  if (!backupRoot.startsWith(BACKUPS_DIR + path.sep)) {
+    throw new Error('Caminho de backup inválido.');
+  }
+  fs.mkdirSync(filesRoot, { recursive: true });
+
+  const overwrittenFiles: string[] = [];
+  const createdFiles: string[] = [];
+
+  for (const item of writable) {
+    if (fs.existsSync(item.fullPath)) {
+      const dest = path.resolve(filesRoot, item.relPath);
+      if (!dest.startsWith(filesRoot + path.sep)) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(item.fullPath, dest);
+      overwrittenFiles.push(item.relPath);
+    } else {
+      createdFiles.push(item.relPath);
+    }
+  }
+
+  const manifest: HostingBackupManifest = {
+    id,
+    createdAt: Date.now(),
+    versionBefore,
+    versionAfter,
+    overwrittenFiles,
+    createdFiles,
+  };
+  fs.writeFileSync(path.join(backupRoot, 'backup-manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  pruneOldHostingBackups(3);
+  return manifest;
+}
+
+function restoreHostingBackupById(backupId: string): HostingBackupManifest {
+  if (!/^backup_[a-zA-Z0-9_-]{4,40}$/.test(backupId)) {
+    throw new Error('Identificador de backup inválido.');
+  }
+  const backupRoot = path.resolve(BACKUPS_DIR, backupId);
+  if (!backupRoot.startsWith(BACKUPS_DIR + path.sep) || !fs.existsSync(backupRoot)) {
+    throw new Error('Backup não encontrado na hospedagem.');
+  }
+  const manifestPath = path.resolve(backupRoot, 'backup-manifest.json');
+  if (!manifestPath.startsWith(backupRoot + path.sep) || !fs.existsSync(manifestPath)) {
+    throw new Error('Manifesto do backup corrompido ou ausente.');
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as HostingBackupManifest;
+  const filesRoot = path.resolve(backupRoot, 'files');
+
+  for (const rel of manifest.overwrittenFiles || []) {
+    const srcFile = path.resolve(filesRoot, rel);
+    const dstFile = path.resolve(ROOT_DIR, rel);
+    if (
+      srcFile.startsWith(filesRoot + path.sep) &&
+      dstFile.startsWith(ROOT_DIR + path.sep) &&
+      fs.existsSync(srcFile)
+    ) {
+      fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+      fs.copyFileSync(srcFile, dstFile);
+    }
+  }
+
+  for (const rel of manifest.createdFiles || []) {
+    const dstFile = path.resolve(ROOT_DIR, rel);
+    if (dstFile.startsWith(ROOT_DIR + path.sep) && fs.existsSync(dstFile)) {
+      fs.unlinkSync(dstFile);
+    }
+  }
+
+  return manifest;
+}
+
+function listHostingBackups(): HostingBackupManifest[] {
+  try {
+    if (!fs.existsSync(BACKUPS_DIR)) return [];
+    const dirs = fs
+      .readdirSync(BACKUPS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^backup_[a-zA-Z0-9_-]{4,40}$/.test(d.name))
+      .map((d) => d.name)
+      .sort()
+      .reverse();
+    const out: HostingBackupManifest[] = [];
+    for (const id of dirs.slice(0, 5)) {
+      const manifestPath = path.resolve(BACKUPS_DIR, id, 'backup-manifest.json');
+      if (manifestPath.startsWith(BACKUPS_DIR + path.sep) && fs.existsSync(manifestPath)) {
+        try {
+          out.push(JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as HostingBackupManifest);
+        } catch {
+          // Ignore malformed manifest
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function runViteProductionBuild(): Promise<{ ok: boolean; status: string }> {
+  const viteBin = path.resolve(ROOT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
+  if (!viteBin.startsWith(ROOT_DIR + path.sep) || !fs.existsSync(viteBin)) {
+    return {
+      ok: false,
+      status: 'Vite local não encontrado em node_modules; execute npm run build manualmente se necessário.',
+    };
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [viteBin, 'build'],
+      {
+        cwd: ROOT_DIR,
+        timeout: 120_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, NODE_ENV: 'production' },
+      },
+      (err, _stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || err.message || '').trim().split('\n').slice(-3).join(' ');
+          resolve({
+            ok: false,
+            status: detail
+              ? `Arquivos extraídos, mas houve erro ao compilar dist/: ${detail.slice(0, 220)}`
+              : 'Arquivos extraídos, mas a recompilação automática falhou.',
+          });
+          return;
+        }
+        resolve({ ok: true, status: 'Build de produção (dist/) recompilado com sucesso.' });
+      }
+    );
+  });
+}
+
+async function purgeCloudflareZoneCacheServer(
+  state: IntegrationState
+): Promise<{ purged: boolean; reason?: string }> {
+  const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  const cfCfg = getNormalizedCloudflareConfig(state);
+  if (!cfToken || !cfCfg.enabled || !cfCfg.zoneId) {
+    return { purged: false };
+  }
+  try {
+    const cfRes = await fetch(
+      `https://api.cloudflare.com/client/v4/zones/${cfCfg.zoneId}/purge_cache`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ purge_everything: true }),
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    const cfData = (await cfRes.json().catch(() => ({}))) as { success?: boolean };
+    return { purged: Boolean(cfRes.ok && cfData.success) };
+  } catch {
+    return { purged: false };
+  }
 }
 
 function isSafePreviewMediaUrl(raw?: string): boolean {
@@ -5474,10 +6026,11 @@ async function startServer() {
     });
   });
 
-  // Download full source code bundle (.zip)
-  app.get('/api/admin/updates/download-code', requireAdminAuth, (_req, res) => {
+  // Download full source code bundle (.zip), optionally including built dist/
+  app.get('/api/admin/updates/download-code', requireAdminAuth, (req, res) => {
     const state = readAdminState();
-    const files = collectAllowlistedProjectFiles();
+    const includeDist = req.query.includeDist === '1' || req.query.includeDist === 'true';
+    const files = collectAllowlistedProjectFiles({ includeDist });
     files.push({
       name: 'lumina-release-manifest.json',
       content: JSON.stringify(
@@ -5485,6 +6038,7 @@ async function startServer() {
           app: 'Lumina',
           version: state.site.version,
           exportedAt: new Date().toISOString(),
+          includesDist: includeDist && files.some((f) => f.name.startsWith('dist/')),
           filesCount: files.length,
         },
         null,
@@ -5499,6 +6053,348 @@ async function startServer() {
       `attachment; filename="lumina-source-v${state.site.version}.zip"`
     );
     res.send(zipBuffer);
+  });
+
+  // Inspect an uploaded full-site .zip bundle before applying to hosting files
+  app.post(
+    '/api/admin/updates/inspect-zip',
+    requireAdminAuth,
+    express.raw({
+      type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
+      limit: '80mb',
+    }),
+    (req, res) => {
+      try {
+        const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (rawBuf.length < 22) {
+          res.status(400).json({ error: 'Envie um arquivo .zip válido.' });
+          return;
+        }
+        const entries = parseZipBuffer(rawBuf);
+        const { writable, skipped, detectedBuildBundleOnly } = classifyAndValidateZipEntries(entries);
+        if (writable.length === 0) {
+          res.status(400).json({
+            error:
+              'Nenhum arquivo válido do projeto foi encontrado no .zip (verifique se contém src/, public/, dist/, index.html ou server.ts).',
+          });
+          return;
+        }
+        const meta = inspectZipPackageMetadata(writable);
+        res.json({
+          ok: true,
+          totalEntries: entries.filter((e) => !e.isDirectory).length,
+          writableCount: writable.length,
+          skippedCount: skipped.length,
+          detectedBuildBundleOnly,
+          ...meta,
+          samplePaths: writable.slice(0, 24).map((w) => w.relPath),
+          skippedPaths: skipped.slice(0, 15),
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Falha ao ler arquivo .zip.',
+        });
+      }
+    }
+  );
+
+  // Extract & apply a full-site .zip archive directly onto hosting project files
+  app.post(
+    '/api/admin/updates/apply-zip',
+    requireAdminAuth,
+    express.raw({
+      type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
+      limit: '80mb',
+    }),
+    async (req, res) => {
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.length < 22) {
+        res.status(400).json({ error: 'Envie um arquivo .zip válido para aplicar.' });
+        return;
+      }
+
+      let entries: ParsedZipEntry[];
+      try {
+        entries = parseZipBuffer(rawBuf);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Arquivo .zip inválido ou corrompido.',
+        });
+        return;
+      }
+
+      const { writable, skipped, detectedBuildBundleOnly } = classifyAndValidateZipEntries(entries);
+      if (writable.length === 0) {
+        res.status(400).json({
+          error: 'O arquivo .zip não contém arquivos atualizáveis da Lumina.',
+        });
+        return;
+      }
+
+      const meta = inspectZipPackageMetadata(writable);
+      const state = readAdminState();
+      const rawVersionParam =
+        typeof req.query.version === 'string' ? req.query.version.trim().replace(/^v/i, '') : '';
+      const targetVersion = /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(rawVersionParam)
+        ? rawVersionParam
+        : meta.detectedVersion || state.site.version || LUMINA_CURRENT_RELEASE_VERSION;
+      const customNote =
+        typeof req.query.note === 'string' ? req.query.note.trim().slice(0, 300) : '';
+      const shouldBackup = req.query.backup !== '0' && req.query.backup !== 'false';
+      const shouldRebuild = req.query.rebuild !== '0' && req.query.rebuild !== 'false';
+      const shouldPurgeCf = req.query.purgeCloudflare !== '0' && req.query.purgeCloudflare !== 'false';
+
+      let backupManifest: HostingBackupManifest | null = null;
+      if (shouldBackup) {
+        try {
+          backupManifest = createHostingBackup(writable, state.site.version, targetVersion);
+        } catch (err) {
+          res.status(500).json({
+            error:
+              err instanceof Error
+                ? `Falha ao criar backup antes de gravar: ${err.message}`
+                : 'Não foi possível criar backup de segurança.',
+          });
+          return;
+        }
+      }
+
+      // Write all validated files onto hosting filesystem; rollback automatically on error
+      const newlyWritten: string[] = [];
+      try {
+        for (const file of writable) {
+          fs.mkdirSync(path.dirname(file.fullPath), { recursive: true });
+          fs.writeFileSync(file.fullPath, file.content);
+          newlyWritten.push(file.relPath);
+        }
+      } catch (err) {
+        if (backupManifest) {
+          try {
+            restoreHostingBackupById(backupManifest.id);
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? `Erro ao gravar arquivo na hospedagem (${err.message}). Alterações revertidas.`
+              : 'Erro ao gravar arquivos na hospedagem.',
+        });
+        return;
+      }
+
+      // Optional automatic production build if src/ or index.html changed and dist/ wasn't included
+      let rebuildOk = false;
+      let rebuildStatus = meta.includesDist
+        ? 'Pasta dist/ pronta incluída no pacote ZIP e aplicada diretamente.'
+        : 'Nenhuma alteração de frontend exigiu recompilação.';
+      if (
+        shouldRebuild &&
+        !meta.includesDist &&
+        (meta.includesSrc ||
+          meta.includesPublic ||
+          writable.some((w) => w.relPath === 'index.html' || w.relPath === 'vite.config.ts'))
+      ) {
+        const buildRes = await runViteProductionBuild();
+        rebuildOk = buildRes.ok;
+        rebuildStatus = buildRes.status;
+      } else if (meta.includesDist) {
+        rebuildOk = true;
+      }
+
+      // Update site state, version & configPatch if present inside ZIP
+      state.site.version = targetVersion;
+      if (meta.detectedChannel) {
+        state.site.channel = meta.detectedChannel;
+      }
+      state.site.features = {
+        ...DEFAULT_ADMIN_STATE.site.features!,
+        ...(state.site.features || {}),
+      };
+      const patch = meta.detectedConfigPatch;
+      if (patch) {
+        if (typeof patch.announcementBanner === 'string') {
+          state.site.announcementBanner = patch.announcementBanner.slice(0, 220);
+        }
+        if (typeof patch.maintenanceMode === 'boolean') {
+          state.site.maintenanceMode = patch.maintenanceMode;
+        }
+        if (typeof patch.realUsersOnly === 'boolean') {
+          state.site.realUsersOnly = patch.realUsersOnly;
+        }
+        if (patch.videoRules && typeof patch.videoRules === 'object') {
+          const vr = patch.videoRules as Record<string, unknown>;
+          if (typeof vr.maxVideoSizeMB === 'number' && Number.isFinite(vr.maxVideoSizeMB)) {
+            state.site.videoRules.maxVideoSizeMB = Math.min(250, Math.max(1, Math.round(vr.maxVideoSizeMB)));
+          }
+          if (typeof vr.maxReelDurationSec === 'number' && Number.isFinite(vr.maxReelDurationSec)) {
+            state.site.videoRules.maxReelDurationSec = Math.min(300, Math.max(5, Math.round(vr.maxReelDurationSec)));
+          }
+          if (typeof vr.allowVideoReels === 'boolean') {
+            state.site.videoRules.allowVideoReels = vr.allowVideoReels;
+          }
+        }
+        if (patch.storyVideoRules && typeof patch.storyVideoRules === 'object') {
+          state.site.storyVideoRules = normalizeStoryVideoRules({
+            ...(state.site.storyVideoRules || DEFAULT_STORY_VIDEO_RULES_CONST),
+            ...(patch.storyVideoRules as Record<string, unknown>),
+          });
+        }
+        if (patch.features && typeof patch.features === 'object') {
+          const ft = patch.features as Record<string, unknown>;
+          const keys = [
+            'showSuggestions',
+            'enableTextPosts',
+            'enableStoryMusic',
+            'enableStoryTemplates',
+            'enableCalls',
+            'showVersionBadge',
+          ] as const;
+          for (const k of keys) {
+            if (typeof ft[k] === 'boolean') {
+              state.site.features![k] = ft[k] as boolean;
+            }
+          }
+        }
+        if (patch.fcm && typeof patch.fcm === 'object') {
+          const fcmPatch = patch.fcm as Record<string, unknown>;
+          state.fcm = state.fcm || { vapidKey: '', enabled: true };
+          if (typeof fcmPatch.enabled === 'boolean') {
+            state.fcm.enabled = fcmPatch.enabled;
+          }
+          if (typeof fcmPatch.vapidKey === 'string' && fcmPatch.vapidKey.trim()) {
+            state.fcm.vapidKey = fcmPatch.vapidKey.trim();
+          }
+        }
+        if (patch.contentModeration && typeof patch.contentModeration === 'object') {
+          state.site.contentModeration = normalizeContentModeration(
+            patch.contentModeration as Partial<ContentModerationConfig>
+          );
+        }
+      }
+
+      const now = Date.now();
+      const notes: string[] = [];
+      if (customNote) notes.push(customNote);
+      for (const n of meta.detectedNotes) {
+        if (!notes.includes(n)) notes.push(n);
+      }
+      if (notes.length === 0) {
+        notes.push(
+          `Atualização completa via ZIP (${newlyWritten.length} arquivos gravados na hospedagem)`
+        );
+      }
+      state.site.updatedAt = now;
+      state.site.updateHistory.unshift({
+        id: `upd_zip_${now}`,
+        version: targetVersion,
+        source: 'zip',
+        notes: notes.slice(0, 12),
+        appliedAt: now,
+      });
+      state.site.updateHistory = state.site.updateHistory.slice(0, 20);
+      writeAdminState(state);
+
+      supabaseUsersCache = null;
+      supabaseContentCache = null;
+      sbThreadsCacheMap.clear();
+
+      const cfResult = shouldPurgeCf
+        ? await purgeCloudflareZoneCacheServer(state)
+        : { purged: false };
+
+      broadcastRealtimeEvent({
+        type: 'site_meta_update',
+        updatedAt: now,
+        version: state.site.version,
+        clearCaches: true,
+      });
+
+      res.json({
+        ok: true,
+        site: state.site,
+        fcm: state.fcm,
+        filesWritten: newlyWritten.length,
+        filesSkipped: skipped.length,
+        detectedBuildBundleOnly,
+        backendChanged: meta.includesServer || meta.includesPackageJson,
+        rebuildOk,
+        rebuildStatus,
+        cloudflarePurged: cfResult.purged,
+        backupId: backupManifest?.id || null,
+        categoryCounts: meta.categoryCounts,
+        writtenSample: newlyWritten.slice(0, 20),
+        skippedPaths: skipped.slice(0, 15),
+        backups: listHostingBackups(),
+      });
+    }
+  );
+
+  app.get('/api/admin/updates/backups', requireAdminAuth, (_req, res) => {
+    res.json({ ok: true, backups: listHostingBackups() });
+  });
+
+  app.post('/api/admin/updates/rollback', requireAdminAuth, async (req, res) => {
+    const backupId = typeof req.body?.backupId === 'string' ? req.body.backupId.trim() : '';
+    try {
+      const manifest = restoreHostingBackupById(backupId);
+      const state = readAdminState();
+      const restoredFrontend = [...manifest.overwrittenFiles, ...manifest.createdFiles].some(
+        (f) => f.startsWith('src/') || f === 'index.html' || f.startsWith('public/')
+      );
+      const hadDistInBackup = manifest.overwrittenFiles.some((f) => f.startsWith('dist/'));
+      let rebuildStatus = 'Arquivos anteriores restaurados.';
+      if (restoredFrontend && !hadDistInBackup) {
+        const buildRes = await runViteProductionBuild();
+        rebuildStatus = buildRes.status;
+      }
+
+      const now = Date.now();
+      state.site.version = manifest.versionBefore || state.site.version;
+      state.site.updatedAt = now;
+      state.site.updateHistory.unshift({
+        id: `upd_rb_${now}`,
+        version: state.site.version,
+        source: 'zip',
+        notes: [`Rollback restaurado do backup ${manifest.id} (${manifest.overwrittenFiles.length} arquivos)`],
+        appliedAt: now,
+      });
+      state.site.updateHistory = state.site.updateHistory.slice(0, 20);
+      writeAdminState(state);
+
+      await purgeCloudflareZoneCacheServer(state);
+      broadcastRealtimeEvent({
+        type: 'site_meta_update',
+        updatedAt: now,
+        version: state.site.version,
+        clearCaches: true,
+      });
+
+      res.json({
+        ok: true,
+        site: state.site,
+        restoredFiles: manifest.overwrittenFiles.length,
+        removedNewFiles: manifest.createdFiles.length,
+        rebuildStatus,
+        backups: listHostingBackups(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao restaurar backup.',
+      });
+    }
+  });
+
+  app.post('/api/admin/updates/restart-server', requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      restarting: true,
+      message: 'Reiniciando servidor Node.js para carregar os novos arquivos...',
+    });
+    setTimeout(() => {
+      process.exit(0);
+    }, 600);
   });
 
   // Download live update package (.json) reflecting current site version, edits & rules

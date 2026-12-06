@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Archive,
   ArrowDownToLine,
   BadgeCheck,
   Ban,
@@ -19,6 +20,7 @@ import {
   LogOut,
   Mail,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Server,
@@ -212,7 +214,7 @@ interface ServerOverview {
       updateHistory: {
         id: string;
         version: string;
-        source: 'upload' | 'remote';
+        source: 'upload' | 'remote' | 'zip';
         notes: string[];
         appliedAt: number;
       }[];
@@ -687,7 +689,54 @@ export function AdminPanelView() {
     suggestNextPatchVersion(LUMINA_CURRENT_RELEASE_VERSION)
   );
   const [exportPackageNote, setExportPackageNote] = useState<string>('');
+  const [includeDistInDownload, setIncludeDistInDownload] = useState<boolean>(false);
+  const [zipUpdateFile, setZipUpdateFile] = useState<File | null>(null);
+  const [zipInspecting, setZipInspecting] = useState<boolean>(false);
+  const [zipInspection, setZipInspection] = useState<{
+    totalEntries: number;
+    writableCount: number;
+    skippedCount: number;
+    detectedBuildBundleOnly?: boolean;
+    detectedVersion: string | null;
+    detectedNotes: string[];
+    includesSrc: boolean;
+    includesServer: boolean;
+    includesPublic: boolean;
+    includesDist: boolean;
+    totalUncompressedBytes: number;
+    categoryCounts: Record<'src' | 'server' | 'public' | 'dist' | 'config', number>;
+    samplePaths: string[];
+    skippedPaths: Array<{ relPath: string; reason: string }>;
+  } | null>(null);
+  const [zipTargetVersion, setZipTargetVersion] = useState<string>('');
+  const [zipCustomNote, setZipCustomNote] = useState<string>('');
+  const [zipCreateBackup, setZipCreateBackup] = useState<boolean>(true);
+  const [zipAutoRebuild, setZipAutoRebuild] = useState<boolean>(true);
+  const [zipPurgeCloudflare, setZipPurgeCloudflare] = useState<boolean>(true);
+  const [zipApplyResult, setZipApplyResult] = useState<{
+    filesWritten: number;
+    filesSkipped: number;
+    backendChanged: boolean;
+    rebuildOk: boolean;
+    rebuildStatus: string;
+    cloudflarePurged: boolean;
+    backupId: string | null;
+    version: string;
+  } | null>(null);
+  const [hostingBackups, setHostingBackups] = useState<
+    Array<{
+      id: string;
+      createdAt: number;
+      versionBefore: string;
+      versionAfter: string;
+      overwrittenFiles: string[];
+      createdFiles: string[];
+    }>
+  >([]);
+  const [restoringBackupId, setRestoringBackupId] = useState<string | null>(null);
+  const [restartingServer, setRestartingServer] = useState<boolean>(false);
   const updateFileRef = useRef<HTMLInputElement | null>(null);
+  const zipFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastAutoCheckKeyRef = useRef<string>('');
   const lastFocusCheckAtRef = useRef<number>(0);
   const envMountCheckStartedRef = useRef<boolean>(false);
@@ -3134,6 +3183,217 @@ export function AdminPanelView() {
       showToast('Envie um arquivo de atualização .json válido');
     } finally {
       setApplyingUpdate(false);
+    }
+  };
+
+  const loadHostingBackups = async () => {
+    if (!authStatus.serverAvailable || !adminToken) return;
+    try {
+      const res = await authFetch('/api/admin/updates/backups');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        backups?: Array<{
+          id: string;
+          createdAt: number;
+          versionBefore: string;
+          versionAfter: string;
+          overwrittenFiles: string[];
+          createdFiles: string[];
+        }>;
+      };
+      if (Array.isArray(data.backups)) {
+        setHostingBackups(data.backups);
+      }
+    } catch {
+      // Ignore background backup list failures
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'updates' && authStatus.serverAvailable && adminToken) {
+      void loadHostingBackups();
+    }
+  }, [activeTab, authStatus.serverAvailable, adminToken]);
+
+  const handleSelectZipUpdateFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      showToast('Selecione um arquivo compactado no formato .zip');
+      return;
+    }
+    if (file.size > 80 * 1024 * 1024) {
+      showToast('O arquivo .zip excede o limite de 80 MB');
+      return;
+    }
+    if (!authStatus.serverAvailable) {
+      showToast('A atualização completa via .zip requer o servidor Node.js ativo na hospedagem');
+      return;
+    }
+
+    setZipUpdateFile(file);
+    setZipInspection(null);
+    setZipApplyResult(null);
+    setZipInspecting(true);
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const res = await authFetch('/api/admin/updates/inspect-zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: buffer,
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        showToast(data?.error || 'Não foi possível inspecionar o arquivo .zip');
+        setZipUpdateFile(null);
+        return;
+      }
+      setZipInspection(data);
+      const currentVer = overview?.state?.site?.version || siteMeta.version || LUMINA_CURRENT_RELEASE_VERSION;
+      setZipTargetVersion(data.detectedVersion || suggestNextPatchVersion(currentVer));
+      setZipCustomNote(
+        Array.isArray(data.detectedNotes) && data.detectedNotes[0] ? data.detectedNotes[0] : ''
+      );
+    } catch {
+      showToast('Falha ao ler arquivo .zip selecionado');
+      setZipUpdateFile(null);
+    } finally {
+      setZipInspecting(false);
+    }
+  };
+
+  const handleApplyZipUpdate = async () => {
+    if (!zipUpdateFile || !zipInspection) return;
+    const cleanVer = zipTargetVersion.trim().replace(/^v/i, '');
+    if (cleanVer && !/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(cleanVer)) {
+      showToast('Informe uma versão semântica válida (ex: 2.7.1)');
+      return;
+    }
+
+    setApplyingUpdate(true);
+    try {
+      const params = new URLSearchParams({
+        backup: zipCreateBackup ? '1' : '0',
+        rebuild: zipAutoRebuild ? '1' : '0',
+        purgeCloudflare: zipPurgeCloudflare ? '1' : '0',
+      });
+      if (cleanVer) params.set('version', cleanVer);
+      if (zipCustomNote.trim()) params.set('note', zipCustomNote.trim());
+
+      const buffer = await zipUpdateFile.arrayBuffer();
+      const res = await authFetch(`/api/admin/updates/apply-zip?${params.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: buffer,
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.site) {
+        showToast(data?.error || 'Erro ao aplicar arquivos do .zip na hospedagem');
+        return;
+      }
+
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              state: {
+                ...prev.state,
+                ...(data.fcm ? { fcm: data.fcm } : {}),
+                site: data.site,
+              },
+            }
+          : prev
+      );
+      await syncMetaFromSiteState(data.site, {
+        purgeCaches: true,
+        syncCloud: true,
+        fcmVapidKey: data.fcm?.vapidKey,
+      });
+      if (Array.isArray(data.backups)) {
+        setHostingBackups(data.backups);
+      } else {
+        void loadHostingBackups();
+      }
+      setZipApplyResult({
+        filesWritten: data.filesWritten || 0,
+        filesSkipped: data.filesSkipped || 0,
+        backendChanged: Boolean(data.backendChanged),
+        rebuildOk: Boolean(data.rebuildOk),
+        rebuildStatus: String(data.rebuildStatus || ''),
+        cloudflarePurged: Boolean(data.cloudflarePurged),
+        backupId: data.backupId || null,
+        version: data.site.version,
+      });
+      setUpdateCheck((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentVersion: data.site.version,
+              hasUpdate: compareSemver(prev.latestVersion, data.site.version) > 0,
+            }
+          : prev
+      );
+      await refreshSiteMeta();
+      showToast(
+        `${data.filesWritten} arquivos do .zip aplicados na hospedagem (v${data.site.version})`
+      );
+    } catch {
+      showToast('Falha de rede ao enviar arquivo .zip para a hospedagem');
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleRollbackBackup = async (backupId: string) => {
+    setRestoringBackupId(backupId);
+    try {
+      const res = await authFetch('/api/admin/updates/rollback', {
+        method: 'POST',
+        body: JSON.stringify({ backupId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.site) {
+        showToast(data?.error || 'Falha ao restaurar backup');
+        return;
+      }
+      setOverview((prev) =>
+        prev ? { ...prev, state: { ...prev.state, site: data.site } } : prev
+      );
+      await syncMetaFromSiteState(data.site, { purgeCaches: true, syncCloud: true });
+      if (Array.isArray(data.backups)) {
+        setHostingBackups(data.backups);
+      }
+      await refreshSiteMeta();
+      showToast(`Backup restaurado (${data.restoredFiles} arquivos) — v${data.site.version}`);
+    } catch {
+      showToast('Erro ao restaurar backup da hospedagem');
+    } finally {
+      setRestoringBackupId(null);
+    }
+  };
+
+  const handleRestartServerNode = async () => {
+    setRestartingServer(true);
+    try {
+      const res = await authFetch('/api/admin/updates/restart-server', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        showToast('Reiniciando servidor Node.js... Aguarde 3 segundos e recarregue a página.');
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 3200);
+      } else {
+        showToast('Não foi possível reiniciar o processo automaticamente');
+        setRestartingServer(false);
+      }
+    } catch {
+      showToast('Reinicialização solicitada. Recarregue em alguns segundos.');
+      setRestartingServer(false);
     }
   };
 
@@ -7353,7 +7613,7 @@ ${itemsXml}
                     disabled={downloadingCode}
                     onClick={() =>
                       handleDownloadProtected(
-                        '/api/admin/updates/download-code',
+                        `/api/admin/updates/download-code${includeDistInDownload ? '?includeDist=1' : ''}`,
                         `lumina-source-v${state.site.version}.zip`
                       )
                     }
@@ -7364,6 +7624,16 @@ ${itemsXml}
                       {downloadingCode ? 'Compactando...' : 'Baixar o código (.zip)'}
                     </span>
                   </button>
+
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-200 px-3 py-2 text-[11px] font-medium text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
+                    <input
+                      type="checkbox"
+                      checked={includeDistInDownload}
+                      onChange={(e) => setIncludeDistInDownload(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-sky-600"
+                    />
+                    <span>Incluir dist/</span>
+                  </label>
 
                   <button
                     type="button"
@@ -7616,12 +7886,309 @@ ${itemsXml}
               </div>
             </section>
 
-            {/* Upload & Export Update Package */}
+            {/* Full-Site ZIP Upload & Direct Hosting Replacement */}
+            <section className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                    <Archive className="h-5 w-5" />
+                  </span>
+                  <div>
+                    <h2 className="text-base font-bold text-zinc-950 dark:text-white">
+                      Atualizar Todos os Arquivos do Site via .ZIP (Hospedagem)
+                    </h2>
+                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      Envie um arquivo <code className="font-mono">.zip</code> completo com os arquivos
+                      do site (<code className="font-mono">src/</code>,{' '}
+                      <code className="font-mono">server/</code>,{' '}
+                      <code className="font-mono">public/</code>,{' '}
+                      <code className="font-mono">dist/</code>,{' '}
+                      <code className="font-mono">server.ts</code>) para atualizar os arquivos
+                      diretamente na hospedagem preservando <code className="font-mono">.env</code> e
+                      dados do painel.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {!authStatus.serverAvailable && (
+                <div className="mt-4 rounded-xl border border-amber-300/70 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  Para aplicar um arquivo .zip diretamente nos arquivos da hospedagem, acesse o painel
+                  com o servidor Node.js ativo (<code className="font-mono">npm start</code>).
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-sky-300 bg-sky-50/40 px-6 py-7 text-center dark:border-sky-800/70 dark:bg-sky-950/15">
+                <Archive className="mb-2 h-6 w-6 text-sky-600 dark:text-sky-400" />
+                <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  {zipInspecting
+                    ? 'Analisando conteúdo do arquivo .zip...'
+                    : zipUpdateFile
+                    ? `Selecionado: ${zipUpdateFile.name} (${(zipUpdateFile.size / (1024 * 1024)).toFixed(2)} MB)`
+                    : 'Enviar pacote .zip completo do site'}
+                </p>
+                <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                  Aceita <code className="font-mono">lumina-source-*.zip</code>, ZIP do GitHub ou
+                  pasta <code className="font-mono">dist.zip</code> até 80 MB
+                </p>
+                <input
+                  ref={zipFileInputRef}
+                  type="file"
+                  accept=".zip,application/zip,application/x-zip-compressed"
+                  onChange={handleSelectZipUpdateFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={zipInspecting || applyingUpdate || !authStatus.serverAvailable}
+                  onClick={() => zipFileInputRef.current?.click()}
+                  className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  <Upload className="h-4 w-4" />
+                  <span>
+                    {zipInspecting
+                      ? 'Lendo .zip...'
+                      : zipUpdateFile
+                      ? 'Escolher outro .zip'
+                      : 'Selecionar arquivo .zip completo'}
+                  </span>
+                </button>
+              </div>
+
+              {zipInspection && (
+                <div className="mt-4 space-y-4 rounded-xl border border-zinc-200 bg-zinc-50/80 p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-zinc-950 dark:text-white">
+                        Prévia da atualização na hospedagem
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {zipInspection.writableCount} arquivos serão gravados (
+                        {(zipInspection.totalUncompressedBytes / (1024 * 1024)).toFixed(2)} MB
+                        descompactados)
+                        {zipInspection.skippedCount > 0 &&
+                          ` · ${zipInspection.skippedCount} protegidos preservados`}
+                      </p>
+                    </div>
+                    {zipInspection.detectedVersion && (
+                      <span className="rounded-lg bg-sky-500/10 px-2.5 py-1 font-mono text-xs font-semibold text-sky-700 dark:text-sky-300">
+                        Detectada v{zipInspection.detectedVersion}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
+                    {[
+                      { label: 'Frontend (src/)', count: zipInspection.categoryCounts.src },
+                      { label: 'Backend (server)', count: zipInspection.categoryCounts.server },
+                      { label: 'Público (public/)', count: zipInspection.categoryCounts.public },
+                      { label: 'Build (dist/)', count: zipInspection.categoryCounts.dist },
+                      { label: 'Raiz / Config', count: zipInspection.categoryCounts.config },
+                    ].map((cat) => (
+                      <div
+                        key={cat.label}
+                        className="rounded-lg border border-zinc-200 bg-white px-2.5 py-2 dark:border-zinc-800 dark:bg-zinc-950"
+                      >
+                        <p className="text-[10px] text-zinc-500 dark:text-zinc-400">{cat.label}</p>
+                        <p className="mt-0.5 font-mono font-bold text-zinc-950 tabular-nums dark:text-white">
+                          {cat.count}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {zipInspection.samplePaths.length > 0 && (
+                    <div className="max-h-28 overflow-y-auto rounded-lg border border-zinc-200 bg-white p-2.5 font-mono text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400">
+                      {zipInspection.samplePaths.map((p) => (
+                        <div key={p} className="truncate">
+                          {p}
+                        </div>
+                      ))}
+                      {zipInspection.writableCount > zipInspection.samplePaths.length && (
+                        <div className="mt-1 text-zinc-400">
+                          + {zipInspection.writableCount - zipInspection.samplePaths.length}{' '}
+                          outros arquivos...
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid gap-2.5 sm:grid-cols-[160px_1fr]">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
+                        Versão após aplicar
+                      </span>
+                      <input
+                        type="text"
+                        value={zipTargetVersion}
+                        onChange={(e) => setZipTargetVersion(e.target.value)}
+                        placeholder={suggestNextPatchVersion(state.site.version)}
+                        className="h-9 w-full rounded-xl border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-950 dark:text-white"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
+                        Descrição da atualização (opcional)
+                      </span>
+                      <input
+                        type="text"
+                        value={zipCustomNote}
+                        onChange={(e) => setZipCustomNote(e.target.value)}
+                        placeholder="Ex: Novo layout do Reels e correções na hospedagem"
+                        className="h-9 w-full rounded-xl border border-zinc-200 bg-white px-3 text-xs text-zinc-950 dark:border-zinc-800 dark:bg-zinc-950 dark:text-white"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 text-xs text-zinc-700 dark:text-zinc-300">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={zipCreateBackup}
+                        onChange={(e) => setZipCreateBackup(e.target.checked)}
+                        className="h-4 w-4 accent-sky-600"
+                      />
+                      <span>Criar backup automático dos arquivos antes de substituir</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={zipAutoRebuild}
+                        onChange={(e) => setZipAutoRebuild(e.target.checked)}
+                        className="h-4 w-4 accent-sky-600"
+                      />
+                      <span>
+                        Recompilar build de produção (<code className="font-mono">dist/</code>) se{' '}
+                        <code className="font-mono">src/</code> mudar
+                      </span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={zipPurgeCloudflare}
+                        onChange={(e) => setZipPurgeCloudflare(e.target.checked)}
+                        className="h-4 w-4 accent-sky-600"
+                      />
+                      <span>Limpar cache da Cloudflare e navegadores após aplicar</span>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={applyingUpdate}
+                      onClick={() => void handleApplyZipUpdate()}
+                      className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <ArrowDownToLine className="h-4 w-4" />
+                      <span>
+                        {applyingUpdate
+                          ? 'Gravando arquivos e aplicando...'
+                          : 'Aplicar todos os arquivos (.zip) na hospedagem'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={applyingUpdate}
+                      onClick={() => {
+                        setZipUpdateFile(null);
+                        setZipInspection(null);
+                      }}
+                      className="inline-flex h-10 items-center rounded-xl border border-zinc-200 px-4 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {zipApplyResult && (
+                <div className="mt-4 space-y-2 rounded-xl border border-emerald-300/70 bg-emerald-50/75 p-4 text-xs text-emerald-950 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-100">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-bold">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      <span>
+                        Atualização v{zipApplyResult.version} aplicada na hospedagem!
+                      </span>
+                    </div>
+                    {zipApplyResult.cloudflarePurged && (
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                        Cache Cloudflare limpo
+                      </span>
+                    )}
+                  </div>
+                  <p>
+                    {zipApplyResult.filesWritten} arquivos substituídos/criados
+                    {zipApplyResult.filesSkipped > 0
+                      ? ` · ${zipApplyResult.filesSkipped} arquivos protegidos preservados`
+                      : ''}
+                    . {zipApplyResult.rebuildStatus}
+                  </p>
+                  {zipApplyResult.backendChanged && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                      <span>
+                        Arquivos do servidor (<code className="font-mono">server.ts</code> /{' '}
+                        <code className="font-mono">server/</code>) foram atualizados. Reinicie o
+                        processo Node.js para ativar o novo backend.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={restartingServer}
+                        onClick={() => void handleRestartServerNode()}
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${restartingServer ? 'animate-spin' : ''}`} />
+                        <span>{restartingServer ? 'Reiniciando...' : 'Reiniciar servidor Node.js'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {hostingBackups.length > 0 && (
+                <div className="mt-4 space-y-2 border-t border-zinc-100 pt-4 dark:border-zinc-800/80">
+                  <p className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                    Backups recentes na hospedagem (reverter se necessário)
+                  </p>
+                  <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+                    {hostingBackups.map((bk) => (
+                      <div
+                        key={bk.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                            v{bk.versionBefore} → v{bk.versionAfter}
+                          </span>
+                          <span className="ml-2 text-zinc-500 dark:text-zinc-400">
+                            {bk.overwrittenFiles.length} arquivos salvos ·{' '}
+                            {formatRelativeTime(bk.createdAt)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={restoringBackupId === bk.id || applyingUpdate}
+                          onClick={() => void handleRollbackBackup(bk.id)}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-[11px] font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>
+                            {restoringBackupId === bk.id ? 'Restaurando...' : 'Restaurar backup'}
+                          </span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Upload & Export JSON Update Package */}
             <section className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h2 className="text-base font-bold text-zinc-950 dark:text-white">
-                    Atualizar via arquivo de atualização
+                    Atualizar via pacote de configuração (.json)
                   </h2>
                   <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
                     Gere um pacote <code className="font-mono">.json</code> com a versão e todas
@@ -7686,7 +8253,7 @@ ${itemsXml}
               <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 bg-zinc-50/60 px-6 py-8 text-center dark:border-zinc-700 dark:bg-zinc-900/40">
                 <Upload className="mb-2 h-6 w-6 text-zinc-500" />
                 <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  Inserir arquivo de atualização
+                  Inserir arquivo de atualização (.json)
                 </p>
                 <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
                   Aceita pacotes <code className="font-mono">lumina-update-*.json</code> com
@@ -7703,11 +8270,11 @@ ${itemsXml}
                   type="button"
                   disabled={applyingUpdate}
                   onClick={() => updateFileRef.current?.click()}
-                  className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-sky-600 px-5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                  className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-zinc-950 px-5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-950"
                 >
                   <Upload className="h-4 w-4" />
                   <span>
-                    {applyingUpdate ? 'Instalando...' : 'Selecionar arquivo e atualizar'}
+                    {applyingUpdate ? 'Instalando...' : 'Selecionar arquivo .json e atualizar'}
                   </span>
                 </button>
               </div>
@@ -8077,8 +8644,12 @@ ${itemsXml}
                         v{item.version}
                       </span>
                       <span className="text-zinc-400">
-                        {item.source === 'upload' ? 'Arquivo local' : 'Remoto'} ·{' '}
-                        {formatRelativeTime(item.appliedAt)}
+                        {item.source === 'zip'
+                          ? 'Pacote .zip'
+                          : item.source === 'upload'
+                          ? 'Arquivo local'
+                          : 'Remoto'}{' '}
+                        · {formatRelativeTime(item.appliedAt)}
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">

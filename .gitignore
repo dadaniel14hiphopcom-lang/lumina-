@@ -10,3 +10,4 @@ coverage/
 .lumina-user-*.json
 .lumina-social-*.json
 .lumina-uploads/
+.lumina-backups/
